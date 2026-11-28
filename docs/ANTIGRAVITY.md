@@ -50,6 +50,8 @@ The native-terminal integration requires `agy-privacy-v4` in its approval manife
 home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows. If a quota refresh succeeds while the plan is unavailable, status keeps the last verified plan for this enrollment and shows its age once it is five minutes old.
 
+A weekly observation can include `weeklyPace` in JSON status. Its `fractionPerDay` measures how much of that account’s Gemini weekly allowance it used per day over the reported `hours`. It requires at least two hours of readings and looks back up to 24 hours. The samples stay in the enrollment’s private status file. A plan change, quota increase or weekly reset starts a new measurement.
+
 [Google's Antigravity CLI documentation](https://antigravity.google/docs/cli/reference/)
 
 On macOS, a SOCKS-assigned account requires the native client to resolve its local listener inside the protected route. With a customized system hosts file the interactive client may stop at startup. AI Manager keeps the assigned route in effect. This limitation applies to accounts with an explicit SOCKS assignment.

@@ -1,3 +1,4 @@
+import { weeklyWindow } from "./agy-pace.js";
 import { OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_STATUS_STALE_MS, parseAgyStatusReport } from "./agy-view.js";
@@ -262,6 +263,19 @@ function agyRows(machines) {
       const { planObservedAtMs, ...quota } = latest;
       const at = planTime(best);
       observation = { ...quota, plan: best.plan, ...(at < latest.observedAtMs ? { planObservedAtMs: at } : {}) };
+    }
+    if (observation && observation.plan) {
+      const weekly = weeklyWindow(observation);
+      const compatible = readings.filter(r => r.weeklyPace && r.plan === observation.plan
+        && weeklyWindow(r).resetAtMs === weekly?.resetAtMs && weekly?.resetAtMs > observation.observedAtMs
+        && !weekly.disabled && Number.isFinite(weekly.remainingFraction)
+        && observation.observedAtMs - r.weeklyPace.observedAtMs < AGY_STATUS_STALE_MS);
+      const freshest = compatible.sort((a, b) => b.weeklyPace.observedAtMs - a.weeklyPace.observedAtMs)[0];
+      if (freshest) observation = { ...observation, weeklyPace: freshest.weeklyPace };
+      else if (observation.weeklyPace) {
+        const { weeklyPace, ...quota } = observation;
+        observation = quota;
+      }
     }
     return { label, byMachine, observation };
   });

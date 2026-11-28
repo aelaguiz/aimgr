@@ -1,0 +1,71 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { clearAgyObservation, parseAgyObservation, readAgyObservation, writeAgyUsageCache } from "../../src/status/agy-observation.js";
+import { buildClusterPools } from "../../src/status/cluster-view.js";
+
+const HOUR = 3_600_000;
+const START = Date.UTC(2026, 10, 28);
+const RESET = START + 7 * 24 * HOUR;
+
+function observation(at, left, plan = "Ultra", resetAtMs = RESET) {
+  return { observedAtMs: START + at * HOUR, plan, buckets: [{ id: "gemini-weekly", resetAtMs, remainingFraction: left }] };
+}
+
+function enrollment(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "aim-agy-pace-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const home = path.join(directory, "home");
+  fs.mkdirSync(home, { mode: 0o700 });
+  return home;
+}
+
+test("account pace survives a retry, matures after two hours, and does not cross resets or plan changes", t => {
+  const home = enrollment(t);
+  const put = reading => { writeAgyUsageCache(home, reading); return readAgyObservation(home); };
+  assert.equal(put(observation(0, .75)).weeklyPace, undefined);
+  assert.equal(put(observation(1, .7)).weeklyPace, undefined);
+  const measured = put(observation(2, .625));
+  assert.deepEqual(measured.weeklyPace, { fractionPerDay: 1.5, hours: 2, observedAtMs: START + 2 * HOUR });
+  writeAgyUsageCache(home, measured, START + 3 * HOUR);
+  assert.deepEqual(readAgyObservation(home), measured);
+  assert.ok(!("weeklySamples" in measured));
+  assert.equal(put(observation(3, .9)).weeklyPace, undefined);
+  assert.equal(put(observation(5, .9)).weeklyPace.fractionPerDay, 0);
+  assert.equal(put(observation(6, .8, "Starter")).weeklyPace, undefined);
+  assert.equal(put(observation(9, .7, "Starter", RESET + 24 * HOUR)).weeklyPace, undefined);
+  clearAgyObservation(home);
+  assert.equal(readAgyObservation(home), null);
+});
+
+test("only a bounded day of weekly percentages is retained and only normalized pace leaves the host", t => {
+  const home = enrollment(t);
+  for (let i = 0; i <= 30 * 12; i++) writeAgyUsageCache(home, observation(i / 12, 1 - i / 1000));
+  const cache = JSON.parse(fs.readFileSync(path.join(path.dirname(home), "status.json")));
+  assert.ok(cache.weeklySamples.length <= 144);
+  assert.ok(cache.weeklySamples[0][0] >= cache.observedAtMs - 24 * HOUR);
+  for (const sample of cache.weeklySamples) assert.equal(sample.length, 2);
+  const row = readAgyObservation(home);
+  assert.ok(row.weeklyPace.hours <= 24 && row.weeklyPace.hours > 23);
+  assert.equal(parseAgyObservation({ ...row, weeklySamples: ["private"] }).weeklySamples, undefined);
+  assert.equal(parseAgyObservation({ ...row, weeklyPace: { ...row.weeklyPace, hours: 1 } }).weeklyPace, undefined);
+  writeAgyUsageCache(home, observation(80, .6));
+  assert.equal(readAgyObservation(home).weeklyPace, undefined);
+});
+
+test("a second machine can supply fresh pace for the same plan and window without replacing newer quota", () => {
+  const source = observation(2, .9);
+  source.weeklyPace = { fractionPerDay: .2, hours: 2, observedAtMs: source.observedAtMs };
+  const newest = observation(2.05, .85);
+  const machine = (name, obs) => ({ name, view: { accounts: [], agy: { runtime: "supported", localState: "available",
+    connections: [{ label: "work", status: "ready", observation: obs }] } } });
+  const result = () => buildClusterPools([machine("first", source), machine("second", newest)]).agy.accountRows[0].observation;
+  assert.deepEqual(result(), { ...newest, weeklyPace: source.weeklyPace });
+  newest.plan = "Starter";
+  assert.equal(result().weeklyPace, undefined);
+  newest.plan = "Ultra";
+  newest.buckets[0].resetAtMs += HOUR;
+  assert.equal(result().weeklyPace, undefined);
+});

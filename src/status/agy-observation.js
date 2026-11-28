@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { measuredWeeklyPace, parseWeeklyPace, parseWeeklySamples, weeklyHistory } from "./agy-pace.js";
+
 const plans = new Map([
   ["starter", "Starter"], ["free", "Free"], ["plus", "Plus"], ["pro", "Pro"], ["ultra", "Ultra"],
   ["enterprise", "Enterprise"], ["business", "Business"], ["standard", "Standard"],
@@ -33,7 +35,11 @@ export function parseAgyObservation(value) {
   const buckets = value.buckets.map(parseBucket).filter(Boolean);
   if (new Set(buckets.map(({ id }) => id)).size !== buckets.length || (!plan && buckets.length === 0)) return null;
   const planObservedAtMs = value.planObservedAtMs;
+  const weekly = buckets.find(b => b.id === "gemini-weekly");
+  const weeklyPace = plan && !weekly?.disabled && Number.isFinite(weekly?.remainingFraction) && weekly.resetAtMs > value.observedAtMs
+    ? parseWeeklyPace(value.weeklyPace, value.observedAtMs) : null;
   return { observedAtMs: value.observedAtMs, ...(plan ? { plan } : {}), buckets,
+    ...(weeklyPace ? { weeklyPace } : {}),
     ...(plan && isTimestamp(planObservedAtMs) && planObservedAtMs < value.observedAtMs ? { planObservedAtMs } : {}),
   };
 }
@@ -77,11 +83,14 @@ export function readAgyUsageCache(accountHome) {
   try {
     fd = fs.openSync(cachePath(accountHome), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600 || stat.size > 4096) return null;
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600 || stat.size > 16 * 1024) return null;
     const value = JSON.parse(fs.readFileSync(fd, "utf8"));
-    const observation = parseAgyObservation(value);
+    const observation = parseAgyObservation({ ...value, weeklyPace: undefined });
+    const weeklySamples = parseWeeklySamples(value.weeklySamples, observation);
+    const pace = measuredWeeklyPace(weeklySamples, observation);
+    if (pace) observation.weeklyPace = pace;
     return {
-      observation,
+      observation, weeklySamples,
       lastAttemptAtMs: isTimestamp(value?.lastAttemptAtMs) ? value.lastAttemptAtMs : observation?.observedAtMs,
     };
   } catch {
@@ -100,7 +109,9 @@ export function readAgyObservation(accountHome) {
 export function writeAgyUsageCache(accountHome, observation, lastAttemptAtMs = observation?.observedAtMs) {
   const safe = parseAgyObservation(observation);
   if (!isTimestamp(lastAttemptAtMs) || (observation && !safe)) throw new Error("Invalid Antigravity status observation.");
-  const record = { ...safe, lastAttemptAtMs };
+  const weeklySamples = safe ? weeklyHistory(readAgyUsageCache(accountHome), safe) : [];
+  const record = { ...safe, lastAttemptAtMs, ...(weeklySamples.length ? { weeklySamples } : {}) };
+  delete record.weeklyPace; // Derived from private samples on read.
   const destination = cachePath(accountHome);
   const directory = fs.mkdtempSync(path.join(path.dirname(destination), ".status-"));
   try {
