@@ -2,11 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 const plans = new Map([
-  ["starter", "Starter"], ["free", "Free"], ["pro", "Pro"], ["ultra", "Ultra"],
+  ["starter", "Starter"], ["free", "Free"], ["plus", "Plus"], ["pro", "Pro"], ["ultra", "Ultra"],
   ["enterprise", "Enterprise"], ["business", "Business"], ["standard", "Standard"],
 ]);
-const bucketIds = new Set(["gemini-5h", "gemini-weekly", "claude-gpt-5h", "claude-gpt-weekly"]);
-const groups = new Map([["gemini models", "gemini"], ["claude and gpt models", "claude-gpt"]]);
+const bucketIds = new Set(["gemini-5h", "gemini-weekly"]);
+// Old cache files and remote AIM versions can include two extra non-Gemini windows.
+const maxStoredBuckets = 4;
 const maxTimeMs = 8.64e15;
 const isTimestamp = value => Number.isSafeInteger(value) && value > 0 && value <= maxTimeMs;
 const cachePath = accountHome => path.join(path.dirname(accountHome), "status.json");
@@ -27,7 +28,7 @@ function parseBucket(bucket) {
 }
 
 export function parseAgyObservation(value) {
-  if (!isTimestamp(value?.observedAtMs) || !Array.isArray(value.buckets) || value.buckets.length > bucketIds.size) return null;
+  if (!isTimestamp(value?.observedAtMs) || !Array.isArray(value.buckets) || value.buckets.length > maxStoredBuckets) return null;
   const plan = typeof value.plan === "string" ? plans.get(value.plan.toLowerCase()) : undefined;
   const buckets = value.buckets.map(parseBucket).filter(Boolean);
   if (new Set(buckets.map(({ id }) => id)).size !== buckets.length || (!plan && buckets.length === 0)) return null;
@@ -46,23 +47,22 @@ function commandData(report, expectedCommand) {
   }
 }
 
-export function parseAgyNativeObservation(usageReport, creditsReport, observedAtMs) {
+export function parseAgyNativeObservation(usageReport, creditsReport, observedAtMs, bannerPlan) {
   const usage = commandData(usageReport, "usage");
   if (!Array.isArray(usage?.groups)) return null;
   const buckets = [];
   for (const group of usage.groups) {
-    const key = typeof group?.name === "string" ? groups.get(group.name.toLowerCase()) : undefined;
-    if (!key || !Array.isArray(group.buckets)) continue;
+    if (typeof group?.name !== "string" || group.name.toLowerCase() !== "gemini models" || !Array.isArray(group.buckets)) continue;
     for (const bucket of group.buckets) {
       const window = bucket?.window === "weekly" ? "weekly"
         : ["5h", "five_hour", "five-hour", "fivehour"].includes(bucket?.window) ? "5h" : null;
       if (!window) continue;
-      const normalized = parseBucket({ id: `${key}-${window}`, remainingFraction: bucket.remaining_fraction,
+      const normalized = parseBucket({ id: `gemini-${window}`, remainingFraction: bucket.remaining_fraction,
         remainingAmount: bucket.remaining_amount, resetAtMs: Date.parse(bucket.reset_time), disabled: bucket.disabled });
       if (normalized) buckets.push(normalized);
     }
   }
-  const planName = commandData(creditsReport, "credits")?.plan_name;
+  const planName = bannerPlan ?? commandData(creditsReport, "credits")?.plan_name;
   const plan = typeof planName === "string"
     ? planName.trim().toLowerCase().replace(/^(antigravity|google ai|google one ai) /, "").replace(/ quota$/, "")
     : undefined;

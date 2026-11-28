@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderClusterStatusText } from "../../src/status/cluster-view.js";
+import { buildClusterPools, renderClusterStatusText } from "../../src/status/cluster-view.js";
 import { renderStatusText } from "../../src/status/render.js";
 import { renderStatusCompactText } from "../../src/status/table.js";
 
@@ -28,6 +28,7 @@ test("local Antigravity status shows launch blockers and independent quota windo
         { id: "gemini-weekly", remainingFraction: 0, resetAtMs: NOW - MINUTE },
         { id: "gemini-5h", disabled: true },
         { id: "claude-gpt-5h", remainingAmount: 50, resetAtMs: NOW + 20 * MINUTE },
+        { id: "claude-gpt-weekly", disabled: true },
       ],
     } },
     { label: "busy", status: "ready", availability: "in-use" },
@@ -38,8 +39,9 @@ test("local Antigravity status shows launch blockers and independent quota windo
   ];
   const view = { nowMs: NOW, accounts: [], accountNotes: [], agy: report(connections) };
   const text = renderStatusText(view);
-  assert.match(text, /Gemini weekly.*Claude\/GPT 5h/);
-  assert.match(accountRow(text, "working"), /local grant present.*limited.*Pro.*0% left · reset elapsed.*disabled.*50 left · resets in 20m.*16m ago · stale/);
+  assert.match(text, /Gemini weekly.*Gemini 5h/);
+  assert.doesNotMatch(text, /Claude\/GPT|50 left/);
+  assert.match(accountRow(text, "working"), /local grant present.*limited.*Pro.*0% left · reset elapsed.*disabled.*16m ago · stale/);
   assert.match(accountRow(text, "busy"), /in use.*unobserved/);
   assert.match(accountRow(text, "route"), /required route blocked · check the assigned route/);
   assert.match(accountRow(text, "missing"), /approved runtime missing · install the approved runtime/);
@@ -47,10 +49,18 @@ test("local Antigravity status shows launch blockers and independent quota windo
   assert.match(accountRow(text, "unverified"), /ready to launch · route unverified.*unobserved/);
 
   const compact = renderStatusCompactText(view);
-  assert.match(compact, /agy\/working=local-grant-present.*plan="Pro".*gemini-weekly="0% left · reset elapsed".*claude-gpt-5h="50 left · resets in 20m".*observed="16m ago · stale"/);
+  assert.match(compact, /agy\/working=local-grant-present.*plan="Pro".*gemini-weekly="0% left · reset elapsed".*gemini-5h="disabled".*observed="16m ago · stale"/);
   assert.match(compact, /agy\/busy=local-grant-present.*availability="in use"/);
   assert.match(compact, /agy\/missing=local-grant-present.*install the approved runtime/);
-  assert.doesNotMatch(compact, /quota=unavailable/);
+  assert.doesNotMatch(compact, /quota=unavailable|claude-gpt/);
+
+  const reports = [machine("mini", report(connections))];
+  const cluster = renderClusterStatusText(reports, { nowMs: NOW });
+  assert.match(cluster, /Gemini weekly.*Gemini 5h/);
+  assert.doesNotMatch(cluster, /Claude\/GPT|50 left/);
+  const pool = buildClusterPools(reports, { nowMs: NOW }).agy;
+  assert.deepEqual(pool.accountRows.find(({ label }) => label === "working").observation.buckets.map(b => b.id),
+    ["gemini-weekly", "gemini-5h"]);
 });
 
 test("cluster shows one newest Antigravity observation and separate availability by host", () => {
@@ -86,4 +96,20 @@ test("cluster shows one newest Antigravity observation and separate availability
   assert.match(row, /approved runtime missing home.*required route blocked studio.*unknown mini-5/);
   assert.match(text, /antigravity \/ workspace: "Pilot\\nowned here"/);
   assert.doesNotMatch(text, /Starter|duplicate note/);
+});
+
+test("cluster keeps the freshest Gemini quota and a recently verified plan during a mixed-version rollout", () => {
+  const readings = [
+    machine("mini", report([{ label: "work", status: "ready", observation: {
+      plan: "Ultra", observedAtMs: NOW - MINUTE, buckets: [{ id: "gemini-weekly", remainingFraction: 0.5 }],
+    } }])),
+    machine("m5", report([{ label: "work", status: "ready", observation: {
+      observedAtMs: NOW, buckets: [{ id: "gemini-weekly", remainingFraction: 0.3 }],
+    } }])),
+  ];
+  const row = () => buildClusterPools(readings, { nowMs: NOW }).agy.accountRows[0].observation;
+  assert.deepEqual(row(), { plan: "Ultra", observedAtMs: NOW, buckets: [{ id: "gemini-weekly", remainingFraction: 0.3 }] });
+  assert.match(accountRow(renderClusterStatusText(readings, { nowMs: NOW }), "work"), /Ultra.*30% left/);
+  readings[0].view.agy.connections[0].observation.observedAtMs -= 10 * MINUTE;
+  assert.equal(row().plan, undefined);
 });

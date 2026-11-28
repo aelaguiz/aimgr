@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Show the Antigravity plan and Gemini usage limits](https://github.com/aelaguiz/aimgr/issues/59).** Provider, regular and cluster status show the signed-in plan and the Gemini quota windows Google reports.
+
 - **[Keep Antigravity in the shell’s current directory](https://github.com/aelaguiz/aimgr/issues/57).** Account selection and continuation preserve the project folder, including launches from the user’s home.
 
 - **[Run Antigravity from the default AI Manager on every fleet machine](https://github.com/aelaguiz/aimgr/issues/51).** Supports automatic local account selection, named launches, interactive and headless resume, account enrollment, quota status and installation on macOS and Linux. [Antigravity commands and account storage](docs/ANTIGRAVITY.md). The [native terminal plan and acceptance results](docs/ANTIGRAVITY_NATIVE_TERMINAL_AND_USAGE_2026-11-28.md) record the native terminal, both directions of a two-account handoff, the recovered tool output, and the independent quota and sharing checks.

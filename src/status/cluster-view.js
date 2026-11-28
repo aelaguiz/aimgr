@@ -1,6 +1,6 @@
 import { OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { formatAccountNote } from "./account-notes.js";
-import { parseAgyStatusReport } from "./agy-view.js";
+import { AGY_STATUS_STALE_MS, parseAgyStatusReport } from "./agy-view.js";
 import { buildClaudeStatusAccountTable, describeClaudeOperatorState, formatClaudePlan, usageColumns } from "./claude-redis-view.js";
 import { buildStatusAccountTable } from "./render.js";
 import {
@@ -249,13 +249,15 @@ function parseAgyMachines(reports) {
 }
 
 function agyRows(machines) {
-  return collectByLabel(machines, (machine) => machine.agy?.connections ?? []).map(([label, byMachine]) => ({
-    label,
-    byMachine,
-    observation: [...byMachine.values()].reduce((latest, { observation }) => (
-      observation && (!latest || observation.observedAtMs > latest.observedAtMs) ? observation : latest
-    ), null),
-  }));
+  return collectByLabel(machines, (machine) => machine.agy?.connections ?? []).map(([label, byMachine]) => {
+    const readings = [...byMachine.values()].map(({ observation }) => observation)
+      .filter(Boolean).sort((a, b) => b.observedAtMs - a.observedAtMs);
+    const latest = readings[0];
+    // An older client or a temporarily unavailable plan source can still
+    // supply the freshest quota. Keep a verified plan from the same window.
+    const plan = readings.find(r => r.plan && latest.observedAtMs - r.observedAtMs < AGY_STATUS_STALE_MS)?.plan;
+    return { label, byMachine, observation: latest && plan ? { ...latest, plan } : latest ?? null };
+  });
 }
 
 function agyMachineConnection({ name, agy }, byMachine) {

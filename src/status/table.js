@@ -366,8 +366,6 @@ export function formatAgyAvailability(connection, { actions = false } = {}) {
 const AGY_BUCKET_LABELS = {
   "gemini-weekly": "Gemini weekly",
   "gemini-5h": "Gemini 5h",
-  "claude-gpt-weekly": "Claude/GPT weekly",
-  "claude-gpt-5h": "Claude/GPT 5h",
 };
 
 function formatAgyQuotaBucket(bucket, now) {
@@ -393,11 +391,10 @@ function formatAgyObservationAge(observation, now) {
 
 export function agyUsageColumns(connections, now) {
   const observedIds = new Set(connections.flatMap(({ observation }) => observation?.buckets?.map(({ id }) => id) ?? []));
-  const knownIds = Object.keys(AGY_BUCKET_LABELS).filter((id) => observedIds.delete(id));
-  const ids = [...knownIds, ...observedIds];
+  const ids = Object.keys(AGY_BUCKET_LABELS).filter((id) => observedIds.has(id));
   return {
     hasQuota: ids.length > 0,
-    headers: ["plan", ...ids.map((id) => AGY_BUCKET_LABELS[id] ?? id), "observed"],
+    headers: ["plan", ...ids.map((id) => AGY_BUCKET_LABELS[id]), "observed"],
     values: ({ observation }) => [
       observation?.plan ?? "--",
       ...ids.map((id) => formatAgyQuotaBucket(observation?.buckets?.find((bucket) => bucket.id === id), now)),
@@ -429,7 +426,7 @@ export function renderLocalAgyStatusLines({ runtime, runtimeInstalled, localStat
 
 function renderCompactAgyStatus(agy, now) {
   if (!agy) return "";
-  const hasQuota = agy.connections.some(({ observation }) => observation?.buckets?.length);
+  const hasQuota = agy.connections.some(({ observation }) => observation?.buckets?.some(({ id }) => Object.hasOwn(AGY_BUCKET_LABELS, id)));
   const heading = [
     `antigravity_runtime_platform=${agy.runtime}`,
     ...(typeof agy.runtimeInstalled === "boolean" ? [`runtime_installed=${agy.runtimeInstalled}`] : []),
@@ -442,7 +439,7 @@ function renderCompactAgyStatus(agy, now) {
       `agy/${label}=${AGY_GRANT_STATE_TEXT[status].replaceAll(" ", "-")}`,
       `availability=${JSON.stringify(formatAgyAvailability(connection, { actions: true }))}`,
       ...(observation?.plan ? [`plan=${JSON.stringify(observation.plan)}`] : []),
-      ...(observation?.buckets ?? []).map((bucket) => `${bucket.id}=${JSON.stringify(formatAgyQuotaBucket(bucket, now))}`),
+      ...(observation?.buckets ?? []).filter(({ id }) => Object.hasOwn(AGY_BUCKET_LABELS, id)).map((bucket) => `${bucket.id}=${JSON.stringify(formatAgyQuotaBucket(bucket, now))}`),
       `observed=${JSON.stringify(formatAgyObservationAge(observation, now))}`,
     ].join("  ");
   });

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -59,4 +60,44 @@ time.sleep(10)
   const denied = invoke();
   assert.equal(denied.status, 1, denied.stderr);
   assert.match(denied.stderr, /could not confirm/);
+});
+
+test("reads only the enrolled account's welcome-card plan without sending a command or accepting setup", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-plan-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fd = fs.openSync("/dev/null", "r");
+  t.after(() => fs.closeSync(fd));
+  const email = "paid@synthetic.invalid";
+  const owner = createHash("sha256").update(email).digest("hex");
+  const fixture = String.raw`import os, sys, time, tty
+tty.setraw(0)
+def display(data):
+    os.write(1, data.encode())
+email, mode = sys.argv[1:]
+display("\x1b[>c")
+assert os.read(0, 32) == b"\x1b[>0;0;0c"
+if mode == "setup": display("Choose your color scheme\r\n")
+if mode != "unrelated": display("  \x1b[1mAntigravity CLI 1.5.18\x1b[m\r\n")
+display(" ▀▀▀▀▀▀  " + email)
+if mode == "partial":
+    display("\n\n\r? for shortcuts\x1b[2A\x1b[34C (Google AI ")
+    time.sleep(.03)
+    display("Ultra)\n\n\x1b[52D")
+else: display(" (Antigravity Starter Quota)\r\n")
+`;
+  for (const [address, mode, expected] of [
+    [email, "partial", "Google AI Ultra"],
+    [email.toUpperCase(), "complete", "Antigravity Starter Quota"],
+    ["other@synthetic.invalid", "partial", undefined],
+    [email, "unrelated", undefined],
+    [email, "setup", undefined],
+  ]) {
+    const result = spawnSync("/usr/bin/python3", ["-I", checker, dir, "--plan", owner,
+      "/usr/bin/python3", "-I", "-c", fixture, address, mode], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe", fd], timeout: 3000,
+    });
+    assert.equal(result.status, expected ? 0 : 1, result.stderr);
+    assert.equal(result.stdout.trim(), expected ?? "");
+    assert.doesNotMatch(result.stdout + result.stderr, /synthetic|\/config/);
+  }
 });

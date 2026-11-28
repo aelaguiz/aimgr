@@ -153,6 +153,35 @@ test("status collection uses an empty workspace and captures only bounded native
   assert.deepEqual(await runAgyNative({ ...request, operation: "usage", args: [] }, deps), { exitCode: 1 });
 });
 
+test("a plan check uses the selected grant and an empty workspace with no working roots", async t => {
+  const { calls, deps, request } = fixture(t);
+  const plan = { ...request, operation: "plan", cwd: "/unavailable", args: [] };
+  fs.chmodSync(plan.accountHome, 0o700);
+  await assert.rejects(runAgyNative({ ...plan, args: ["--print=anything"] }, deps), /take no native launch arguments/);
+  assert.deepEqual(await runAgyNative(plan, deps), { exitCode: 1 });
+  assert.equal(calls.length, 0);
+  fs.mkdirSync(path.join(plan.accountHome, ".gemini", "antigravity-cli"), { recursive: true });
+  fs.writeFileSync(path.join(plan.accountHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+    JSON.stringify({ id_token_email: "work@synthetic.invalid" }), { mode: 0o600 });
+  const spawn = deps.spawnImpl;
+  deps.spawnImpl = (command, args, opts) => {
+    const child = spawn(command, args, opts);
+    child.stdout = new PassThrough();
+    child.stdout.end("Google AI Ultra");
+    return child;
+  };
+  deps.resolveWorkingDirectories = () => assert.fail("a status check requested project access");
+  assert.deepEqual(await runAgyNative(plan, deps), { exitCode: 0, statusReport: "Google AI Ultra" });
+  const [{ command, args, options }] = calls;
+  assert.equal(command, "/usr/bin/python3");
+  assert.equal(args[3], "--plan");
+  assert.match(args[4], /^[a-f0-9]{64}$/);
+  assert.deepEqual(options.stdio.slice(0, 3), ["ignore", "pipe", "ignore"]);
+  assert.deepEqual(args.slice(5), ["/approved/launcher", "v1", "sharing", plan.accountHome,
+    options.cwd, options.cwd, "3", "0", "--"]);
+  assert.equal(fs.existsSync(options.cwd), false);
+});
+
 test("forced shutdown ends the managed group when the wrapper exits and a child still owns its pipes", async t => {
   const { deps, request } = fixture(t);
   const worker = `
