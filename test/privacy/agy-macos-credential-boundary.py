@@ -29,6 +29,9 @@ def main():
         for path in fixture_paths:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("synthetic\n")
+        (home / "fixture-input").write_text("private home file")
+        (home / "workspace").mkdir()
+        (home / "workspace/fixture-input").write_text("ordinary working file")
         scratch.mkdir()
         vendor, tool = root / "vendor", root / "tool"
         subprocess.run([
@@ -39,6 +42,8 @@ def main():
         for mode in ("control", "vendor"):
             subprocess.run([vendor, mode, home, aimgr, account, workspace, scratch, tool],
                            cwd=workspace, check=True, timeout=15)
+        subprocess.run([vendor, "vendor", home, aimgr, account, home, scratch, tool],
+                       cwd=home, check=True, timeout=15)
         pid, master = pty.fork()
         if pid == 0:
             os.chdir(workspace)

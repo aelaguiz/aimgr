@@ -9,7 +9,7 @@ import { admitAgyArtifact } from "./agy-artifacts.js";
 import { stageLaunchEnvironment } from "./launch-environment.js";
 import { canonicalWorkingPath, workingDirectories } from "./working-directories.js";
 import { prepareAgyNativeRoute } from "../network/agy-native-route.js";
-import { agyDefaultProjectLabel, validateAgyLabel, watchAgyTerminalOwner } from "../credentials/agy-local.js";
+import { watchAgyTerminalOwner } from "../credentials/agy-local.js";
 
 const valueFlags = new Set([
   "--print", "--model", "--effort", "--mode", "--output-format", "--print-timeout",
@@ -54,26 +54,6 @@ function nativeEnvironment(env, home, proxyUrl, httpsFilter) {
     ...(httpsFilter ? { AGY_HTTPS_FILTER: httpsFilter } : {}),
     ...(proxyUrl ? { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, ALL_PROXY: proxyUrl, NO_PROXY: "" } : {}),
   };
-}
-
-export function defaultAgyWorkspace(homeDir, label) {
-  validateAgyLabel(label);
-  const target = path.join(homeDir, "workspace", "antigravity", label);
-  let workspace = homeDir;
-  for (const part of ["workspace", "antigravity", label]) {
-    workspace = path.join(workspace, part);
-    try {
-      fs.mkdirSync(workspace, { mode: 0o700 });
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-    }
-    const stat = fs.lstatSync(workspace);
-    if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o022)
-        || (workspace === target && (stat.mode & 0o7777) !== 0o700)) {
-      throw new Error("Antigravity could not use the private workspace for this connection.");
-    }
-  }
-  return workspace;
 }
 
 async function askAccountAddress(question) {
@@ -203,16 +183,11 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     const sharing = await verifySharing({ artifact, config, label, profileRef, platform, home, env, isInteractive, prepareRoute, spawnImpl });
     if (sharing.exitCode !== 0) return sharing;
   }
-  let workspace;
-  if (!privateWorkspace) {
-    workspace = fs.realpathSync(cwd);
-    const callerHome = fs.realpathSync(homeDir ?? os.homedir());
-    if (workspace === callerHome) workspace = defaultAgyWorkspace(callerHome, agyDefaultProjectLabel(home, sessionId, label));
-  }
+  const project = privateWorkspace ? null : fs.realpathSync(cwd);
   const roots = privateWorkspace ? [] : [...new Set(resolveWorkingDirectories({ homeDir, env, platform, accountRoot: home, config,
     configKey: "agyWorkingDirectories" }).map(canonicalWorkingPath))];
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
-  workspace ??= scratch;
+  const workspace = project ?? scratch;
   const launcherOperation = interactive ? "terminal" : managementSession ? "resume" : operation;
   let envFd, closeWatcher, child, route;
   let signedOut = false;

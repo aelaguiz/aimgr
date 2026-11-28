@@ -136,7 +136,7 @@ def check_installer(repo, root, node, user):
     approval = {"kind": "normal-use", "approver": "SYNTHETIC TEST ONLY", "reference": "Inert fixture",
                 "reviewEvidence": "Never-executed synthetic fixture", "approvedAt": "2026-11-01T00:00:00Z"}
     write_record(bundle / "approval.json", {"schema": 1, "platform": "linux", "arch": "x64", "version": version,
-                 "privacyAbi": "agy-privacy-v3", "entrypoint": "agy", "launcher": "launcher", "policy": "policy.json",
+                 "privacyAbi": "agy-privacy-v4", "entrypoint": "agy", "launcher": "launcher", "policy": "policy.json",
                  "reviewedAimRevision": "a" * 40, "files": files, "approval": approval})
     staged = installer.install(bundle, str(node), user, runtime=runtime)
     selector = runtime / "active.json"
@@ -174,7 +174,7 @@ def install_artifact(stage, launcher, vendor, version, source_sha):
         installed.chmod(0o4755 if name == "launcher" else 0o755 if executable else 0o644)
         require(digest(installed) == files[name]["sha256"], "Installed artifact bytes changed during copying.")
     write_record(target / "approval.json", {
-        "schema": 1, "platform": "linux", "arch": "x64", "version": version, "privacyAbi": "agy-privacy-v3",
+        "schema": 1, "platform": "linux", "arch": "x64", "version": version, "privacyAbi": "agy-privacy-v4",
         "entrypoint": "agy", "launcher": "launcher", "policy": "policy.json", "files": files,
         "candidateSourceSha256": source_sha,
         "approval": {"kind": "offsite-test", "normalUseApproved": False, "reference": "Offline acceptance"},
@@ -473,6 +473,9 @@ def main():
             result = run_user([*cli, "run", label, "--", "--print", label], owner, project, process_env)
             check_result(result, result.returncode == 39 and f"Antigravity fixture passed ({label})" in result.stdout,
                          f"AIM Antigravity run for label {label}")
+        result = run_user([*cli, "run", "a", "--", "--print", "from-home"], owner, home, process_env)
+        check_result(result, result.returncode == 39 and "Antigravity fixture passed (from-home)" in result.stdout,
+                     "Shell home cwd with its own private grant and no recursive home access")
         result = launch_direct(artifact, owner, accounts["a"], project, [extra], ["--print=direct"])
         check_result(result, result.returncode == 39 and "Antigravity fixture passed (direct)" in result.stdout,
                      "Native launcher with synthetic ambient credentials and an explicit working directory")
@@ -508,7 +511,7 @@ def main():
 
         report = {"fixtureArtifact": artifact.name, "network": "loopback-only",
                   "readyLabels": list(accounts), "fixtureExitCode": 39, "writableVendorRejected": True,
-                  "overbroadWorkingDirectoriesRejected": True, "partialStagedProxyRejected": True,
+                  "homeCwdWithoutRecursiveGrant": True, "overbroadWorkingDirectoriesRejected": True, "partialStagedProxyRejected": True,
                   "exactNativeResume": True, "crossAccountResumeRejected": True, "selectedNativeLogout": True,
                   "syntheticInstallerStagingActivationAndByteRejection": True}
         if args.official:

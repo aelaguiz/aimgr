@@ -1,9 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { agyDefaultProjectLabel, agyGrantOwner, rememberAgyDefaultProject, assertAgyRouteMatches, listAgyConnections, validateAgyLabel, withAgyConnection } from "../../credentials/agy-local.js";
+import { agyGrantOwner, assertAgyRouteMatches, listAgyConnections, validateAgyLabel, withAgyConnection } from "../../credentials/agy-local.js";
 import { agyProfileRef } from "../../network/agy-native-route.js";
-import { defaultAgyWorkspace } from "../../privacy/agy-native-invocation.js";
 
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -52,15 +51,12 @@ export async function resumeFreshAgy({ label, sessionId, destination, runNative,
   if (destination) validateAgyLabel(destination);
   if (destination === label) throw new Error("Choose a different Google account for Antigravity resume-fresh.");
   const { homeDir, config, cwd, stderr } = invocation;
-  let project = fs.realpathSync(cwd);
+  const project = fs.realpathSync(cwd);
   const native = (connection, options) => runNative({ ...invocation, label: connection.label, accountHome: connection.accountHome,
     profileRef: connection.profileRef, cwd: project, args: [], ...options });
 
   const handoff = await withAgyConnection(homeDir, label, async source => {
     const sourceOwner = owner(source, config);
-    if (project === fs.realpathSync(homeDir)) {
-      project = defaultAgyWorkspace(project, agyDefaultProjectLabel(source.accountHome, sessionId, label));
-    }
     const exported = await native(source, { operation: "export", sessionId });
     if (exported.exitCode !== 0) return exported;
     const fingerprint = hash(JSON.stringify([sourceOwner, sessionId, project, exported.history]));
@@ -88,7 +84,6 @@ export async function resumeFreshAgy({ label, sessionId, destination, runNative,
           onCreated(id) {
             receipt = { label: targetLabel, owner: targetOwner, id, state: "created" };
             writeReceipt(file, receipt);
-            rememberAgyDefaultProject(homeDir, project, target.accountHome, id);
           },
         });
         if (seeded.exitCode !== 0) {

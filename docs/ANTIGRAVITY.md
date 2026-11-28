@@ -10,9 +10,12 @@ aim agy run work
 
 Google’s Antigravity CLI owns the terminal, including its composer, model picker,
 permission dialogs, shortcuts and window resizing. Type `/model` to select a model
-or `/usage` to see the current account’s limits. Starting in your home directory gives the
-account a persistent project at `~/workspace/antigravity/<label>`. Starting in a
-project uses that directory.
+or `/usage` to see the current account’s limits.
+
+The native client starts in the directory where you run `aim`, including your
+shell home. Choosing an account selects its Google login and private state.
+When you start in your home directory, Antigravity can use the usual configured
+work folders. Your other home files keep their existing protections.
 
 | Command | What it does |
 | --- | --- |
@@ -28,6 +31,8 @@ project uses that directory.
 
 Before opening your project or sending a continuation, AI Manager checks the account’s optional interaction-sharing setting with Google’s client in an empty workspace. It switches sharing off if needed and checks the saved choice again. If Google cannot confirm the setting, AIM stops before sending your task.
 
+Older sessions created by running AIM from `~` used `~/workspace/antigravity/<label>` as their project. To resume or transfer one, run the command in that existing folder. For an earlier cross-account handoff, use the original project's folder with the destination account label. Files and conversations stay where they were created.
+
 A cross-account continuation reads the original client’s visible conversation from the original workspace. It sends that working context to the destination account in one model turn. AI Manager records the new conversation ID locally before submitting the turn so a retry can locate it. The Google account grants and private application stores stay separate. Task text, paths and files you choose to carry can still identify the project or its author.
 
 To enroll, choose a new label and enter the Google email when prompted. Open the
@@ -41,7 +46,7 @@ signed-out home, so the new login never inherits another identity’s history.
 
 The supported runtimes are macOS arm64 and Linux x64. The release installer
 activates the matching reviewed bundle from `~/.local/share/aimgr/runtime-bundles/`.
-The native-terminal integration requires `agy-privacy-v3` in its approval manifest. The CLI uses a separate local
+The native-terminal integration requires `agy-privacy-v4` in its approval manifest. The CLI uses a separate local
 home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows.
 

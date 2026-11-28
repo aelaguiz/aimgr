@@ -312,7 +312,7 @@ test("ordinary and cluster status refresh Antigravity quota on demand with a sha
   const bundle = path.join(runtimeRoot, "artifacts", artifactSet);
   fs.mkdirSync(bundle, { recursive: true });
   fs.writeFileSync(path.join(runtimeRoot, "active.json"), JSON.stringify({ schema: 1, artifactSet }));
-  fs.writeFileSync(path.join(bundle, "approval.json"), JSON.stringify({ privacyAbi: "agy-privacy-v3" }));
+  fs.writeFileSync(path.join(bundle, "approval.json"), JSON.stringify({ privacyAbi: "agy-privacy-v4" }));
   for (const name of ["agy", "launcher", "policy.json"]) fs.writeFileSync(path.join(bundle, name), "");
 
   const connection = path.join(home, ".aimgr", "agy", "workspace");

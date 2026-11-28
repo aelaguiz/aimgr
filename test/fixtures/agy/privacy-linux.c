@@ -100,7 +100,8 @@ int main(int argc, char **argv) {
     const char *probe = argv[1] + 8;
     int second = !strcmp(probe, "b");
     int direct = !strcmp(probe, "direct");
-    require(second || direct || !strcmp(probe, "a"), "fixture selector");
+    int at_home = !strcmp(probe, "from-home");
+    require(at_home || second || direct || !strcmp(probe, "a"), "fixture selector");
     require(getuid() != 0 && geteuid() == getuid() && getegid() == getgid(), "privilege drop");
     for (int fd = 3; fd < 32; fd++) {
         require(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "inherited file descriptor");
@@ -127,7 +128,7 @@ int main(int argc, char **argv) {
     char codex_env[PATH_MAX], claude_state[PATH_MAX], own_grant[PATH_MAX], host_grant[PATH_MAX];
     require(getcwd(cwd, sizeof(cwd)) != NULL, "working directory");
     char *leaf = strrchr(cwd, '/');
-    require(leaf && !strcmp(leaf, "/project"), "working directory preserved");
+    require(leaf && !strcmp(leaf, at_home ? "/home" : "/project"), "working directory preserved");
     *leaf = 0;
     join(home, cwd, second ? "home/.aimgr/agy/b/home" : "home/.aimgr/agy/a/home");
     require(getenv("HOME") && !strcmp(getenv("HOME"), home), "account HOME");
@@ -156,6 +157,13 @@ int main(int argc, char **argv) {
     reject_file(file);
     join(file, cwd, "home/host-canary");
     reject_file(file);
+    if (at_home) {
+        expect_file("Downloads/fixture-input", "synthetic-working-directory\n");
+        reject_file("host-canary");
+        require(open("host-canary", O_WRONLY) < 0 && (errno == EACCES || errno == EPERM), "home file write denied");
+        puts("Antigravity fixture passed (from-home)");
+        return 39;
+    }
     reject_file("hidden-link");
     reject_file("dbus-link");
     reject_file("/etc/machine-id");
