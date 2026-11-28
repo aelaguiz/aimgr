@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
+import { readAgyPlanScreen } from "./agy-plan-screen.js";
 import { runAgyAcp } from "./agy-acp.js";
 import { admitAgyArtifact } from "./agy-artifacts.js";
 import { stageLaunchEnvironment } from "./launch-environment.js";
@@ -123,14 +124,20 @@ async function checkAgyAccount({ planOwner, artifact, config, label, profileRef,
     route = await prepareRoute({ config, label, profileRef, artifact, args, platform });
     fd = stageLaunchEnvironment(nativeEnvironment({ ...env, TERM: "xterm-256color" }, home, route.proxyUrl, route.httpsFilter), scratch);
     const checker = fileURLToPath(new URL("../../scripts/agy-account-sharing.py", import.meta.url));
-    const checkArgs = planOwner ? ["--plan", planOwner] : [];
+    const checkArgs = planOwner ? ["--plan-screen"] : [];
     const stdio = planOwner ? ["ignore", "pipe", "ignore"] : [isInteractive ? "inherit" : "ignore", "ignore", "inherit"];
     const child = spawnImpl("/usr/bin/python3", ["-I", checker, scratch, ...checkArgs, route.command, ...route.args], {
       cwd: scratch, env: { PATH: "/usr/bin:/bin" }, stdio: [...stdio, fd],
     });
     fs.closeSync(fd);
     fd = undefined;
-    if (planOwner) return await readStatusReport(child, () => child.kill("SIGTERM"));
+    if (planOwner) {
+      const reading = readAgyPlanScreen(child.stdout, planOwner).catch(() => null).finally(() => {
+        child.kill("SIGTERM"); // The checker closes the PTY and reaps the native client.
+      });
+      const [plan] = await Promise.all([reading, childExitCode(child)]);
+      return plan ? { exitCode: 0, statusReport: plan } : { exitCode: 1 };
+    }
     return { exitCode: await childExitCode(child) };
   } finally {
     route?.close?.();

@@ -389,17 +389,25 @@ function formatAgyObservationAge(observation, now) {
   return `${formatDurationRough(age)} ago${age >= AGY_STATUS_STALE_MS ? " · stale" : ""}`;
 }
 
+function agyPlanAge(observation, now) {
+  const age = now - observation?.planObservedAtMs;
+  return age >= AGY_STATUS_STALE_MS ? `${formatDurationRough(age)} ago` : null;
+}
+
 export function agyUsageColumns(connections, now) {
   const observedIds = new Set(connections.flatMap(({ observation }) => observation?.buckets?.map(({ id }) => id) ?? []));
   const ids = Object.keys(AGY_BUCKET_LABELS).filter((id) => observedIds.has(id));
   return {
     hasQuota: ids.length > 0,
     headers: ["plan", ...ids.map((id) => AGY_BUCKET_LABELS[id]), "observed"],
-    values: ({ observation }) => [
-      observation?.plan ?? "--",
-      ...ids.map((id) => formatAgyQuotaBucket(observation?.buckets?.find((bucket) => bucket.id === id), now)),
-      formatAgyObservationAge(observation, now),
-    ],
+    values: ({ observation }) => {
+      const age = agyPlanAge(observation, now);
+      return [
+        age ? `${observation.plan} (last seen ${age})` : observation?.plan ?? "--",
+        ...ids.map((id) => formatAgyQuotaBucket(observation?.buckets?.find((bucket) => bucket.id === id), now)),
+        formatAgyObservationAge(observation, now),
+      ];
+    },
   };
 }
 
@@ -435,10 +443,12 @@ function renderCompactAgyStatus(agy, now) {
   ];
   const lines = agy.connections.map((connection) => {
     const { label, status, observation } = connection;
+    const planAge = agyPlanAge(observation, now);
     return [
       `agy/${label}=${AGY_GRANT_STATE_TEXT[status].replaceAll(" ", "-")}`,
       `availability=${JSON.stringify(formatAgyAvailability(connection, { actions: true }))}`,
       ...(observation?.plan ? [`plan=${JSON.stringify(observation.plan)}`] : []),
+      ...(planAge ? [`plan_observed=${JSON.stringify(planAge)}`] : []),
       ...(observation?.buckets ?? []).filter(({ id }) => Object.hasOwn(AGY_BUCKET_LABELS, id)).map((bucket) => `${bucket.id}=${JSON.stringify(formatAgyQuotaBucket(bucket, now))}`),
       `observed=${JSON.stringify(formatAgyObservationAge(observation, now))}`,
     ].join("  ");

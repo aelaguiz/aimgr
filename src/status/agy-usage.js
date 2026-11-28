@@ -15,16 +15,26 @@ export async function refreshAgyUsage(connection, { homeDir, config, env, nowMs,
   catch { /* The quota response can still be used. */ }
   const creditsReport = credits?.exitCode === 0 ? credits.statusReport : undefined;
   let observation = parseAgyNativeObservation(usage.statusReport, creditsReport, nowMs);
+  let receivedPlan = false;
   if (!observation?.plan) {
     // Personal paid and starter accounts can omit plan_name from /credits.
     try {
       const banner = await runAgyNativeImpl({ ...request, operation: "plan" });
-      if (banner?.exitCode === 0) {
-        observation = parseAgyNativeObservation(usage.statusReport, creditsReport, nowMs, banner.statusReport?.trim());
+      const tier = banner?.statusReport?.trim();
+      if (banner?.exitCode === 0 && tier) {
+        receivedPlan = true;
+        observation = parseAgyNativeObservation(usage.statusReport, creditsReport, nowMs, tier);
       }
     } catch { /* Keep Gemini quota when the signed-in banner is unavailable. */ }
   }
   if (!observation) throw new Error(`Antigravity did not return supported status fields for ${label}.`);
+  if (!observation.plan && !receivedPlan) {
+    // This cache belongs to the enrollment and is cleared on logout. A quota
+    // reset can succeed independently of the plan read. Keep its original age.
+    const previous = readAgyUsageCache(accountHome)?.observation;
+    if (previous?.plan) return { ...observation, plan: previous.plan,
+      planObservedAtMs: previous.planObservedAtMs ?? previous.observedAtMs };
+  }
   return observation;
 }
 

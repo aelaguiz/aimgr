@@ -255,8 +255,15 @@ function agyRows(machines) {
     const latest = readings[0];
     // An older client or a temporarily unavailable plan source can still
     // supply the freshest quota. Keep a verified plan from the same window.
-    const plan = readings.find(r => r.plan && latest.observedAtMs - r.observedAtMs < AGY_STATUS_STALE_MS)?.plan;
-    return { label, byMachine, observation: latest && plan ? { ...latest, plan } : latest ?? null };
+    const planTime = r => r.planObservedAtMs ?? r.observedAtMs;
+    const best = readings.filter(r => r.plan).sort((a, b) => planTime(b) - planTime(a))[0];
+    let observation = latest ?? null;
+    if (best && (latest.plan || latest.observedAtMs - planTime(best) < AGY_STATUS_STALE_MS)) {
+      const { planObservedAtMs, ...quota } = latest;
+      const at = planTime(best);
+      observation = { ...quota, plan: best.plan, ...(at < latest.observedAtMs ? { planObservedAtMs: at } : {}) };
+    }
+    return { label, byMachine, observation };
   });
 }
 

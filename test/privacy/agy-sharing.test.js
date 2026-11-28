@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { readAgyPlanScreen } from "../../src/privacy/agy-plan-screen.js";
 
 const checker = fileURLToPath(new URL("../../scripts/agy-account-sharing.py", import.meta.url));
 test("waits for the signed-in result, turns optional sharing off, and reopens the client to confirm the write", t => {
@@ -62,7 +64,7 @@ time.sleep(10)
   assert.match(denied.stderr, /could not confirm/);
 });
 
-test("reads only the enrolled account's welcome-card plan without sending a command or accepting setup", t => {
+test("reads only the enrolled account's welcome-card plan without sending a command or accepting setup", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-plan-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fd = fs.openSync("/dev/null", "r");
@@ -78,11 +80,12 @@ display("\x1b[>c")
 assert os.read(0, 32) == b"\x1b[>0;0;0c"
 if mode == "setup": display("Choose your color scheme\r\n")
 if mode != "unrelated": display("  \x1b[1mAntigravity CLI 1.5.18\x1b[m\r\n")
-display(" ▀▀▀▀▀▀  " + email)
+display("  " + email)
 if mode == "partial":
-    display("\n\n\r? for shortcuts\x1b[2A\x1b[34C (Google AI ")
+    display("\r\n\r\n? for shortcuts\r\x1b[2A\x1b[" + str(2+len(email)) + "C (Google AI ")
     time.sleep(.03)
     display("Ultra)\n\n\x1b[52D")
+elif mode == "wrong-row": display("\r\n  (Google AI Ultra)\r\n")
 else: display(" (Antigravity Starter Quota)\r\n")
 `;
   for (const [address, mode, expected] of [
@@ -90,14 +93,14 @@ else: display(" (Antigravity Starter Quota)\r\n")
     [email.toUpperCase(), "complete", "Antigravity Starter Quota"],
     ["other@synthetic.invalid", "partial", undefined],
     [email, "unrelated", undefined],
+    [email, "wrong-row", undefined],
     [email, "setup", undefined],
   ]) {
-    const result = spawnSync("/usr/bin/python3", ["-I", checker, dir, "--plan", owner,
-      "/usr/bin/python3", "-I", "-c", fixture, address, mode], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "pipe", fd], timeout: 3000,
-    });
-    assert.equal(result.status, expected ? 0 : 1, result.stderr);
-    assert.equal(result.stdout.trim(), expected ?? "");
-    assert.doesNotMatch(result.stdout + result.stderr, /synthetic|\/config/);
+    const child = spawn("/usr/bin/python3", ["-I", checker, dir, "--plan-screen",
+      "/usr/bin/python3", "-I", "-c", fixture, address, mode], { stdio: ["ignore", "pipe", "ignore", fd] });
+    const exited = new Promise((resolve, reject) => child.once("error", reject).once("close", resolve));
+    const reading = readAgyPlanScreen(child.stdout, owner).finally(() => child.kill("SIGTERM"));
+    const [plan] = await Promise.all([reading, exited]);
+    assert.equal(plan, expected ?? null, mode);
   }
 });
