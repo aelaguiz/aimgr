@@ -4,6 +4,7 @@
 #define ARTIFACTS RUNTIME "/artifacts/"
 #include "../privacy/launch_macos.h"
 #include "credential-boundary.h"
+#include "terminal.h"
 
 static int random_suffix(const char *suffix) {
     return strlen(suffix)==6 && strspn(suffix,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")==6;
@@ -189,7 +190,7 @@ static void runtime_reads(FILE *out,const char *vendor,const char *account,const
 
 static void apply_policy(const char *self,const char *vendor,const char *home,const char *aimgr,
                          const char *account,const char *workspace,const char *scratch,
-                         char **roots,int count,int port,int login) {
+                         char **roots,int count,int port,int login,const char *tty_path) {
     char *policy=NULL;
     size_t size=0;
     FILE *out=open_memstream(&policy,&size);
@@ -251,7 +252,13 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
           "(sysctl-name-prefix \"net.route\"))\n"
           "(deny syscall-unix (syscall-number SYS_gethostuuid))\n"
           "(deny syscall-mig (kernel-mig-routine host_kernel_version))\n",out);
-    if (!login) fputs("(deny file-read-data (literal \"/dev/tty\")(regex #\"^/dev/tty(s|p)\"))\n",out);
+    if (*tty_path) {
+        fputs("(deny file-read-data (require-all (regex #\"^/dev/tty\") (require-not (require-any (literal \"/dev/tty\")",out);
+        rule(out,"literal",tty_path);
+        fputs("))))\n(with-filter (require-not ",out);
+        rule(out,"process-path",vendor);
+        fputs(") (deny file-read-data (literal \"/dev/tty\")(regex #\"^/dev/tty(s|p)\")))\n",out);
+    } else if (!login) fputs("(deny file-read-data (literal \"/dev/tty\")(regex #\"^/dev/tty(s|p)\"))\n",out);
 
     fputs("(with-filter ",out);
     rule(out,"process-path",vendor);
@@ -260,6 +267,7 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
           "(deny file-read* (require-not (require-any ",out);
     runtime_reads(out,vendor,account,scratch,workspace,roots,count,stock_hosts(),!port);
     if (login) fputs("(literal \"/dev/tty\")(regex #\"^/dev/ttys[0-9]+$\")",out);
+    if (*tty_path) { fputs("(literal \"/dev/tty\")",out); rule(out,"literal",tty_path); }
     fputs(")))\n(allow file-read-metadata ",out);
     ancestors(out,vendor);
     ancestors(out,account);
@@ -271,6 +279,7 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
           "(literal \"/System\")(literal \"/usr\"))\n"
           "(deny file-write* (require-not (require-any (literal \"/dev/null\")",out);
     if (login) fputs("(literal \"/dev/tty\")(regex #\"^/dev/ttys[0-9]+$\")",out);
+    if (*tty_path) { fputs("(literal \"/dev/tty\")",out); rule(out,"literal",tty_path); }
     rule(out,"subpath",account);
     rule(out,"subpath",scratch);
     rule(out,"subpath",workspace);
@@ -290,14 +299,20 @@ int main(int argc,char **argv) {
     // v1 OP ACCOUNT_HOME WORKSPACE SCRATCH ENVFD ROOT_COUNT ROOT... -- AGY_ARGS...
     if (!getuid() || getuid()!=geteuid() || argc<9 || strcmp(argv[1],"v1")) fail("invocation");
     int login=!strcmp(argv[2],"login");
+    int terminal=!strcmp(argv[2],"terminal");
     int acp=!strcmp(argv[2],"resume") || !strcmp(argv[2],"logout");
     int run=!strcmp(argv[2],"run"),credits=!strcmp(argv[2],"credits");
     int diagnostic=credits || !strcmp(argv[2],"usage");
-    if (!login && !acp && !run && !diagnostic) fail("operation");
+    if (!login && !terminal && !acp && !run && !diagnostic) fail("operation");
     int count=number(argv[7],MAX_ROOTS),separator=8+count;
     if (separator>=argc || strcmp(argv[separator],"--")) fail("working roots");
+    char tty_path[PATH_MAX]="";
+    if (terminal) {
+        foreground_terminal(tty_path,sizeof(tty_path));
+        terminal_arguments(argv+separator+1);
+    }
     if (diagnostic && (count || strcmp(argv[4],argv[5]))) fail("quota command requires private scratch workspace");
-    int slash_disabled=admit_arguments(!run,argv+separator+1);
+    int slash_disabled=terminal ? 0 : admit_arguments(!run,argv+separator+1);
 
     char image[PATH_MAX],self[PATH_MAX],vendor[PATH_MAX];
     uint32_t size=sizeof(image);
@@ -331,14 +346,14 @@ int main(int argc,char **argv) {
     int port=proxy_port(&proxy);
     install_environment(account,scratch,proxy);
     close_inherited_descriptors();
-    if (!login) write_only_terminal_outputs();
+    if (!login && !terminal) write_only_terminal_outputs();
     if (run || diagnostic) {
         int input=open("/dev/null",O_RDONLY);
         if (input<0 || (input!=STDIN_FILENO && dup2(input,STDIN_FILENO)<0)) fail("headless input closure");
         if (input!=STDIN_FILENO) close(input);
     }
     if (chdir(workspace)) fail("workspace entry");
-    apply_policy(self,vendor,home,aimgr,account,workspace,scratch,argv+8,count,port,login);
+    apply_policy(self,vendor,home,aimgr,account,workspace,scratch,argv+8,count,port,login,tty_path);
 
     char *acp_args[]={vendor,"acp","--disable-telemetry",NULL};
     char *login_args[]={vendor,"acp","--login","--disable-telemetry",NULL};

@@ -7,6 +7,7 @@ static void unset_environment(const char *) __attribute__((unused));
 #include "../privacy/launch_linux.h"
 #include "../privacy/profile_gc_linux.h"
 #include "credential-boundary.h"
+#include "terminal.h"
 #include <sched.h>
 #include <sys/mount.h>
 
@@ -233,15 +234,21 @@ int main(int argc,char **argv) {
     caller_group=getgid();
     if (!caller || !caller_group || geteuid()!=0 || argc<9 || strcmp(argv[1],"v1")) fail("invocation");
     int login=!strcmp(argv[2],"login");
+    int terminal=!strcmp(argv[2],"terminal");
     int acp=!strcmp(argv[2],"resume") || !strcmp(argv[2],"logout");
     int run=!strcmp(argv[2],"run"),credits=!strcmp(argv[2],"credits");
     int diagnostic=credits || !strcmp(argv[2],"usage");
-    if (!login && !acp && !run && !diagnostic) fail("operation");
+    if (!login && !terminal && !acp && !run && !diagnostic) fail("operation");
     int root_count=number(argv[7],MAX_ROOTS),separator=8+root_count;
     if (separator>=argc || strcmp(argv[separator],"--")) fail("working roots");
+    char tty_path[PATH_MAX]="";
+    if (terminal) {
+        foreground_terminal(tty_path,sizeof(tty_path));
+        terminal_arguments(argv+separator+1);
+    }
     if (diagnostic && (root_count || strcmp(argv[4],argv[5]))) fail("quota command requires private scratch workspace");
     int slash_disabled=0;
-    int headless=admit_arguments(!run,argv+separator+1,&slash_disabled);
+    int headless=terminal ? 0 : admit_arguments(!run,argv+separator+1,&slash_disabled);
     if (run && !headless) fail("run requires print mode");
 
     char self[PATH_MAX],vendor[PATH_MAX],bundle[65];
@@ -278,7 +285,7 @@ int main(int argc,char **argv) {
     char **environment=read_environment(number(argv[6],1024));
     const char *proxy=proxy_endpoint(environment);
     close_handles();
-    if (!login) write_only_terminal_outputs();
+    if (!login && !terminal) write_only_terminal_outputs();
 
     require_enforcement();
     trusted_launcher_namespaces();
@@ -314,7 +321,10 @@ int main(int argc,char **argv) {
           "/proc/[0-9]*/{maps,auxv,status,stat,statm,attr/current} r,\n/proc/[0-9]*/task/[0-9]*/{stat,status} r,\n"
           "/sys/devices/system/cpu/{online,possible} r,\n/sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,\n"
           "deny /{etc,usr/lib}/{machine-id,hostid,hostname,os-release,lsb-release} r,\n",out);
-    fprintf(out,"/dev/{tty,ptmx} %s,\n/dev/pts/{,**} %s,\n",login?"rw":"w",login?"rw":"w");
+    if (terminal) {
+        fputs("/dev/tty rw,\n",out);
+        literal(out,tty_path); fputs(" rw,\n",out);
+    } else fprintf(out,"/dev/{tty,ptmx} %s,\n/dev/pts/{,**} %s,\n",login?"rw":"w",login?"rw":"w");
     const char *excluded[]={vendor,self,launcher_namespaces[0],launcher_namespaces[1]};
     char transition[200];
     snprintf(transition,sizeof(transition),"px -> %s",tools_profile);

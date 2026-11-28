@@ -464,3 +464,5 @@ The signed-out Linux 1.5.11 client created a persistent installation ID and read
 an IDE installation ID when that file was accessible. These were local observations.
 The captured requests used a local fixture. They establish no claim about fields
 in encrypted requests to Google. [Antigravity integration](ANTIGRAVITY.md).
+
+In the 1.5.18 native terminal, first-run consumer setup offered interaction-data sharing with its checkbox selected. After clearing it in a disconnected disposable account, `/config` showed **Enable Telemetry off**. The same client recorded a failed server read and a failed update. An offline rendering therefore cannot establish the account’s saved preference. The native headless `/config` report completed with zero model turns and omitted the account telemetry setting. Its structured settings cannot establish the preference either. Google documents the account setting and the separate ACP-only disable switch. [Antigravity settings](https://antigravity.google/docs/settings?tab=cli) · [Native terminal and usage tests](ANTIGRAVITY_NATIVE_TERMINAL_AND_USAGE_2026-11-28.md).

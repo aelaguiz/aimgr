@@ -3,7 +3,7 @@ import path from "node:path";
 import { createArtifactAdmission } from "./artifact-admission.js";
 
 const runtimeRootDefault = "/opt/aimgr-agy-runtime";
-const privacyAbi = "agy-privacy-v2";
+const privacyAbi = "agy-privacy-v3";
 const requiredEntries = [
   { field: "entrypoint", file: "agy", role: "vendor", executable: true, error: "the fixed Antigravity executable is missing" },
   { field: "launcher", file: "launcher", role: "launcher", executable: true, error: "the fixed Antigravity launcher is missing" },

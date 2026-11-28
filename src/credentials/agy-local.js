@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import lockfile from "proper-lockfile";
 
@@ -96,13 +97,74 @@ function nativeGrantExists(home) {
   return Boolean(grant);
 }
 
+function privateText(file, limit) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!isPrivateFile(stat) || stat.size > limit) throw stateError();
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function grantOwner(accountHome) {
+  if (!nativeGrantExists(accountHome)) return null;
+  const file = path.join(accountHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  const text = privateText(file, 64 * 1024);
+  let email;
+  try { email = JSON.parse(text)?.id_token_email; }
+  catch { return null; }
+  if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  return createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
+}
+
+const ownerFile = accountHome => path.join(path.dirname(accountHome), "native-owner.sha256");
+
+// Hold the connection lock while binding an existing enrollment on its first terminal launch.
+// Google's token refresh may replace the file while preserving the Google account.
+export function watchAgyTerminalOwner(accountHome, onSignOut) {
+  const owner = grantOwner(accountHome);
+  if (!owner) throw stateError();
+  const binding = ownerFile(accountHome);
+  if (!lstat(binding)) {
+    const temp = fs.mkdtempSync(path.join(path.dirname(binding), ".owner-"));
+    try {
+      const file = path.join(temp, "owner");
+      fs.writeFileSync(file, owner, { mode: 0o600, flag: "wx" });
+      fs.renameSync(file, binding);
+    } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+  }
+  if (privateText(binding, 64) !== owner) throw stateError();
+  let stopped = false;
+  const revoke = () => {
+    if (!stopped) { stopped = true; onSignOut(); }
+  };
+  const check = () => {
+    try { if (grantOwner(accountHome) !== owner) revoke(); }
+    catch { revoke(); }
+  };
+  const watcher = fs.watch(path.join(accountHome, ".gemini", "antigravity-cli"), (event, name) => {
+    if (!name || name === "antigravity-oauth-token") check();
+  });
+  watcher.on("error", revoke);
+  // Recheck after subscribing and periodically in case the watched directory is replaced.
+  const timer = setInterval(check, 1000);
+  timer.unref();
+  check();
+  return () => { clearInterval(timer); watcher.close(); };
+}
+
 function inspectConnection(connection, label) {
   if (!connection) return { label, status: "not-enrolled" };
   try {
     if (!directory(connection, { privateMode: true })) return { label, status: "not-enrolled" };
     const { profileRef } = readMarker(path.join(connection, markerFile), label);
     const accountHome = path.join(connection, "home");
-    return nativeGrantExists(accountHome)
+    const enrolled = nativeGrantExists(accountHome);
+    const binding = ownerFile(accountHome);
+    const expected = enrolled && lstat(binding) ? privateText(binding, 64) : null;
+    return enrolled && (expected === null || expected === grantOwner(accountHome))
       ? { label, status: "ready", accountHome, profileRef }
       : { label, status: "needs-sign-in", profileRef };
   } catch {

@@ -19,6 +19,7 @@ function fixture(t, { exitCode = 0 } = {}) {
     platform: "linux",
     arch: "x64",
     isInteractive: true,
+    watchOwner: () => () => {},
     resolveWorkingDirectories: () => [cwd],
     admitArtifact: () => ({ launcher: "/approved/launcher" }),
     spawnImpl(command, args, options) {
@@ -74,25 +75,17 @@ test("refuses native conversation and remote flags before launching", async t =>
   assert.equal(calls.length, 0);
 });
 
-test("runs bare commands through the approved ACP entry with a separate terminal client", async t => {
+test("hands the real terminal to the admitted vendor on macOS and Linux", async t => {
   const { calls, deps, request } = fixture(t);
   const chat = { ...request, args: [] };
-  await assert.rejects(runAgyNative(chat, { ...deps, isInteractive: false }), /chat requires an interactive terminal/);
-  assert.equal(calls.length, 0);
+  await assert.rejects(runAgyNative(chat, { ...deps, isInteractive: false }), /interactive terminal/);
   for (const [platform, arch] of [["linux", "x64"], ["darwin", "arm64"]]) {
-    const runAcp = async (_child, options) => {
-      assert.equal(options.operation, "interactive");
-      assert.equal(options.label, chat.label);
-      assert.equal(options.cwd, chat.cwd);
-      assert.deepEqual(options.args, []);
-      return { exitCode: 0 };
-    };
-    assert.deepEqual(await runAgyNative(chat, { ...deps, platform, arch, runAcp }), { exitCode: 0 });
+    assert.deepEqual(await runAgyNative(chat, { ...deps, platform, arch }), { exitCode: 0 });
     const call = calls.at(-1);
     assert.equal(call.command, "/approved/launcher");
-    assert.equal(call.options.detached, true);
-    assert.deepEqual(call.args, ["v1", "resume", chat.accountHome, chat.cwd, call.args[4], "3", "1", request.cwd, "--"]);
-    assert.deepEqual(call.options.stdio.slice(0, 3), ["pipe", "pipe", "pipe"]);
+    assert.equal(call.options.detached, false);
+    assert.deepEqual(call.args, ["v1", "terminal", chat.accountHome, chat.cwd, call.args[4], "3", "1", request.cwd, "--"]);
+    assert.deepEqual(call.options.stdio.slice(0, 3), ["inherit", "inherit", "inherit"]);
   }
 });
 
@@ -101,28 +94,28 @@ test("reuses a durable private workspace for bare runs and exact resume launched
   const homeDir = path.dirname(request.cwd);
   const expected = path.join(homeDir, "workspace", "antigravity", request.label);
   const resumeId = "af42bcee-b692-49ea-923e-3b8c864fc044";
-  let run = 0;
+  const atHome = { ...request, homeDir, cwd: homeDir, args: [] };
+  await runAgyNative(atHome, deps);
+  assert.equal(fs.statSync(expected).mode & 0o777, 0o700);
+  fs.writeFileSync(path.join(expected, "work"), "keep this");
   deps.runAcp = async (_child, options) => {
+    assert.equal(options.operation, "lookup");
+    assert.equal(options.sessionId, resumeId);
     assert.equal(options.cwd, expected);
-    assert.equal(fs.statSync(expected).mode & 0o777, 0o700);
-    if (run++) {
-      assert.equal(options.sessionId, resumeId);
-      assert.equal(fs.readFileSync(path.join(expected, "work"), "utf8"), "keep this");
-    } else {
-      fs.writeFileSync(path.join(expected, "work"), "keep this");
-    }
     return { exitCode: 0 };
   };
-  const atHome = { ...request, homeDir, cwd: homeDir };
-  await runAgyNative({ ...atHome, args: [] }, deps);
   await runAgyNative({ ...atHome, operation: "resume", sessionId: resumeId }, deps);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0].options.cwd, expected);
-  assert.equal(calls[1].options.cwd, expected);
+  assert.deepEqual(calls.map(c => c.args[1]), ["terminal", "resume", "terminal"]);
+  assert.equal(calls.at(-1).args.at(-1), `--conversation=${resumeId}`);
+  assert.equal(fs.readFileSync(path.join(expected, "work"), "utf8"), "keep this");
+  assert.ok(calls.every(c => c.options.cwd === expected));
+  deps.runAcp = async () => ({ exitCode: 1 });
+  assert.deepEqual(await runAgyNative({ ...atHome, operation: "resume", sessionId: resumeId }, deps), { exitCode: 1 });
+  assert.equal(calls.at(-1).args[1], "resume");
   const other = path.join(path.dirname(expected), "another");
   fs.symlinkSync(expected, other);
   await assert.rejects(runAgyNative({ ...atHome, label: "another", args: [] }, deps), /private workspace/);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 4);
 });
 
 test("status collection uses an empty workspace and captures only bounded native stdout", async t => {

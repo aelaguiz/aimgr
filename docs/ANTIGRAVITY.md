@@ -1,6 +1,6 @@
 # Antigravity in AI Manager
 
-Run `aim agy run` from your project to start a conversation on an available account. AI Manager shows the selected label in the chat. Opening a second chat uses another available account. Each conversation stays with its original account.
+Run `aim agy run` from your project to start a conversation on an available account. The Google client shows the selected account in its terminal. Opening a second chat uses another available account. Each conversation stays with its original account.
 
 Use `aim agy status` to see which accounts can launch here. To select one by name, run
 
@@ -8,9 +8,9 @@ Use `aim agy status` to see which accounts can launch here. To select one by nam
 aim agy run work
 ```
 
-AI Manager opens a terminal conversation with Google's official Antigravity CLI
-using the Agent Client Protocol. You can ask follow-up questions, select a model
-and answer tool permission requests. Starting in your home directory gives the
+Google’s Antigravity CLI owns the terminal, including its composer, model picker,
+permission dialogs, shortcuts and window resizing. Type `/model` to select a model
+or `/usage` to see the current account’s limits. Starting in your home directory gives the
 account a persistent project at `~/workspace/antigravity/<label>`. Starting in a
 project uses that directory.
 
@@ -36,7 +36,7 @@ signed-out home, so the new login never inherits another identity’s history.
 
 The supported runtimes are macOS arm64 and Linux x64. The release installer
 activates the matching reviewed bundle from `~/.local/share/aimgr/runtime-bundles/`.
-Current bundles use `agy-privacy-v2` in their approval manifest. The CLI uses a separate local
+The native-terminal integration requires `agy-privacy-v3` in its approval manifest. The CLI uses a separate local
 home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows.
 
