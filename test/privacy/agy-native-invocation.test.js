@@ -20,6 +20,7 @@ function fixture(t, { exitCode = 0 } = {}) {
     arch: "x64",
     isInteractive: true,
     watchOwner: () => () => {},
+    verifySharing: async () => ({ exitCode: 0 }),
     resolveWorkingDirectories: () => [cwd],
     admitArtifact: () => ({ launcher: "/approved/launcher" }),
     spawnImpl(command, args, options) {
@@ -287,6 +288,16 @@ test("passes the launch environment on descriptor three to a real child process"
   const launcher = path.join(request.cwd, "launcher-fixture.cjs");
   fs.writeFileSync(launcher, `#!${process.execPath}
 const fs = require("node:fs");
+if (process.argv[3] === "sharing") {
+  if (process.argv[5] !== process.argv[6] || process.argv[8] !== "0") process.exit(1);
+  fs.writeFileSync("privacy.log", "OAuth: authenticated successfully as fixture\\nExperiments refreshed after login");
+  console.log("? for shortcuts");
+  process.stdin.once("data", input => {
+    if (input.toString().trim() !== "/config") process.exit(1);
+    console.log("Settings\\nEnable Telemetry  off");
+    setInterval(() => {}, 1000);
+  });
+} else {
 const bytes = Buffer.alloc(fs.fstatSync(3).size);
 fs.readSync(3, bytes, 0, bytes.length, 0);
 const variables = Object.fromEntries(bytes.toString("utf8").split("\\0").filter(Boolean).map(entry => {
@@ -298,6 +309,7 @@ fs.writeFileSync("received.json", JSON.stringify({
   helperHome: process.env.HOME, args: process.argv.slice(8),
 }));
 process.exitCode = 39;
+}
 `, { mode: 0o700 });
   const result = await runAgyNative({ ...request, args: ["--print", "hello"] }, {
     platform: "linux", arch: "x64", admitArtifact: () => ({ launcher }), resolveWorkingDirectories: () => [],
@@ -306,4 +318,15 @@ process.exitCode = 39;
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(request.cwd, "received.json"), "utf8")), {
     cwd: request.cwd, home: request.accountHome, args: ["0", "--", "--print=hello"],
   });
+});
+
+test("private work and handoff data wait for the selected account’s sharing check", async t => {
+  const { calls, deps, request } = fixture(t);
+  deps.verifySharing = async () => ({ exitCode: 1 });
+  for (const operation of ["run", "import", "resume"]) {
+    const args = operation === "import" ? [] : ["--print=private fixture"];
+    const result = await runAgyNative({ ...request, operation, args }, deps);
+    assert.deepEqual(result, { exitCode: 1 });
+  }
+  assert.equal(calls.length, 0);
 });

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -36,7 +37,28 @@ test("Antigravity without a proxy binding uses the admitted launcher directly", 
     const invocation = await prepareAgyNativeRoute({
       ...routed, platform, config: { agyProxyProfiles: config.agyProxyProfiles }, profileRef: undefined,
     }, unexpectedRoute);
-    assert.deepEqual(invocation, { command: artifact.launcher, args });
+    if (platform === "linux") {
+      assert.deepEqual(invocation, { command: artifact.launcher, args });
+      continue;
+    }
+    try {
+      assert.equal(invocation.command, artifact.launcher);
+      assert.deepEqual(invocation.args, args);
+      const target = new URL(invocation.httpsFilter);
+      const auth = "Basic " + Buffer.from(`aim:${target.password}`).toString("base64");
+      async function connect(host, authorization) {
+        return new Promise((resolve, reject) => {
+          const req = http.request({ host: target.hostname, port: target.port, method: "CONNECT", path: host,
+            headers: { "Proxy-Authorization": authorization } });
+          req.once("connect", (response, socket) => { socket.destroy(); resolve(response.statusCode); });
+          req.once("error", reject);
+          req.end();
+        });
+      }
+      assert.equal(await connect("play.googleapis.com:443", auth), 403);
+      assert.equal(await connect("127.0.0.1:80", auth), 403);
+      assert.equal(await connect("example.com:443", "invalid"), 407);
+    } finally { invocation.close(); }
   }
 });
 

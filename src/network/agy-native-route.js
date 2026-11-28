@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { startAgyTelemetryFilter } from "./agy-telemetry-filter.js";
 import { isObject } from "../core/normalize.js";
 import { normalizeEgressPolicy, resolveClaudeEgressProfile } from "./claude-egress-policy.js";
 import { assertInstalledClaudeRouteMatches, claudeNativeRouteMetadataPath, prepareClaudeNativeRoute } from "./claude-native-route.js";
@@ -68,7 +69,11 @@ export async function prepareAgyNativeRoute({ config, label, profileRef, artifac
 } = {}) {
   const profile = resolveAgyNativeRouteProfile({ config, label, profileRef, platform });
   const command = artifact.launcher;
-  if (!profile) return { command, args };
+  if (!profile) {
+    if (platform !== "darwin") return { command, args };
+    const filter = await startAgyTelemetryFilter();
+    return { command, args, httpsFilter: filter.url, close: filter.close };
+  }
 
   const host = profile.socksHost === "::1" ? "[::1]" : profile.socksHost;
   const proxyUrl = `socks5h://${host}:${profile.socksPort}`;

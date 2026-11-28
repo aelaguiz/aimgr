@@ -563,10 +563,11 @@ test("resume-fresh preserves the source and reopens the same imported conversati
   await assert.rejects(resumeFreshAgy({ ...options, isInteractive: false }), /interactive terminal/);
   assert.deepEqual(await resumeFreshAgy(options), { exitCode: 0 });
   assert.deepEqual(await resumeFreshAgy(options), { exitCode: 0 });
+  assert.deepEqual(await resumeFreshAgy({ ...options, destination: "b" }), { exitCode: 0 });
   assert.equal(seen.filter(([op]) => op === "import").length, 1);
-  assert.equal(seen.filter(([op]) => op === "resume").length, 2);
+  assert.equal(seen.filter(([op]) => op === "resume").length, 3);
   let attempts = 0;
-  const interrupted = { ...options, destination: "b", async runNative(args) {
+  const interrupted = { ...options, sessionId: "49705f31-a6a0-4eb0-9f2f-a20c504d61bd", destination: "b", async runNative(args) {
     if (args.operation === "import") { attempts++; args.onCreated(target); return { exitCode: 1 }; }
     return options.runNative(args);
   } };

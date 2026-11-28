@@ -4,7 +4,7 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
-- **[Run Antigravity from the default AI Manager on every fleet machine](https://github.com/aelaguiz/aimgr/issues/51).** Supports automatic local account selection, named launches, interactive and headless resume, account enrollment, quota status and installation on macOS and Linux. [Antigravity commands and account storage](docs/ANTIGRAVITY.md). The [native terminal plan and acceptance results](docs/ANTIGRAVITY_NATIVE_TERMINAL_AND_USAGE_2026-11-28.md) cover replacing the initial ACP chat and verifying usage and privacy.
+- **[Run Antigravity from the default AI Manager on every fleet machine](https://github.com/aelaguiz/aimgr/issues/51).** Supports automatic local account selection, named launches, interactive and headless resume, account enrollment, quota status and installation on macOS and Linux. [Antigravity commands and account storage](docs/ANTIGRAVITY.md). The [native terminal plan and acceptance results](docs/ANTIGRAVITY_NATIVE_TERMINAL_AND_USAGE_2026-11-28.md) record the native terminal, both directions of a two-account handoff, the recovered tool output, and the independent quota and sharing checks.
 
 - **[Keep Figma MCP signed in across managed Claude sessions — #43](https://github.com/aelaguiz/aimgr/issues/43).** One verified Figma grant per machine, with periodic native refresh and a managed MCP connection. See the [Figma MCP plan](docs/KEEP_FIGMA_MCP_SIGNED_IN_2026-11-25.md).
 

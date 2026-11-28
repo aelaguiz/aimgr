@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { agyGrantOwner, assertAgyRouteMatches, listAgyConnections, validateAgyLabel, withAgyConnection } from "../../credentials/agy-local.js";
+import { agyDefaultProjectLabel, agyGrantOwner, rememberAgyDefaultProject, assertAgyRouteMatches, listAgyConnections, validateAgyLabel, withAgyConnection } from "../../credentials/agy-local.js";
 import { agyProfileRef } from "../../network/agy-native-route.js";
 import { defaultAgyWorkspace } from "../../privacy/agy-native-invocation.js";
 
@@ -52,18 +52,27 @@ export async function resumeFreshAgy({ label, sessionId, destination, runNative,
   if (destination) validateAgyLabel(destination);
   if (destination === label) throw new Error("Choose a different Google account for Antigravity resume-fresh.");
   const { homeDir, config, cwd, stderr } = invocation;
-  const project = fs.realpathSync(cwd) === fs.realpathSync(homeDir) ? defaultAgyWorkspace(fs.realpathSync(homeDir), label) : fs.realpathSync(cwd);
+  let project = fs.realpathSync(cwd);
   const native = (connection, options) => runNative({ ...invocation, label: connection.label, accountHome: connection.accountHome,
     profileRef: connection.profileRef, cwd: project, args: [], ...options });
 
   const handoff = await withAgyConnection(homeDir, label, async source => {
     const sourceOwner = owner(source, config);
+    if (project === fs.realpathSync(homeDir)) {
+      project = defaultAgyWorkspace(project, agyDefaultProjectLabel(source.accountHome, sessionId, label));
+    }
     const exported = await native(source, { operation: "export", sessionId });
     if (exported.exitCode !== 0) return exported;
-    const fingerprint = hash(JSON.stringify([sourceOwner, sessionId, project, destination ?? null, exported.history]));
-    const file = path.join(path.dirname(source.accountHome), `handoff-${fingerprint}.json`);
-    const existing = readReceipt(file);
-    if (existing) return existing;
+    const fingerprint = hash(JSON.stringify([sourceOwner, sessionId, project, exported.history]));
+    const directory = path.dirname(source.accountHome);
+    let file = path.join(directory, `handoff-${fingerprint}.json`);
+    const first = readReceipt(file);
+    if (first) {
+      if (!destination || first.label === destination) return first;
+      file = path.join(directory, `handoff-${hash(fingerprint + destination)}.json`);
+      const named = readReceipt(file);
+      if (named) return named;
+    }
     const labels = destination ? [destination] : listAgyConnections(homeDir)
       .filter(c => c.status === "ready" && c.label !== label).map(c => c.label);
 
@@ -79,6 +88,7 @@ export async function resumeFreshAgy({ label, sessionId, destination, runNative,
           onCreated(id) {
             receipt = { label: targetLabel, owner: targetOwner, id, state: "created" };
             writeReceipt(file, receipt);
+            rememberAgyDefaultProject(homeDir, project, target.accountHome, id);
           },
         });
         if (seeded.exitCode !== 0) {

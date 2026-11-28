@@ -42,7 +42,7 @@ export async function handleAgy(context) {
   if (privacy && label !== "status") throw new Error("Usage: aim agy privacy status [--json]");
   if (!["login", "status", "refresh", "run", "resume", "resume-fresh", "logout", "privacy"].includes(operation)
       || (label === undefined && operation !== "status" && !autoSelect) || extra.length !== Number(resume || fresh)) {
-    throw new Error("Use `aim agy login <label>`, `aim agy status [<label>] [--json]`, `aim agy refresh <label>`, `aim agy run [label] [-- --print <prompt>]`, `aim agy resume <label> <conversation-id> [-- --print <prompt>]`, or `aim agy logout <label>`.");
+    throw new Error("Use `aim agy login <label>`, `aim agy status [<label>] [--json]`, `aim agy refresh <label>`, `aim agy run [label] [-- --print <prompt>]`, `aim agy resume <label> <conversation-id> [-- --print <prompt>]`, `aim agy resume-fresh <label> <conversation-id> [--to <label>]`, or `aim agy logout <label>`.");
   }
   const [sessionId] = extra;
   if ((resume || fresh) && !conversationId.test(sessionId)) throw new Error("Antigravity resume needs the native conversation UUID.");

@@ -1,6 +1,6 @@
 # Antigravity in AI Manager
 
-Run `aim agy run` from your project to start a conversation on an available account. The Google client shows the selected account in its terminal. Opening a second chat uses another available account. Each conversation stays with its original account.
+Run `aim agy run` from your project to start a conversation on an available account. The Google client shows the selected account in its terminal. Opening another chat while the first account is busy selects another available account. Each conversation stays with its original account.
 
 Use `aim agy status` to see which accounts can launch here. To select one by name, run
 
@@ -26,6 +26,8 @@ project uses that directory.
 | `aim cluster status` | See which machines have each account and its latest quota. |
 | `aim agy logout work` | Ask the native CLI to sign the account out on this machine. |
 
+Before opening your project or sending a continuation, AI Manager checks the account’s optional interaction-sharing setting with Google’s client in an empty workspace. It switches sharing off if needed and checks the saved choice again. If Google cannot confirm the setting, AIM stops before sending your task.
+
 A cross-account continuation reads the original client’s visible conversation from the original workspace. It sends that working context to the destination account in one model turn. AI Manager records the new conversation ID locally before submitting the turn so a retry can locate it. The Google account grants and private application stores stay separate. Task text, paths and files you choose to carry can still identify the project or its author.
 
 To enroll, choose a new label and enter the Google email when prompted. Open the
@@ -44,3 +46,5 @@ home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows.
 
 [Google's Antigravity CLI documentation](https://antigravity.google/docs/cli/reference/)
+
+On macOS, a SOCKS-assigned account requires the native client to resolve its local listener inside the protected route. With a customized system hosts file the interactive client may stop at startup. AI Manager keeps the assigned route in effect. This limitation applies to accounts with an explicit SOCKS assignment.

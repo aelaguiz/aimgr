@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     int control = !strcmp(mode, "control");
     char tty_path[PATH_MAX] = "";
     if (terminal) foreground_terminal(tty_path, sizeof(tty_path));
-    if (vendor) apply_policy(argv[0], argv[0], home, aimgr, account, workspace, scratch, NULL, 0, 9, 0, tty_path);
+    if (vendor) apply_policy(argv[0], argv[0], home, aimgr, account, workspace, scratch, NULL, 0, 9, 0, 0, tty_path);
     if (terminal || !strcmp(mode, "terminal-tool")) expect_access("/dev/tty", terminal);
     if (terminal) expect_access(tty_path, 1);
     const char *protected_files[] = {

@@ -108,6 +108,29 @@ function privateText(file, limit) {
   }
 }
 
+// A handoff launched from ~ keeps the original project. The account-private
+// index accepts only a managed workspace label, never an arbitrary path.
+function defaultProjectFile(accountHome, id) {
+  if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) throw stateError();
+  return path.join(path.dirname(accountHome), `project-${id}.label`);
+}
+
+export function agyDefaultProjectLabel(accountHome, id, fallback) {
+  if (!id) return fallback;
+  const file = defaultProjectFile(accountHome, id);
+  if (!lstat(file)) return fallback;
+  const label = privateText(file, 64);
+  validateAgyLabel(label);
+  return label;
+}
+
+export function rememberAgyDefaultProject(homeDir, project, accountHome, id) {
+  const label = path.basename(project);
+  if (!isAgyLabel(label) || project !== path.join(fs.realpathSync(homeDir), "workspace", "antigravity", label)) return;
+  const file = defaultProjectFile(accountHome, id);
+  fs.writeFileSync(file, label, { flag: "wx", mode: 0o600 });
+}
+
 export function agyGrantOwner(accountHome) {
   if (!nativeGrantExists(accountHome)) return null;
   const file = path.join(accountHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
