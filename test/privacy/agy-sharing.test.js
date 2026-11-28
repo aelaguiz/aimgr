@@ -23,6 +23,10 @@ def until(word):
 def mark(value):
  with (root/'privacy.log').open('a') as output:output.write(value+'\\n')
 with (root/'opened').open('a') as output:output.write('open\\n')
+os.write(1,b'\\x1b[')
+time.sleep(.03)
+os.write(1,b'>c')
+until(b'\\x1b[>0;0;0c')
 mark('OAuth: authenticated successfully as fixture')
 show('? for shortcuts')
 time.sleep(.25)

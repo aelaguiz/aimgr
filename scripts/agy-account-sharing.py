@@ -54,10 +54,12 @@ def checked_log(log, required=True):
 
 def check(command, log, console):
     log.unlink(missing_ok=True)
+    fixed_size = struct.pack('HHHH', 42, 140, 0, 0)
+    size = fcntl.ioctl(0, termios.TIOCGWINSZ, fixed_size) if console else fixed_size
     pid, master = pty.fork()
     if pid == 0:
         try:
-            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 42, 140, 0, 0))
+            fcntl.ioctl(0, termios.TIOCSWINSZ, size)
             os.set_inheritable(3, True)
             os.execv(command[0], command)
         finally:
@@ -70,6 +72,7 @@ def check(command, log, console):
     changed = False
     saved_tty = None
     ready = False
+    identified_terminal = False
     try:
         while time.monotonic() < deadline:
             if ready and phase == 'waiting' and checked_log(log, required=False):
@@ -90,6 +93,11 @@ def check(command, log, console):
                 if not chunk:
                     break
                 recent = (recent + chunk)[-160000:]
+                # The Mac client waits for a secondary device-attributes reply.
+                # This PTY belongs to the checker, so it has no terminal emulator.
+                if not identified_terminal and b'\x1b[>c' in recent:
+                    os.write(master, b'\x1b[>0;0;0c')
+                    identified_terminal = True
                 screen = CSI.sub(b'', recent)
                 setup = any(text in screen for text in (b'Choose your color scheme', b'Terms of Service', b'Data Use'))
                 if phase == 'startup' and setup:
@@ -113,6 +121,8 @@ def check(command, log, console):
                     if saved_tty:
                         termios.tcsetattr(0, termios.TCSADRAIN, saved_tty)
                         saved_tty = None
+                        os.write(2, b'\x1b[?2004l\x1b[?1049l\x1b[?25h')
+                    fcntl.ioctl(master, termios.TIOCSWINSZ, fixed_size)
                     phase = 'waiting'
                     ready = True
                     deadline = time.monotonic() + 25
@@ -142,6 +152,10 @@ def check(command, log, console):
     finally:
         if saved_tty:
             termios.tcsetattr(0, termios.TCSADRAIN, saved_tty)
+            os.write(2, b'\x1b[?2004l\x1b[?1049l\x1b[?25h')
+        # A Darwin session leader can stay in ttywait during exit while the
+        # unread master is open. Release it before waiting for the child.
+        os.close(master)
         try:
             if os.waitpid(pid, os.WNOHANG)[0]:
                 pid = 0
@@ -162,7 +176,6 @@ def check(command, log, console):
                 os.kill(pid, signal.SIGKILL)
             try: os.waitpid(pid, 0)
             except ChildProcessError: pass
-        os.close(master)
 
 
 if __name__ == '__main__':
