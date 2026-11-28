@@ -54,7 +54,7 @@ function nativeEnvironment(env, home, proxyUrl) {
   };
 }
 
-function defaultWorkspace(homeDir, label) {
+export function defaultAgyWorkspace(homeDir, label) {
   validateAgyLabel(label);
   const target = path.join(homeDir, "workspace", "antigravity", label);
   let workspace = homeDir;
@@ -133,7 +133,7 @@ async function readStatusReport(child, signalChild) {
 
 /** The admitted launcher enforces the privacy policy and starts native agy.
  * Sign-in inherits the terminal. ACP keeps its protocol on separate pipes. */
-export async function runAgyNative({ operation, label, accountHome, cwd, homeDir, config, profileRef, env, args, sessionId, stdout, stderr }, {
+export async function runAgyNative({ operation, label, accountHome, cwd, homeDir, config, profileRef, env, args, sessionId, history, onCreated, stdout, stderr }, {
   platform = process.platform,
   arch = process.arch,
   isInteractive = process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY,
@@ -148,7 +148,8 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   const login = operation === "login";
   const logout = operation === "logout";
   const interactive = (operation === "run" || operation === "resume") && !args?.length;
-  const acp = operation === "lookup" || (operation === "resume" && !interactive) || logout;
+  const managementSession = ["lookup", "export", "import"].includes(operation);
+  const acp = managementSession || (operation === "resume" && !interactive) || logout;
   const status = operation === "usage" || operation === "credits";
   const managed = acp || status;
   const privateWorkspace = status || login || logout;
@@ -178,13 +179,13 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   if (!privateWorkspace) {
     workspace = fs.realpathSync(cwd);
     const callerHome = fs.realpathSync(homeDir ?? os.homedir());
-    if (workspace === callerHome) workspace = defaultWorkspace(callerHome, label);
+    if (workspace === callerHome) workspace = defaultAgyWorkspace(callerHome, label);
   }
   const roots = privateWorkspace ? [] : [...new Set(resolveWorkingDirectories({ homeDir, env, platform, accountRoot: home, config,
     configKey: "agyWorkingDirectories" }).map(canonicalWorkingPath))];
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
   workspace ??= scratch;
-  const launcherOperation = interactive ? "terminal" : operation === "lookup" ? "resume" : operation;
+  const launcherOperation = interactive ? "terminal" : managementSession ? "resume" : operation;
   let envFd, closeWatcher, child;
   let signedOut = false;
   try {
@@ -217,7 +218,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     if (managed) {
       const signalChild = signal => signalManagedProcess(child, signal);
       if (!acp) return await readStatusReport(child, signalChild);
-      return await runAcp(child, { operation, sessionId, cwd: workspace, args: printArgs, stdout, stderr, signalChild });
+      return await runAcp(child, { operation, sessionId, accountHome: home, history, onCreated, cwd: workspace, args: printArgs, stdout, stderr, signalChild });
     }
     const exitCode = await childExitCode(child);
     if (signedOut) {

@@ -525,3 +525,56 @@ test("simultaneous automatic launches select separate local accounts and a named
   }), /native launch failed/);
   assert.equal(launched.length, 1);
 });
+
+test("resume-fresh preserves the source and reopens the same imported conversation on retry", async t => {
+  const deps = fixture(t);
+  const { resumeFreshAgy } = await import("../../src/cli/commands/agy-resume-fresh.js");
+  const { enrollAgyConnection, withAgyConnection } = await import("../../src/credentials/agy-local.js");
+  const source = "53395568-650d-41c5-88d2-4c1d6b079c9a";
+  const target = "0947b33d-987c-42b2-84de-0698b7b4f4ee";
+  const homeDir = deps.env.HOME;
+  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(homeDir, "project-")));
+  for (const [label, email] of [["a", "a"], ["alias", "a"], ["b", "b"]]) {
+    await enrollAgyConnection(homeDir, label, home => writeFakeGrant(home, JSON.stringify({ id_token_email: email + "@example.invalid" })));
+  }
+  const seen = [];
+  const options = { label: "a", sessionId: source, invocation: { cwd, homeDir, config: {}, stderr: deps.stderr, env: deps.env }, isInteractive: true,
+    async runNative({ operation, sessionId, label, history, onCreated, cwd: project }) {
+      seen.push([operation, label, sessionId]);
+      assert.equal(project, cwd);
+      if (operation === "export") return { exitCode: 0, history: [{ type: "text", text: "Use teal. Fix the footer next." }] };
+      if (operation === "import") {
+        assert.equal(label, "b");
+        assert.match(history[0].text, /teal/);
+        onCreated(target);
+        return { exitCode: 0, sessionId: target };
+      }
+      assert.equal(operation, "resume");
+      assert.equal(sessionId, target);
+      await withAgyConnection(homeDir, "a", connection => assert.equal(connection.status, "ready"));
+      return { exitCode: 0 };
+    },
+  };
+  await assert.rejects(resumeFreshAgy({ ...options, destination: "alias" }), /same Google account/);
+  await withAgyConnection(homeDir, "b", async () => {
+    await assert.rejects(resumeFreshAgy(options), /No other enrolled/);
+    await assert.rejects(resumeFreshAgy({ ...options, destination: "b" }), /already in progress/);
+  });
+  await assert.rejects(resumeFreshAgy({ ...options, isInteractive: false }), /interactive terminal/);
+  assert.deepEqual(await resumeFreshAgy(options), { exitCode: 0 });
+  assert.deepEqual(await resumeFreshAgy(options), { exitCode: 0 });
+  assert.equal(seen.filter(([op]) => op === "import").length, 1);
+  assert.equal(seen.filter(([op]) => op === "resume").length, 2);
+  let attempts = 0;
+  const interrupted = { ...options, destination: "b", async runNative(args) {
+    if (args.operation === "import") { attempts++; args.onCreated(target); return { exitCode: 1 }; }
+    return options.runNative(args);
+  } };
+  assert.deepEqual(await resumeFreshAgy(interrupted), { exitCode: 1 });
+  await assert.rejects(resumeFreshAgy(interrupted), /interrupted/);
+  assert.equal(attempts, 1);
+  // Exercise the normal argument parser and command dispatch, including --to.
+  await assert.rejects(runCli(["agy", "resume-fresh", "a", source, "--to", "alias"], {
+    ...deps, cwd, isInteractive: true, runAgyNativeImpl: options.runNative,
+  }), /same Google account/);
+});

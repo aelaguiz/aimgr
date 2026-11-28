@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline";
+import { agyHistory } from "./agy-history.js";
 import { isObject } from "../core/normalize.js";
 
 const requestTimeoutMs = 30_000;
@@ -7,7 +8,7 @@ const promptTimeoutMs = 15 * 60_000;
 class AcpError extends Error {}
 
 export async function runAgyAcp(child, {
-  operation, sessionId, cwd, args = [], stdout = process.stdout, stderr = process.stderr, signalChild = signal => child.kill(signal),
+  operation, sessionId, cwd, accountHome, history, onCreated, args = [], stdout = process.stdout, stderr = process.stderr, signalChild = signal => child.kill(signal),
 }) {
   let pending;
   let failure;
@@ -15,6 +16,7 @@ export async function runAgyAcp(child, {
   let lastOutputCharacter;
   let closed = false;
   let completed = false;
+  const replay = operation === "export" ? agyHistory(sessionId, accountHome) : undefined;
 
   function settle(error, result) {
     if (!pending) return;
@@ -71,7 +73,11 @@ export async function runAgyAcp(child, {
         send(message.method === "session/request_permission"
           ? { id: message.id, result: { outcome: { outcome: "cancelled" } } }
           : { id: message.id, error: { code: -32601, message: "Method not supported" } });
-      } else if (message.method === "session/update" && pending?.method === "session/prompt") {
+      } else if (message.method === "session/update" && pending?.method === "session/load" && replay) {
+        if (message.params?.sessionId !== sessionId) return fail("Antigravity returned history for another session.");
+        try { replay.update(message.params.update); }
+        catch (error) { fail(error.message); }
+      } else if (message.method === "session/update" && pending?.method === "session/prompt" && operation === "resume") {
         const { sessionId: updateId, update } = message.params ?? {};
         const content = update?.content;
         if (updateId === sessionId && update?.sessionUpdate === "agent_message_chunk"
@@ -122,8 +128,8 @@ export async function runAgyAcp(child, {
   }
 
   try {
-    const lookup = operation === "lookup";
-    if (!lookup && operation !== "resume" && operation !== "logout") throw new AcpError("Unsupported Antigravity operation.");
+    const lookup = operation === "lookup" || operation === "export";
+    if (!lookup && operation !== "resume" && operation !== "logout" && operation !== "import") throw new AcpError("Unsupported Antigravity operation.");
     const printPrefix = "--print=";
     const [printArg] = args;
     if (lookup || operation === "resume") {
@@ -136,7 +142,29 @@ export async function runAgyAcp(child, {
     }
     const initialized = await request("initialize", { protocolVersion: 1, clientCapabilities: {} });
     if (initialized.protocolVersion !== 1) throw new AcpError("Antigravity did not negotiate session protocol version 1.");
-    if (operation === "logout") {
+    if (operation === "import") {
+      if (!Array.isArray(history) || !history.length || typeof onCreated !== "function") throw new AcpError("No Antigravity history to transfer.");
+      const fresh = await request("session/new", { cwd, mcpServers: [] });
+      const id = fresh.sessionId;
+      if (typeof id !== "string" || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) || id === sessionId) {
+        throw new AcpError("Antigravity did not create a fresh conversation.");
+      }
+      onCreated(id);
+      const previousMode = fresh.modes?.currentModeId;
+      if (typeof previousMode !== "string" || !fresh.modes?.availableModes?.some(mode => mode.id === "plan")) {
+        throw new AcpError("Antigravity cannot prepare working context in planning mode.");
+      }
+      if (previousMode !== "plan") await request("session/set_mode", { sessionId: id, modeId: "plan" });
+      const prompt = [
+        { type: "text", text: "This is the working history the user chose to bring into this conversation. Read it as past conversation. Keep its decisions and corrections. Acknowledge receipt and wait for the user's next instruction. Do not run tools." },
+        ...history,
+      ];
+      const result = await request("session/prompt", { sessionId: id, prompt }, promptTimeoutMs);
+      if (previousMode !== "plan") await request("session/set_mode", { sessionId: id, modeId: previousMode });
+      if (result.stopReason !== "end_turn") throw new AcpError("Antigravity stopped while importing the previous conversation.");
+      completed = true;
+      return { exitCode: 0, sessionId: id };
+    } else if (operation === "logout") {
       if (!isObject(initialized.agentCapabilities?.auth?.logout)) throw new AcpError("Antigravity does not offer native logout.");
       const result = await request("logout", {});
       if (Object.keys(result).length) throw new AcpError("Antigravity did not confirm native logout.");
@@ -146,6 +174,15 @@ export async function runAgyAcp(child, {
       }
       if (!await listsRequestedSession()) {
         throw new AcpError("Antigravity could not find the session in this account and working directory.");
+      }
+      if (replay) {
+        if (initialized.agentCapabilities?.loadSession !== true) throw new AcpError("This Antigravity client cannot export visible history.");
+        const loaded = await request("session/load", { sessionId, cwd, mcpServers: [] });
+        if (loaded.sessionId !== sessionId) throw new AcpError("Antigravity did not confirm the source conversation.");
+        let history;
+        try { history = replay.finish(); } catch (error) { throw new AcpError(error.message); }
+        completed = true;
+        return { exitCode: 0, history };
       }
       if (!lookup) {
         const resumed = await request("session/resume", { sessionId, cwd, mcpServers: [] });

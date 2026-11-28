@@ -108,7 +108,7 @@ function privateText(file, limit) {
   }
 }
 
-function grantOwner(accountHome) {
+export function agyGrantOwner(accountHome) {
   if (!nativeGrantExists(accountHome)) return null;
   const file = path.join(accountHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
   const text = privateText(file, 64 * 1024);
@@ -124,7 +124,7 @@ const ownerFile = accountHome => path.join(path.dirname(accountHome), "native-ow
 // Hold the connection lock while binding an existing enrollment on its first terminal launch.
 // Google's token refresh may replace the file while preserving the Google account.
 export function watchAgyTerminalOwner(accountHome, onSignOut) {
-  const owner = grantOwner(accountHome);
+  const owner = agyGrantOwner(accountHome);
   if (!owner) throw stateError();
   const binding = ownerFile(accountHome);
   if (!lstat(binding)) {
@@ -141,7 +141,7 @@ export function watchAgyTerminalOwner(accountHome, onSignOut) {
     if (!stopped) { stopped = true; onSignOut(); }
   };
   const check = () => {
-    try { if (grantOwner(accountHome) !== owner) revoke(); }
+    try { if (agyGrantOwner(accountHome) !== owner) revoke(); }
     catch { revoke(); }
   };
   const watcher = fs.watch(path.join(accountHome, ".gemini", "antigravity-cli"), (event, name) => {
@@ -164,7 +164,7 @@ function inspectConnection(connection, label) {
     const enrolled = nativeGrantExists(accountHome);
     const binding = ownerFile(accountHome);
     const expected = enrolled && lstat(binding) ? privateText(binding, 64) : null;
-    return enrolled && (expected === null || expected === grantOwner(accountHome))
+    return enrolled && (expected === null || expected === agyGrantOwner(accountHome))
       ? { label, status: "ready", accountHome, profileRef }
       : { label, status: "needs-sign-in", profileRef };
   } catch {

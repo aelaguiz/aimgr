@@ -11,6 +11,7 @@ aim agy run
 aim agy run <label>
 aim agy run <label> -- --print "Summarize the project"
 aim agy resume <label> <conversation-id>
+aim agy resume-fresh <source-label> <conversation-id> --to <destination-label>
 aim agy resume <label> <conversation-id> -- --print "Continue"
 ```
 

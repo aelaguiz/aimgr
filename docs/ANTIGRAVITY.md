@@ -19,11 +19,14 @@ project uses that directory.
 | `aim agy login work` | Enroll a Google account on this machine. |
 | `aim agy run work -- --print "Summarize the project"` | Print a single response and exit. |
 | `aim agy resume work <conversation-id>` | Reopen the conversation in its original workspace with the same account and machine. Add `-- --print "Continue"` for one response. |
+| `aim agy resume-fresh work <conversation-id> --to personal` | Carry the visible working history into a fresh conversation on a different enrolled Google account, then open that conversation in the native terminal. Omit `--to personal` to select another available account. |
 | `aim agy status work` | Show the local grant, launch availability and Google's most recent quota reading. |
 | `aim agy privacy status` | Verify the selected local runtime offline. |
 | `aim agy refresh work` | Request a fresh quota reading. |
 | `aim cluster status` | See which machines have each account and its latest quota. |
 | `aim agy logout work` | Ask the native CLI to sign the account out on this machine. |
+
+A cross-account continuation reads the original client’s visible conversation from the original workspace. It sends that working context to the destination account in one model turn. AI Manager records the new conversation ID locally before submitting the turn so a retry can locate it. The Google account grants and private application stores stay separate. Task text, paths and files you choose to carry can still identify the project or its author.
 
 To enroll, choose a new label and enter the Google email when prompted. Open the
 URL in that account’s existing browser profile, verify the address in Google's

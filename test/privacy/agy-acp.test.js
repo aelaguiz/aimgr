@@ -181,3 +181,45 @@ test("interactive resume looks up the original account and workspace before Goog
     assert.deepEqual(agent.requests.map(r => r.method), ["initialize", "session/list"]);
   }
 });
+
+test("loads visible working history under its owner and sends only a new ID to the destination", async () => {
+  const oldId = "33b477b2-6819-4435-bd53-f71072495cfc";
+  const newId = "feb90963-0db1-49b0-a5fb-29138ce64643";
+  const source = mockAgy({
+    initialize: { result: { ...initialize, agentCapabilities: { ...initialize.agentCapabilities, loadSession: true } } },
+    "session/list": { result: { sessions: [{ sessionId: oldId, cwd }] } },
+    "session/load": ({ message, send }) => {
+      const notify = event => send({ method: "session/update", params: { sessionId: oldId, update: event } });
+      const messageChunk = (sessionUpdate, text) => notify({ sessionUpdate, content: { type: "text", text } });
+      messageChunk("user_message_chunk", "Use blue. Context " + oldId.slice(0, 16));
+      messageChunk("user_message_chunk", oldId.slice(16));
+      messageChunk("agent_thought_chunk", "private-thinking-canary");
+      messageChunk("agent_message_chunk", "Made the change.");
+      notify({ sessionUpdate: "tool_call_update", toolCallId: "old-tool-canary", rawInput: { internal: "private-envelope" },
+        content: [{ type: "content", content: { type: "text", text: "3 tests passed." } }] });
+      messageChunk("user_message_chunk", "Correction: use teal. Next, fix the footer.");
+      send({ id: message.id, result: { sessionId: oldId } });
+    },
+  });
+  const { exitCode, history } = await source.run({ operation: "export", sessionId: oldId, accountHome: "/original/private/home" });
+  assert.equal(exitCode, 0);
+  assert.equal(source.output(), "");
+  assert.deepEqual(source.requests.map(x => x.method), ["initialize", "session/list", "session/load"]);
+  let created;
+  const destination = mockAgy({
+    initialize: { result: initialize }, "session/new": { result: { sessionId: newId,
+      modes: { currentModeId: "default", availableModes: [{ id: "plan" }] } } }, "session/set_mode": { result: {} },
+    "session/prompt": ({ message, send }) => {
+      assert.equal(created, newId);
+      assert.equal(message.params.sessionId, newId);
+      const payload = JSON.stringify(message.params.prompt);
+      assert.match(payload, /Use blue.*Made the change.*3 tests passed.*Correction: use teal.*fix the footer/);
+      assert.doesNotMatch(payload, /33b477b2|private-thinking-canary|old-tool-canary|private-envelope/);
+      send({ id: message.id, result: { stopReason: "end_turn" } });
+    },
+  });
+  assert.deepEqual(await destination.run({ operation: "import", sessionId: oldId, history, onCreated: id => { created = id; } }),
+    { exitCode: 0, sessionId: newId });
+  assert.deepEqual(destination.requests.map(x => x.method), ["initialize", "session/new", "session/set_mode", "session/prompt", "session/set_mode"]);
+  assert.doesNotMatch(JSON.stringify(destination.requests), new RegExp(oldId));
+});
