@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Check the official Antigravity 1.5.18 account setting in an empty workspace."""
+"""Read the signed-in plan or check the sharing setting in the native empty-workspace UI."""
 import errno
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import pty
@@ -52,7 +53,29 @@ def checked_log(log, required=True):
         return synced
 
 
-def check(command, log, console):
+# In 1.5.18 the welcome card's second line holds the signed-in account.
+# Some plans arrive asynchronously in a cursor-only update to that cell.
+def signed_in_plan(raw, owner):
+    cards = list(re.finditer(rb'Antigravity CLI v?\d+\.\d+\.\d+', raw))
+    if not cards:
+        return None
+    card = raw[cards[-1].end():]
+    lines = CSI.sub(b'', card).splitlines()
+    if len(lines) < 2:
+        return None
+    account = re.search(rb'([^\s@()]+@[^\s@()]+)(?: +\(([^()\r\n]{1,63})\))? *$', lines[1])
+    if not account or hashlib.sha256(account[1].lower()).hexdigest() != owner:
+        return None
+    if account[2]:
+        return account[2].decode('ascii', 'replace')
+    # An incremental paint appends the branded tier by itself at the cursor.
+    # The renderer can update other rows in this frame or the next one.
+    update = re.search(rb'\x1b\[\d{1,3}C \(((?:Google (?:One )?AI|Antigravity) [A-Za-z0-9 +_-]{1,45})\)(?=[\r\n\x1b])', card)
+    if update:
+        return update[1].decode('ascii')
+
+
+def check(command, log, console, plan_owner=None):
     log.unlink(missing_ok=True)
     fixed_size = struct.pack('HHHH', 42, 140, 0, 0)
     size = fcntl.ioctl(0, termios.TIOCGWINSZ, fixed_size) if console else fixed_size
@@ -65,7 +88,7 @@ def check(command, log, console):
         finally:
             os._exit(125)
 
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + (12 if plan_owner else 30)
     recent = b''
     phase = 'startup'
     onboarding = False
@@ -100,6 +123,13 @@ def check(command, log, console):
                     identified_terminal = True
                 screen = CSI.sub(b'', recent)
                 setup = any(text in screen for text in (b'Choose your color scheme', b'Terms of Service', b'Data Use'))
+                if plan_owner:
+                    if setup:
+                        raise Unverified("Account setup is incomplete.")
+                    plan = signed_in_plan(recent, plan_owner)
+                    if plan:
+                        return plan
+                    continue
                 if phase == 'startup' and setup:
                     if not console:
                         raise Unverified("Finish Google’s first-run setup once with aim agy run in a terminal.")
@@ -148,6 +178,8 @@ def check(command, log, console):
                     raise Unverified("Antigravity setup was cancelled.")
                 if key in SETUP_KEYS:
                     os.write(master, key)
+        if plan_owner:
+            raise Unverified("The signed-in account plan was unavailable.")
         raise Unverified("Google’s client did not confirm that interaction sharing is off.")
     finally:
         if saved_tty:
@@ -185,6 +217,11 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGINT, cancel)
     try:
+        if sys.argv[2] == '--plan':
+            if not re.fullmatch('[a-f0-9]{64}', sys.argv[3]):
+                raise Unverified("Missing account identity.")
+            print(check(sys.argv[4:], log, False, plan_owner=sys.argv[3]))
+            sys.exit(0)
         changed = check(sys.argv[2:], log, os.isatty(0) and os.isatty(2))
         checked_log(log)
         if changed:

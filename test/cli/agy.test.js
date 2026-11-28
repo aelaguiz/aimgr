@@ -55,8 +55,12 @@ test("refresh stores only the selected connection's native quota and exposes it 
   const quota = { groups: [{ name: "Gemini Models", description: "private@synthetic.invalid", buckets: [
     { id: "provider-specific", window: "weekly", remaining_fraction: 0.82, reset_time: "2026-11-23T17:00:00Z" },
     { window: "5h", remaining_amount: 0 },
+  ] }, { name: "Claude and GPT Models", buckets: [
+    { window: "5h", remaining_fraction: 0.91 }, { window: "weekly", remaining_fraction: 0.99 },
   ] }, { name: "private@synthetic.invalid", buckets: [{ window: "weekly", remaining_fraction: 0.2 }] }] };
   let usageTurns = 0;
+  let creditsPlan = "Google AI Pro";
+  let bannerPlan;
   const runAgyNativeImpl = (invocation) => {
     const { operation, accountHome, label, args } = invocation;
     calls.push(operation);
@@ -64,7 +68,10 @@ test("refresh stores only the selected connection's native quota and exposes it 
     assert.equal(label, "first");
     assert.deepEqual(args, []);
     if (operation === "usage") return native(operation, quota, usageTurns);
-    if (operation === "credits") return native(operation, { plan_name: "Google AI Pro", upgrade_uri: "https://private.invalid" });
+    if (operation === "credits") return creditsPlan === null ? { exitCode: 1 } : native(operation, {
+      plan_name: creditsPlan, remaining_credits: 100, upgrade_uri: "https://private.invalid",
+    });
+    if (operation === "plan") return { exitCode: bannerPlan ? 0 : 1, statusReport: bannerPlan };
     assert.equal(operation, "logout");
     fs.unlinkSync(grantPath(accountHome));
     return { exitCode: 0 };
@@ -85,15 +92,35 @@ test("refresh stores only the selected connection's native quota and exposes it 
     { id: "gemini-5h", remainingAmount: 0 },
   ] });
   assert.equal(fs.existsSync(path.join(deps.root, "second", "status.json")), false);
+  // Older installs persisted all four groups. A warm read normalizes that
+  // existing cache even when no native refresh is due.
+  fs.writeFileSync(statusPath, JSON.stringify({ ...observation, lastAttemptAtMs, buckets: [
+    ...observation.buckets, { id: "claude-gpt-weekly", disabled: true }, { id: "claude-gpt-5h", remainingAmount: 9 },
+  ] }));
   const detail = JSON.parse(await runCli(["agy", "status", "first", "--json"], connected));
   const general = JSON.parse(await runCli(["status", "--json"], connected));
   assert.deepEqual(detail.connections[0].observation, observation);
   assert.deepEqual(general.agy.connections[0].observation, observation);
   assert.ok(!general.agy.connections[1].observation);
   assert.deepEqual(calls, ["login", "login", "usage", "credits"]);
+  for (const [credits, banner, expected] of [
+    [undefined, "Google AI Ultra", "Ultra"],
+    [null, "Antigravity Starter Quota", "Starter"],
+    [undefined, "Unknown private plan", undefined],
+    [null, undefined, undefined],
+  ]) {
+    creditsPlan = credits;
+    bannerPlan = banner;
+    await runCli(["agy", "refresh", "first"], connected);
+    const row = JSON.parse(await runCli(["agy", "status", "first", "--json"], connected)).connections[0];
+    assert.equal(row.observation.plan, expected);
+    assert.deepEqual(row.observation.buckets, observation.buckets);
+    assert.deepEqual(calls.slice(-3), ["usage", "credits", "plan"]);
+  }
+  const lastGood = fs.readFileSync(statusPath, "utf8");
   usageTurns = 1;
   await assert.rejects(runCli(["agy", "refresh", "first"], connected), /did not return supported status fields/);
-  assert.equal(fs.readFileSync(statusPath, "utf8"), snapshot);
+  assert.equal(fs.readFileSync(statusPath, "utf8"), lastGood);
   await assert.rejects(runCli(["agy", "refresh", "first", "--", "other"], connected), /native Antigravity arguments/);
   await runCli(["agy", "logout", "first"], connected);
   assert.equal(fs.existsSync(statusPath), false);

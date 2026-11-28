@@ -23,10 +23,10 @@ work folders. Your other home files keep their existing protections.
 | `aim agy run work -- --print "Summarize the project"` | Print a single response and exit. |
 | `aim agy resume work <conversation-id>` | Reopen the conversation in its original workspace with the same account and machine. Add `-- --print "Continue"` for one response. |
 | `aim agy resume-fresh work <conversation-id> --to personal` | Carry the visible working history into a fresh conversation on a different enrolled Google account, then open that conversation in the native terminal. Omit `--to personal` to select another available account. |
-| `aim agy status work` | Show the local grant, launch availability and Google's most recent quota reading. |
+| `aim agy status work` | Show the local grant, launch availability, signed-in plan and Gemini usage limits. |
 | `aim agy privacy status` | Verify the selected local runtime offline. |
-| `aim agy refresh work` | Request a fresh quota reading. |
-| `aim cluster status` | See which machines have each account and its latest quota. |
+| `aim agy refresh work` | Refresh the plan and Gemini quota windows. |
+| `aim cluster status` | See which machines have each account, its plan and its latest Gemini quota. |
 | `aim agy logout work` | Ask the native CLI to sign the account out on this machine. |
 
 Before opening your project or sending a continuation, AI Manager checks the account’s optional interaction-sharing setting with Google’s client in an empty workspace. It switches sharing off if needed and checks the saved choice again. If Google cannot confirm the setting, AIM stops before sending your task.

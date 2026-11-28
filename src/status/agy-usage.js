@@ -13,7 +13,17 @@ export async function refreshAgyUsage(connection, { homeDir, config, env, nowMs,
   let credits;
   try { credits = await runAgyNativeImpl({ ...request, operation: "credits" }); }
   catch { /* The quota response can still be used. */ }
-  const observation = parseAgyNativeObservation(usage.statusReport, credits?.exitCode === 0 ? credits.statusReport : undefined, nowMs);
+  const creditsReport = credits?.exitCode === 0 ? credits.statusReport : undefined;
+  let observation = parseAgyNativeObservation(usage.statusReport, creditsReport, nowMs);
+  if (!observation?.plan) {
+    // Personal paid and starter accounts can omit plan_name from /credits.
+    try {
+      const banner = await runAgyNativeImpl({ ...request, operation: "plan" });
+      if (banner?.exitCode === 0) {
+        observation = parseAgyNativeObservation(usage.statusReport, creditsReport, nowMs, banner.statusReport?.trim());
+      }
+    } catch { /* Keep Gemini quota when the signed-in banner is unavailable. */ }
+  }
   if (!observation) throw new Error(`Antigravity did not return supported status fields for ${label}.`);
   return observation;
 }

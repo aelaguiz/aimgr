@@ -9,7 +9,7 @@ import { admitAgyArtifact } from "./agy-artifacts.js";
 import { stageLaunchEnvironment } from "./launch-environment.js";
 import { canonicalWorkingPath, workingDirectories } from "./working-directories.js";
 import { prepareAgyNativeRoute } from "../network/agy-native-route.js";
-import { watchAgyTerminalOwner } from "../credentials/agy-local.js";
+import { agyGrantOwner, watchAgyTerminalOwner } from "../credentials/agy-local.js";
 
 const valueFlags = new Set([
   "--print", "--model", "--effort", "--mode", "--output-format", "--print-timeout",
@@ -115,7 +115,7 @@ async function readStatusReport(child, signalChild) {
 
 /** The admitted launcher enforces the privacy policy and starts native agy.
  * Sign-in inherits the terminal. ACP keeps its protocol on separate pipes. */
-async function verifyAgyAccountSharing({ artifact, config, label, profileRef, platform, home, env, isInteractive, prepareRoute, spawnImpl }) {
+async function checkAgyAccount({ planOwner, artifact, config, label, profileRef, platform, home, env, isInteractive, prepareRoute, spawnImpl }) {
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
   let fd, route;
   try {
@@ -123,11 +123,14 @@ async function verifyAgyAccountSharing({ artifact, config, label, profileRef, pl
     route = await prepareRoute({ config, label, profileRef, artifact, args, platform });
     fd = stageLaunchEnvironment(nativeEnvironment({ ...env, TERM: "xterm-256color" }, home, route.proxyUrl, route.httpsFilter), scratch);
     const checker = fileURLToPath(new URL("../../scripts/agy-account-sharing.py", import.meta.url));
-    const child = spawnImpl("/usr/bin/python3", ["-I", checker, scratch, route.command, ...route.args], {
-      cwd: scratch, env: { PATH: "/usr/bin:/bin" }, stdio: [isInteractive ? "inherit" : "ignore", "ignore", "inherit", fd],
+    const checkArgs = planOwner ? ["--plan", planOwner] : [];
+    const stdio = planOwner ? ["ignore", "pipe", "ignore"] : [isInteractive ? "inherit" : "ignore", "ignore", "inherit"];
+    const child = spawnImpl("/usr/bin/python3", ["-I", checker, scratch, ...checkArgs, route.command, ...route.args], {
+      cwd: scratch, env: { PATH: "/usr/bin:/bin" }, stdio: [...stdio, fd],
     });
     fs.closeSync(fd);
     fd = undefined;
+    if (planOwner) return await readStatusReport(child, () => child.kill("SIGTERM"));
     return { exitCode: await childExitCode(child) };
   } finally {
     route?.close?.();
@@ -147,14 +150,14 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   prepareRoute = prepareAgyNativeRoute,
   runAcp = runAgyAcp,
   watchOwner = watchAgyTerminalOwner,
-  verifySharing = verifyAgyAccountSharing,
+  verifySharing = checkAgyAccount,
 } = {}) {
   const login = operation === "login";
   const logout = operation === "logout";
   const interactive = (operation === "run" || operation === "resume") && !args?.length;
   const managementSession = ["lookup", "export", "import"].includes(operation);
   const acp = managementSession || (operation === "resume" && !interactive) || logout;
-  const status = operation === "usage" || operation === "credits";
+  const status = ["usage", "credits", "plan"].includes(operation);
   const managed = acp || status;
   const privateWorkspace = status || login || logout;
   if (!login && !interactive && !acp && !status && operation !== "run") throw new Error("Unsupported Antigravity operation.");
@@ -179,6 +182,11 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   if (login && !emailAddress.test(account)) throw new Error("Antigravity requires a Google account address.");
 
   const home = fs.realpathSync(accountHome);
+  if (operation === "plan") {
+    const planOwner = agyGrantOwner(home);
+    if (!planOwner) return { exitCode: 1 };
+    return checkAgyAccount({ planOwner, artifact, config, label, profileRef, platform, home, env, prepareRoute, spawnImpl });
+  }
   if (["run", "import", "resume"].includes(operation)) {
     const sharing = await verifySharing({ artifact, config, label, profileRef, platform, home, env, isInteractive, prepareRoute, spawnImpl });
     if (sharing.exitCode !== 0) return sharing;
