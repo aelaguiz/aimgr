@@ -495,8 +495,9 @@ test("simultaneous automatic launches select separate local accounts and a named
   const started = new Promise(resolve => { bothEntered = resolve; });
   const release = new Promise(resolve => { finish = resolve; });
   const parallel = {
-    ...deps, readLocalAgyStatusImpl: () => ready,
-    async runAgyNativeImpl({ label, operation, accountHome }) {
+    ...deps, cwd: deps.env.HOME, readLocalAgyStatusImpl: () => ready,
+    async runAgyNativeImpl({ label, operation, accountHome, cwd }) {
+      assert.equal(cwd, deps.env.HOME);
       assert.equal(operation, "run");
       assert.equal(accountHome, path.join(deps.root, label, "home"));
       entered.push(label);
@@ -526,20 +527,21 @@ test("simultaneous automatic launches select separate local accounts and a named
   assert.equal(launched.length, 1);
 });
 
-test("resume-fresh preserves the source and reopens the same imported conversation on retry", async t => {
+for (const fromHome of [false, true]) test(`resume-fresh from ${fromHome ? "home" : "a project"} preserves the source and reuses the imported conversation on retry`, async t => {
   const deps = fixture(t);
   const { resumeFreshAgy } = await import("../../src/cli/commands/agy-resume-fresh.js");
   const { enrollAgyConnection, withAgyConnection } = await import("../../src/credentials/agy-local.js");
   const source = "53395568-650d-41c5-88d2-4c1d6b079c9a";
   const target = "0947b33d-987c-42b2-84de-0698b7b4f4ee";
   const homeDir = deps.env.HOME;
-  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(homeDir, "project-")));
+  const cwd = fs.realpathSync(fromHome ? homeDir : fs.mkdtempSync(path.join(homeDir, "project-")));
   for (const [label, email] of [["a", "a"], ["alias", "a"], ["b", "b"]]) {
     await enrollAgyConnection(homeDir, label, home => writeFakeGrant(home, JSON.stringify({ id_token_email: email + "@example.invalid" })));
   }
   const seen = [];
   const options = { label: "a", sessionId: source, invocation: { cwd, homeDir, config: {}, stderr: deps.stderr, env: deps.env }, isInteractive: true,
-    async runNative({ operation, sessionId, label, history, onCreated, cwd: project }) {
+    async runNative({ operation, sessionId, label, history, onCreated, cwd: project, accountHome }) {
+      assert.equal(accountHome, path.join(deps.root, label, "home"));
       seen.push([operation, label, sessionId]);
       assert.equal(project, cwd);
       if (operation === "export") return { exitCode: 0, history: [{ type: "text", text: "Use teal. Fix the footer next." }] };
@@ -566,6 +568,7 @@ test("resume-fresh preserves the source and reopens the same imported conversati
   assert.deepEqual(await resumeFreshAgy({ ...options, destination: "b" }), { exitCode: 0 });
   assert.equal(seen.filter(([op]) => op === "import").length, 1);
   assert.equal(seen.filter(([op]) => op === "resume").length, 3);
+  assert.equal(fs.existsSync(path.join(homeDir, "workspace", "antigravity")), false);
   let attempts = 0;
   const interrupted = { ...options, sessionId: "49705f31-a6a0-4eb0-9f2f-a20c504d61bd", destination: "b", async runNative(args) {
     if (args.operation === "import") { attempts++; args.onCreated(target); return { exitCode: 1 }; }

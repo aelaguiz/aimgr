@@ -90,33 +90,36 @@ test("hands the real terminal to the admitted vendor on macOS and Linux", async 
   }
 });
 
-test("reuses a durable private workspace for bare runs and exact resume launched from home", async t => {
+test("keeps the caller's directory for terminal, print and exact resume; only HOME selects the account", async t => {
   const { calls, deps, request } = fixture(t);
   const homeDir = path.dirname(request.cwd);
-  const expected = path.join(homeDir, "workspace", "antigravity", request.label);
-  const resumeId = "af42bcee-b692-49ea-923e-3b8c864fc044";
-  const atHome = { ...request, homeDir, cwd: homeDir, args: [] };
-  await runAgyNative(atHome, deps);
-  assert.equal(fs.statSync(expected).mode & 0o777, 0o700);
-  fs.writeFileSync(path.join(expected, "work"), "keep this");
-  deps.runAcp = async (_child, options) => {
-    assert.equal(options.operation, "lookup");
-    assert.equal(options.sessionId, resumeId);
-    assert.equal(options.cwd, expected);
-    return { exitCode: 0 };
-  };
-  await runAgyNative({ ...atHome, operation: "resume", sessionId: resumeId }, deps);
-  assert.deepEqual(calls.map(c => c.args[1]), ["terminal", "resume", "terminal"]);
-  assert.equal(calls.at(-1).args.at(-1), `--conversation=${resumeId}`);
-  assert.equal(fs.readFileSync(path.join(expected, "work"), "utf8"), "keep this");
-  assert.ok(calls.every(c => c.options.cwd === expected));
+  const alias = path.join(homeDir, "linked-project");
+  fs.symlinkSync(request.cwd, alias);
+  const sessionId = "af42bcee-b692-49ea-923e-3b8c864fc044";
+  for (const cwd of [homeDir, request.cwd, alias]) {
+    const expected = fs.realpathSync(cwd);
+    const run = { ...request, homeDir, cwd, args: [] };
+    deps.runAcp = async (_child, options) => {
+      assert.equal(options.cwd, expected);
+      assert.equal(options.sessionId, sessionId);
+      return { exitCode: 0 };
+    };
+    calls.length = 0;
+    await runAgyNative(run, deps);
+    await runAgyNative({ ...run, args: ["--print", "hello"] }, deps);
+    await runAgyNative({ ...run, operation: "resume", sessionId }, deps);
+    assert.deepEqual(calls.map(c => c.args[1]), ["terminal", "run", "resume", "terminal"]);
+    assert.equal(calls.at(-1).args.at(-1), `--conversation=${sessionId}`);
+    for (const call of calls) {
+      assert.equal(call.options.cwd, expected);
+      assert.deepEqual(call.args.slice(2, 4), [request.accountHome, expected]);
+      assert.ok(call.environment.includes(`HOME=${request.accountHome}`));
+    }
+  }
+  assert.equal(fs.existsSync(path.join(homeDir, "workspace", "antigravity")), false);
   deps.runAcp = async () => ({ exitCode: 1 });
-  assert.deepEqual(await runAgyNative({ ...atHome, operation: "resume", sessionId: resumeId }, deps), { exitCode: 1 });
+  assert.deepEqual(await runAgyNative({ ...request, homeDir, cwd: homeDir, operation: "resume", args: [], sessionId }, deps), { exitCode: 1 });
   assert.equal(calls.at(-1).args[1], "resume");
-  const other = path.join(path.dirname(expected), "another");
-  fs.symlinkSync(expected, other);
-  await assert.rejects(runAgyNative({ ...atHome, label: "another", args: [] }, deps), /private workspace/);
-  assert.equal(calls.length, 4);
 });
 
 test("status collection uses an empty workspace and captures only bounded native stdout", async t => {

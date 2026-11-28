@@ -282,7 +282,8 @@ int main(int argc,char **argv) {
     account_directory(account,state,login);
     private_scratch(scratch);
     canonical(workspace);
-    work_path(workspace,home,aimgr);
+    // The shell home is a valid cwd, but never a recursive project grant.
+    if (strcmp(workspace,home)) work_path(workspace,home,aimgr);
     for (int i=8;i<separator;i++) work_path(argv[i],home,aimgr);
     char **environment=read_environment(number(argv[6],1024));
     const char *proxy=proxy_endpoint(environment);
@@ -313,7 +314,7 @@ int main(int argc,char **argv) {
     fprintf(out,"ptrace (read,trace,readby,tracedby) peer=%s,\n",profile);
     subtree(out,account,"rwmlk");
     subtree(out,scratch,"rwlk");
-    subtree(out,workspace,"rwlk");
+    if (strcmp(workspace,home)) subtree(out,workspace,"rwlk");
     for (int i=8;i<separator;i++) subtree(out,argv[i],"rwlk");
     literal(out,vendor);fputs(" rm,\n",out);
     resolver_read(out);

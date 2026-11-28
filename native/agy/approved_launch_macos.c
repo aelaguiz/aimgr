@@ -186,11 +186,11 @@ static void related_home(FILE *out,const char *home,const char *suffix,const cha
 }
 
 static void runtime_reads(FILE *out,const char *vendor,const char *account,const char *scratch,
-                          const char *workspace,char **roots,int count,int hosts,int direct) {
+                          const char *project,char **roots,int count,int hosts,int direct) {
     rule(out,"literal",vendor);
     rule(out,"subpath",account);
     rule(out,"subpath",scratch);
-    rule(out,"subpath",workspace);
+    if (project) rule(out,"subpath",project);
     for (int i=0;i<count;i++) rule(out,"subpath",roots[i]);
     fputs("(literal \"/\")(literal \"/dev/null\")(literal \"/dev/random\")(literal \"/dev/urandom\")"
           "(subpath \"/System/Library\")(subpath \"/usr/bin\")(subpath \"/usr/lib\")(subpath \"/usr/libexec\")"
@@ -204,6 +204,7 @@ static void runtime_reads(FILE *out,const char *vendor,const char *account,const
 static void apply_policy(const char *self,const char *vendor,const char *home,const char *aimgr,
                          const char *account,const char *workspace,const char *scratch,
                          char **roots,int count,int port,int filter_port,int login,const char *tty_path) {
+    const char *project=strcmp(workspace,home) ? workspace : NULL;
     char *policy=NULL;
     size_t size=0;
     FILE *out=open_memstream(&policy,&size);
@@ -279,7 +280,7 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
     fputs("\n(allow network-bind network-inbound (local tcp \"localhost:*\"))\n"
           "(deny iokit-open)(deny ipc-posix*)\n(deny process-info* (require-not (target self)))\n"
           "(deny file-read* (require-not (require-any ",out);
-    runtime_reads(out,vendor,account,scratch,workspace,roots,count,stock_hosts(),!port);
+    runtime_reads(out,vendor,account,scratch,project,roots,count,stock_hosts(),!port);
     if (login) fputs("(literal \"/dev/tty\")(regex #\"^/dev/ttys[0-9]+$\")",out);
     if (*tty_path) { fputs("(literal \"/dev/tty\")",out); rule(out,"literal",tty_path); }
     fputs(")))\n(allow file-read-metadata ",out);
@@ -296,7 +297,7 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
     if (*tty_path) { fputs("(literal \"/dev/tty\")",out); rule(out,"literal",tty_path); }
     rule(out,"subpath",account);
     rule(out,"subpath",scratch);
-    rule(out,"subpath",workspace);
+    if (project) rule(out,"subpath",project);
     for (int i=0;i<count;i++) rule(out,"subpath",roots[i]);
     fputs(")))\n(deny file-read* file-write* (literal \"/System/Library/CoreServices/SystemVersion.plist\")",out);
     const char *protected[]={"Library",".config",".claude",".codex",".google",".ssh",".gnupg",".aws",".azure",
@@ -354,7 +355,8 @@ int main(int argc,char **argv) {
     account_directory(account,state,login);
     private_scratch(scratch);
     canonical(workspace);
-    work_path(workspace,home,aimgr);
+    // The shell home is a valid cwd, but never a recursive project grant.
+    if (strcmp(workspace,home)) work_path(workspace,home,aimgr);
     for (int i=0;i<count;i++) work_path(argv[8+i],home,aimgr);
 
     restore_environment(number(argv[6],1024));

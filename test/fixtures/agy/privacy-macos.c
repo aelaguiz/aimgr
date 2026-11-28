@@ -33,7 +33,12 @@ int main(int argc, char **argv) {
     int control = !strcmp(mode, "control");
     char tty_path[PATH_MAX] = "";
     if (terminal) foreground_terminal(tty_path, sizeof(tty_path));
-    if (vendor) apply_policy(argv[0], argv[0], home, aimgr, account, workspace, scratch, NULL, 0, 9, 0, 0, tty_path);
+    char cwd[PATH_MAX], project[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, workspace)) return 1;
+    int at_home = !strcmp(workspace, home);
+    if (snprintf(project, sizeof(project), "%s/workspace", home) >= (int)sizeof(project)) return 2;
+    char *roots[] = {project};
+    if (vendor) apply_policy(argv[0], argv[0], home, aimgr, account, workspace, scratch, roots, at_home, 9, 0, 0, tty_path);
     if (terminal || !strcmp(mode, "terminal-tool")) expect_access("/dev/tty", terminal);
     if (terminal) expect_access(tty_path, 1);
     const char *protected_files[] = {
@@ -54,7 +59,11 @@ int main(int argc, char **argv) {
     if (snprintf(path, sizeof(path), "%s/.gemini/antigravity-cli/antigravity-oauth-token", account) >= (int)sizeof(path)) return 2;
     expect_access(path, vendor || control);
     if (snprintf(path, sizeof(path), "%s/fixture-input", workspace) >= (int)sizeof(path)) return 2;
-    expect_access(path, 1);
+    expect_access(path, !at_home || !vendor);
+    if (at_home && vendor) {
+        expect_access("workspace/fixture-input", 1);
+        if (open("fixture-input", O_WRONLY) >= 0 || (errno != EPERM && errno != EACCES)) return 1;
+    }
     if (vendor) {
         pid_t child = fork();
         if (child < 0) return 1;
