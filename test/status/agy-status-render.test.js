@@ -108,7 +108,7 @@ test("cluster keeps the freshest Gemini quota and a recently verified plan durin
     } }])),
   ];
   const row = () => buildClusterPools(readings, { nowMs: NOW }).agy.accountRows[0].observation;
-  assert.deepEqual(row(), { plan: "Ultra", observedAtMs: NOW, buckets: [{ id: "gemini-weekly", remainingFraction: 0.3 }] });
+  assert.deepEqual(row(), { plan: "Ultra", planObservedAtMs: NOW - MINUTE, observedAtMs: NOW, buckets: [{ id: "gemini-weekly", remainingFraction: 0.3 }] });
   assert.match(accountRow(renderClusterStatusText(readings, { nowMs: NOW }), "work"), /Ultra.*30% left/);
   readings[0].view.agy.connections[0].observation.observedAtMs -= 10 * MINUTE;
   assert.equal(row().plan, undefined);

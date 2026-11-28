@@ -47,7 +47,7 @@ function logout({ operation, accountHome }) {
 test("refresh stores only the selected connection's native quota and exposes it in both local status views", async (t) => {
   const deps = fixture(t);
   const calls = [];
-  const now = Date.parse("2026-11-20T17:00:00Z");
+  let now = Date.parse("2026-11-20T17:00:00Z");
   const native = (name, data, numTurns = 0) => ({ exitCode: 0, statusReport: JSON.stringify({
     status: "SUCCESS", conversation_id: "", num_turns: numTurns,
     response: "private@synthetic.invalid /private/transcript", command: { name, data },
@@ -103,18 +103,26 @@ test("refresh stores only the selected connection's native quota and exposes it 
   assert.deepEqual(general.agy.connections[0].observation, observation);
   assert.ok(!general.agy.connections[1].observation);
   assert.deepEqual(calls, ["login", "login", "usage", "credits"]);
+  const planStart = now;
   for (const [credits, banner, expected] of [
     [undefined, "Google AI Ultra", "Ultra"],
     [null, "Antigravity Starter Quota", "Starter"],
+    [null, undefined, "Starter"],
+    [null, undefined, "Starter"],
     [undefined, "Unknown private plan", undefined],
     [null, undefined, undefined],
   ]) {
+    now += 6 * 60_000;
     creditsPlan = credits;
     bannerPlan = banner;
     await runCli(["agy", "refresh", "first"], connected);
     const row = JSON.parse(await runCli(["agy", "status", "first", "--json"], connected)).connections[0];
     assert.equal(row.observation.plan, expected);
     assert.deepEqual(row.observation.buckets, observation.buckets);
+    if (!banner && expected === "Starter") {
+      assert.equal(row.observation.planObservedAtMs, planStart + 12 * 60_000);
+      assert.match(await runCli(["agy", "status", "first"], connected), /Starter \(last seen (6|12)m ago\)/);
+    } else assert.equal(row.observation.planObservedAtMs, undefined);
     assert.deepEqual(calls.slice(-3), ["usage", "credits", "plan"]);
   }
   const lastGood = fs.readFileSync(statusPath, "utf8");

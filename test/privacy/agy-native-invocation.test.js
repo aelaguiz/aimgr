@@ -167,17 +167,17 @@ test("a plan check uses the selected grant and an empty workspace with no workin
   deps.spawnImpl = (command, args, opts) => {
     const child = spawn(command, args, opts);
     child.stdout = new PassThrough();
-    child.stdout.end("Google AI Ultra");
+    child.kill = () => {};
+    child.stdout.end("Antigravity CLI 1.5.18\r\nwork@synthetic.invalid (Google AI Ultra)");
     return child;
   };
   deps.resolveWorkingDirectories = () => assert.fail("a status check requested project access");
   assert.deepEqual(await runAgyNative(plan, deps), { exitCode: 0, statusReport: "Google AI Ultra" });
   const [{ command, args, options }] = calls;
   assert.equal(command, "/usr/bin/python3");
-  assert.equal(args[3], "--plan");
-  assert.match(args[4], /^[a-f0-9]{64}$/);
+  assert.equal(args[3], "--plan-screen");
   assert.deepEqual(options.stdio.slice(0, 3), ["ignore", "pipe", "ignore"]);
-  assert.deepEqual(args.slice(5), ["/approved/launcher", "v1", "sharing", plan.accountHome,
+  assert.deepEqual(args.slice(4), ["/approved/launcher", "v1", "sharing", plan.accountHome,
     options.cwd, options.cwd, "3", "0", "--"]);
   assert.equal(fs.existsSync(options.cwd), false);
 });

@@ -32,7 +32,10 @@ export function parseAgyObservation(value) {
   const plan = typeof value.plan === "string" ? plans.get(value.plan.toLowerCase()) : undefined;
   const buckets = value.buckets.map(parseBucket).filter(Boolean);
   if (new Set(buckets.map(({ id }) => id)).size !== buckets.length || (!plan && buckets.length === 0)) return null;
-  return { observedAtMs: value.observedAtMs, ...(plan ? { plan } : {}), buckets };
+  const planObservedAtMs = value.planObservedAtMs;
+  return { observedAtMs: value.observedAtMs, ...(plan ? { plan } : {}), buckets,
+    ...(plan && isTimestamp(planObservedAtMs) && planObservedAtMs < value.observedAtMs ? { planObservedAtMs } : {}),
+  };
 }
 
 function commandData(report, expectedCommand) {
