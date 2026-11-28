@@ -172,121 +172,54 @@ test("returns promptly when the native process exits before replying", async () 
   assert.match(agent.error(), /closed its session protocol/);
 });
 
-test("opens a native session, lists and selects an offered model, and runs successive turns", async () => {
-  const input = new PassThrough();
-  const model = {
-    id: "model", category: "model", type: "select", currentValue: "flash",
-    options: [{ group: "gemini", options: [{ value: "flash", name: "Gemini Flash" }, { value: "pro", name: "Gemini Pro" }] }],
-  };
-  const agent = mockAgy({
-    initialize: { result: initialize },
-    "session/new": { result: { sessionId, configOptions: [model] } },
-    "session/set_config_option": { result: { configOptions: [{ ...model, currentValue: "pro" }] } },
+test("interactive resume looks up the original account and workspace before Google's terminal starts", async () => {
+  for (const listed of [cwd, "/another-project"]) {
+    const agent = mockAgy({ initialize: { result: initialize },
+      "session/list": { result: { sessions: [{ sessionId, cwd: listed }] } },
+    });
+    assert.deepEqual(await agent.run({ operation: "lookup", args: [] }), { exitCode: listed === cwd ? 0 : 1 });
+    assert.deepEqual(agent.requests.map(r => r.method), ["initialize", "session/list"]);
+  }
+});
+
+test("loads visible working history under its owner and sends only a new ID to the destination", async () => {
+  const oldId = "33b477b2-6819-4435-bd53-f71072495cfc";
+  const newId = "feb90963-0db1-49b0-a5fb-29138ce64643";
+  const source = mockAgy({
+    initialize: { result: { ...initialize, agentCapabilities: { ...initialize.agentCapabilities, loadSession: true } } },
+    "session/list": { result: { sessions: [{ sessionId: oldId, cwd }] } },
+    "session/load": ({ message, send }) => {
+      const notify = event => send({ method: "session/update", params: { sessionId: oldId, update: event } });
+      const messageChunk = (sessionUpdate, text) => notify({ sessionUpdate, content: { type: "text", text } });
+      messageChunk("user_message_chunk", "Use blue. Context " + oldId.slice(0, 16));
+      messageChunk("user_message_chunk", oldId.slice(16));
+      messageChunk("agent_thought_chunk", "private-thinking-canary");
+      messageChunk("agent_message_chunk", "Made the change.");
+      notify({ sessionUpdate: "tool_call_update", toolCallId: "old-tool-canary", rawInput: { internal: "private-envelope" },
+        content: [{ type: "content", content: { type: "text", text: "3 tests passed." } }] });
+      messageChunk("user_message_chunk", "Correction: use teal. Next, fix the footer.");
+      send({ id: message.id, result: { sessionId: oldId } });
+    },
+  });
+  const { exitCode, history } = await source.run({ operation: "export", sessionId: oldId, accountHome: "/original/private/home" });
+  assert.equal(exitCode, 0);
+  assert.equal(source.output(), "");
+  assert.deepEqual(source.requests.map(x => x.method), ["initialize", "session/list", "session/load"]);
+  let created;
+  const destination = mockAgy({
+    initialize: { result: initialize }, "session/new": { result: { sessionId: newId,
+      modes: { currentModeId: "default", availableModes: [{ id: "plan" }] } } }, "session/set_mode": { result: {} },
     "session/prompt": ({ message, send }) => {
-      send(update("other-session", "private update from the wrong session"));
-      send(update(sessionId, "Response to " + message.params.prompt[0].text));
+      assert.equal(created, newId);
+      assert.equal(message.params.sessionId, newId);
+      const payload = JSON.stringify(message.params.prompt);
+      assert.match(payload, /Use blue.*Made the change.*3 tests passed.*Correction: use teal.*fix the footer/);
+      assert.doesNotMatch(payload, /33b477b2|private-thinking-canary|old-tool-canary|private-envelope/);
       send({ id: message.id, result: { stopReason: "end_turn" } });
     },
   });
-  const lines = ["/model", "/model Gemini Pro", " /logout", "/login", "one", "two", "/exit"];
-  let terminal = "";
-  assert.deepEqual(await agent.run({
-    operation: "interactive", label: "fixture", args: [], stdin: input,
-    stderr: { write(chunk) {
-      terminal += chunk;
-      if (chunk === "agy> ") setImmediate(() => input.write(lines.shift() + "\n"));
-    } },
-  }), { exitCode: 0 });
-  assert.equal(agent.output(), "Response to one\nResponse to two\n");
-  assert.match(terminal, /Antigravity \(fixture\) in \/admitted\/workspace/);
-  assert.match(terminal, /Gemini Flash \[flash\] \(current\)/);
-  assert.match(terminal, /Model: Gemini Pro/);
-  assert.deepEqual(agent.requests.map(({ method }) => method),
-    ["initialize", "session/new", "session/set_config_option", "session/prompt", "session/prompt"]);
-  assert.deepEqual(agent.requests[1].params, { cwd, mcpServers: [] });
-  assert.deepEqual(agent.requests[2].params, { sessionId, configId: "model", value: "pro" });
-  assert.ok(agent.requests.slice(2).every(request => request.params.sessionId === sessionId));
-});
-
-test("interactive tools require a scoped operator choice and cannot use ambient client capabilities", async () => {
-  const input = new PassThrough();
-  const options = [
-    { kind: "allow_always", optionId: "unsafe-default" },
-    { kind: "allow_once", optionId: "allow" },
-    { kind: "reject_once", optionId: "deny" },
-  ];
-  let promptId;
-  const agent = mockAgy({
-    initialize: { result: initialize },
-    "session/new": { result: { sessionId } },
-    "session/prompt": ({ message, send }) => {
-      promptId = message.id;
-      send({ id: "host-fs", method: "fs/read_text_file", params: { path: "/private" } });
-      send({ id: "unrelated", method: "session/request_permission", params: { sessionId: "another-session", options } });
-      send({ id: "tool", method: "session/request_permission", params: {
-        sessionId, options, toolCall: { title: "\u001b[1mRead example.txt" },
-      } });
-    },
-    clientReply: ({ message, send }) => {
-      if (message.id === "tool") send({ id: promptId, result: { stopReason: "end_turn" } });
-    },
-  });
-  let terminal = "";
-  let next = "Read example.txt";
-  assert.deepEqual(await agent.run({
-    operation: "interactive", label: "fixture", args: [], stdin: input,
-    stderr: { write(chunk) {
-      terminal += chunk;
-      if (chunk === "agy> ") {
-        const line = next;
-        next = "/exit";
-        setImmediate(() => input.write(line + "\n"));
-      }
-      if (chunk.endsWith("Allow once? [y/N] ")) setImmediate(() => input.write("y\n"));
-    } },
-  }), { exitCode: 0 });
-  assert.doesNotMatch(terminal, /\u001b/);
-  assert.match(terminal, /Read example.txt\nAllow once/);
-  const replies = agent.requests.filter(request => !request.method);
-  assert.deepEqual(replies.map(({ id, result, error }) => [id, result?.outcome, error?.code]), [
-    ["host-fs", undefined, -32601],
-    ["unrelated", { outcome: "cancelled" }, undefined],
-    ["tool", { outcome: "selected", optionId: "allow" }, undefined],
-  ]);
-});
-
-test("a signed-out ACP server cannot ask the chat to authenticate", async () => {
-  const agent = mockAgy({
-    initialize: { result: initialize },
-    "session/new": { error: { code: -32000, message: "private-native-login-info" } },
-  });
-  assert.deepEqual(await agent.run({ operation: "interactive", label: "fixture", args: [] }), { exitCode: 1 });
-  assert.deepEqual(agent.requests.map(({ method }) => method), ["initialize", "session/new"]);
-  assert.match(agent.error(), /requires a current Google sign-in/);
-  assert.doesNotMatch(agent.error(), /private/);
-});
-
-test("interactive resume reopens only the listed conversation in the current workspace", async () => {
-  const input = new PassThrough();
-  const lines = ["continue", "/exit"];
-  const agent = mockAgy({
-    initialize: { result: initialize },
-    "session/list": { result: { sessions: [{ sessionId, cwd }] } },
-    "session/resume": { result: { sessionId } },
-    "session/prompt": { result: { stopReason: "end_turn" } },
-  });
-  const result = await agent.run({ args: [], label: "work", stdin: input,
-    stderr: { write(text) {
-      if (text === "agy> ") setImmediate(() => input.write(lines.shift() + "\n"));
-    } },
-  });
-  assert.deepEqual(result, { exitCode: 0 });
-  assert.deepEqual(agent.requests.map(row => row.method), ["initialize", "session/list", "session/resume", "session/prompt"]);
-  assert.equal(agent.requests.at(-1).params.sessionId, sessionId);
-
-  const other = mockAgy({ initialize: { result: initialize },
-    "session/list": { result: { sessions: [{ sessionId, cwd: "/different" }] } },
-  });
-  assert.deepEqual(await other.run({ args: [], stdin: input }), { exitCode: 1 });
-  assert.deepEqual(other.requests.map(row => row.method), ["initialize", "session/list"]);
+  assert.deepEqual(await destination.run({ operation: "import", sessionId: oldId, history, onCreated: id => { created = id; } }),
+    { exitCode: 0, sessionId: newId });
+  assert.deepEqual(destination.requests.map(x => x.method), ["initialize", "session/new", "session/set_mode", "session/prompt", "session/set_mode"]);
+  assert.doesNotMatch(JSON.stringify(destination.requests), new RegExp(oldId));
 });

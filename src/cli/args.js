@@ -345,6 +345,11 @@ export function parseArgs(argv) {
       opts.verbose = true;
       continue;
     }
+    if (arg === "--to" && argv[0] === "agy" && argv[1] === "resume-fresh") {
+      if (opts.agyDestination || !argv[i + 1] || argv[i + 1].startsWith("-")) throw new Error("--to requires one destination account label.");
+      opts.agyDestination = argv[++i];
+      continue;
+    }
     if (arg === "--account") {
       if (argv[0] !== "claude" || argv[1] !== "resume") {
         throw new Error("Unknown option: --account");

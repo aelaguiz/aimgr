@@ -2,13 +2,14 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { runAgyAcp } from "./agy-acp.js";
 import { admitAgyArtifact } from "./agy-artifacts.js";
 import { stageLaunchEnvironment } from "./launch-environment.js";
 import { canonicalWorkingPath, workingDirectories } from "./working-directories.js";
 import { prepareAgyNativeRoute } from "../network/agy-native-route.js";
-import { validateAgyLabel } from "../credentials/agy-local.js";
+import { agyDefaultProjectLabel, validateAgyLabel, watchAgyTerminalOwner } from "../credentials/agy-local.js";
 
 const valueFlags = new Set([
   "--print", "--model", "--effort", "--mode", "--output-format", "--print-timeout",
@@ -40,7 +41,7 @@ function printArguments(args, operation) {
   return nativeArgs;
 }
 
-function nativeEnvironment(env, home, proxyUrl) {
+function nativeEnvironment(env, home, proxyUrl, httpsFilter) {
   const result = Object.fromEntries(terminalVariables.flatMap(key => env[key] === undefined ? [] : [[key, env[key]]]));
   return {
     PATH: "/usr/bin:/bin",
@@ -50,11 +51,12 @@ function nativeEnvironment(env, home, proxyUrl) {
     // The native CLI's documented SSH flow prints the URL and reads the code.
     SSH_CONNECTION: "127.0.0.1 49152 127.0.0.1 22",
     AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    ...(httpsFilter ? { AGY_HTTPS_FILTER: httpsFilter } : {}),
     ...(proxyUrl ? { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, ALL_PROXY: proxyUrl, NO_PROXY: "" } : {}),
   };
 }
 
-function defaultWorkspace(homeDir, label) {
+export function defaultAgyWorkspace(homeDir, label) {
   validateAgyLabel(label);
   const target = path.join(homeDir, "workspace", "antigravity", label);
   let workspace = homeDir;
@@ -133,29 +135,62 @@ async function readStatusReport(child, signalChild) {
 
 /** The admitted launcher enforces the privacy policy and starts native agy.
  * Sign-in inherits the terminal. ACP keeps its protocol on separate pipes. */
-export async function runAgyNative({ operation, label, accountHome, cwd, homeDir, config, profileRef, env, args, sessionId, stdout, stderr }, {
+async function verifyAgyAccountSharing({ artifact, config, label, profileRef, platform, home, env, isInteractive, prepareRoute, spawnImpl }) {
+  const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
+  let fd, route;
+  try {
+    const args = ["v1", "sharing", home, scratch, scratch, "3", "0", "--"];
+    route = await prepareRoute({ config, label, profileRef, artifact, args, platform });
+    fd = stageLaunchEnvironment(nativeEnvironment({ ...env, TERM: "xterm-256color" }, home, route.proxyUrl, route.httpsFilter), scratch);
+    const checker = fileURLToPath(new URL("../../scripts/agy-account-sharing.py", import.meta.url));
+    const child = spawnImpl("/usr/bin/python3", ["-I", checker, scratch, route.command, ...route.args], {
+      cwd: scratch, env: { PATH: "/usr/bin:/bin" }, stdio: [isInteractive ? "inherit" : "ignore", "ignore", "inherit", fd],
+    });
+    fs.closeSync(fd);
+    fd = undefined;
+    return { exitCode: await childExitCode(child) };
+  } finally {
+    route?.close?.();
+    if (fd !== undefined) fs.closeSync(fd);
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+export async function runAgyNative({ operation, label, accountHome, cwd, homeDir, config, profileRef, env, args, sessionId, history, onCreated, stdout, stderr }, {
   platform = process.platform,
   arch = process.arch,
-  isInteractive = process.stdin.isTTY && process.stderr.isTTY,
+  isInteractive = process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY,
   admitArtifact = admitAgyArtifact,
   spawnImpl = spawn,
   askAddress = askAccountAddress,
   resolveWorkingDirectories = workingDirectories,
   prepareRoute = prepareAgyNativeRoute,
   runAcp = runAgyAcp,
+  watchOwner = watchAgyTerminalOwner,
+  verifySharing = verifyAgyAccountSharing,
 } = {}) {
   const login = operation === "login";
   const logout = operation === "logout";
   const interactive = (operation === "run" || operation === "resume") && !args?.length;
-  const acp = interactive || operation === "resume" || logout;
+  const managementSession = ["lookup", "export", "import"].includes(operation);
+  const acp = managementSession || (operation === "resume" && !interactive) || logout;
   const status = operation === "usage" || operation === "credits";
   const managed = acp || status;
   const privateWorkspace = status || login || logout;
-  if (!login && !acp && !status && operation !== "run") throw new Error("Unsupported Antigravity operation.");
+  if (!login && !interactive && !acp && !status && operation !== "run") throw new Error("Unsupported Antigravity operation.");
   if (status && args?.length) throw new Error("Antigravity quota checks take no native launch arguments.");
   if (interactive && !isInteractive) throw new Error("Antigravity chat requires an interactive terminal. Use `-- --print <prompt>` for headless runs.");
   const printArgs = !interactive && (operation === "run" || operation === "resume") ? printArguments(args, operation) : [];
   const nativeArgs = operation === "run" ? printArgs : [];
+  if (interactive && operation === "resume") {
+    if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) throw new Error("Invalid Antigravity conversation ID.");
+    // Keep the caller's account lock throughout lookup and handoff to Google's TUI.
+    const lookup = await runAgyNative({ operation: "lookup", label, accountHome, cwd, homeDir, config,
+      profileRef, env, args: [], sessionId, stdout, stderr },
+      { platform, arch, isInteractive, admitArtifact, spawnImpl, askAddress, resolveWorkingDirectories, prepareRoute, runAcp, watchOwner, verifySharing });
+    if (lookup.exitCode !== 0) return lookup;
+    nativeArgs.push(`--conversation=${sessionId}`);
+  }
   const artifact = admitArtifact({ platform, arch });
   if (login && !isInteractive) throw new Error("Antigravity manual sign-in requires an interactive terminal.");
   const account = login
@@ -164,31 +199,41 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   if (login && !emailAddress.test(account)) throw new Error("Antigravity requires a Google account address.");
 
   const home = fs.realpathSync(accountHome);
+  if (["run", "import", "resume"].includes(operation)) {
+    const sharing = await verifySharing({ artifact, config, label, profileRef, platform, home, env, isInteractive, prepareRoute, spawnImpl });
+    if (sharing.exitCode !== 0) return sharing;
+  }
   let workspace;
   if (!privateWorkspace) {
     workspace = fs.realpathSync(cwd);
     const callerHome = fs.realpathSync(homeDir ?? os.homedir());
-    if (workspace === callerHome) workspace = defaultWorkspace(callerHome, label);
+    if (workspace === callerHome) workspace = defaultAgyWorkspace(callerHome, agyDefaultProjectLabel(home, sessionId, label));
   }
   const roots = privateWorkspace ? [] : [...new Set(resolveWorkingDirectories({ homeDir, env, platform, accountRoot: home, config,
     configKey: "agyWorkingDirectories" }).map(canonicalWorkingPath))];
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
   workspace ??= scratch;
-  // The launcher's "resume" entry starts the fixed ACP server. The client
-  // chooses whether to create or resume a session through that server.
-  const launcherOperation = interactive ? "resume" : operation;
-  let envFd;
+  const launcherOperation = interactive ? "terminal" : managementSession ? "resume" : operation;
+  let envFd, closeWatcher, child, route;
+  let signedOut = false;
   try {
     const launcherArgs = ["v1", launcherOperation, home, workspace, scratch, "3", String(roots.length), ...roots, "--", ...nativeArgs];
-    const route = await prepareRoute({ config, label, profileRef, artifact, args: launcherArgs, platform });
-    envFd = stageLaunchEnvironment(nativeEnvironment(env, home, route.proxyUrl), scratch);
+    route = await prepareRoute({ config, label, profileRef, artifact, args: launcherArgs, platform });
+    envFd = stageLaunchEnvironment(nativeEnvironment(env, home, route.proxyUrl, route.httpsFilter), scratch);
     if (login) {
       const finish = platform === "darwin"
         ? "Wait for agy to finish signing in."
         : "Decline optional data collection if prompted and exit after you see your signed-in account.";
       stderr.write(`Open the URL from agy in the existing BrowserOS profile for ${label}. Paste Google's code into agy. ${finish}\n`);
     }
-    const child = spawnImpl(route.command, route.args, {
+    if (interactive) {
+      closeWatcher = watchOwner(home, () => {
+        signedOut = true;
+        child?.kill("SIGKILL");
+      });
+      if (signedOut) throw new Error(`Antigravity account changed. Run \`aim agy login ${label}\` to enroll again.`);
+    }
+    child = spawnImpl(route.command, route.args, {
       cwd: workspace,
       env: { PATH: "/usr/bin:/bin" },
       // Only stdio protocols own a group. Real terminal launches receive
@@ -201,29 +246,20 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     if (managed) {
       const signalChild = signal => signalManagedProcess(child, signal);
       if (!acp) return await readStatusReport(child, signalChild);
-      let interrupted = false;
-      // Before readline takes over the terminal, Ctrl+C still arrives as a
-      // signal to AIM. The detached server needs an explicit shutdown then.
-      const interrupt = () => {
-        interrupted = true;
-        signalChild("SIGKILL");
-      };
-      if (interactive) process.on("SIGINT", interrupt);
-      try {
-        const result = await runAcp(child, { operation: interactive && operation === "run" ? "interactive" : operation, label, sessionId, cwd: workspace,
-          args: printArgs, stdout, stderr, signalChild });
-        return interrupted ? { exitCode: 130 } : result;
-      } finally {
-        if (interactive) process.removeListener("SIGINT", interrupt);
-      }
+      return await runAcp(child, { operation, sessionId, accountHome: home, history, onCreated, cwd: workspace, args: printArgs, stdout, stderr, signalChild });
     }
     const exitCode = await childExitCode(child);
+    if (signedOut) {
+      stderr.write(`Antigravity signed out or changed accounts. Run \`aim agy login ${label}\` to enroll again.\n`);
+      return { exitCode: 1 };
+    }
     if (!login || exitCode !== 0) return { exitCode };
     const observed = await askAddress("Google address shown by Antigravity: ");
     return observed === account ? { exitCode, account } : { exitCode };
   } finally {
+    route?.close?.();
+    closeWatcher?.();
     if (envFd !== undefined) fs.closeSync(envFd);
-    if (platform === "darwin" || privateWorkspace) fs.rmSync(scratch, { recursive: true, force: true });
-    else fs.rmdirSync(scratch);
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 }

@@ -4,6 +4,7 @@
 #define ARTIFACTS RUNTIME "/artifacts/"
 #include "../privacy/launch_macos.h"
 #include "credential-boundary.h"
+#include "terminal.h"
 
 static int random_suffix(const char *suffix) {
     return strlen(suffix)==6 && strspn(suffix,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")==6;
@@ -115,7 +116,19 @@ static int proxy_port(const char **endpoint) {
     return value;
 }
 
-static void install_environment(const char *account,const char *scratch,const char *proxy) {
+static int telemetry_filter_port(const char *value) {
+    if (!value) return 0;
+    const char prefix[]="http://aim:";
+    if (strncmp(value,prefix,sizeof(prefix)-1)) fail("HTTPS filter");
+    const char *secret=value+sizeof(prefix)-1;
+    const char suffix[]="@127.0.0.1:";
+    if (strspn(secret,"0123456789abcdef")!=48 || strncmp(secret+48,suffix,sizeof(suffix)-1)) fail("HTTPS filter");
+    const char *port=secret+48+sizeof(suffix)-1;
+    if (!*port || port[strspn(port,"0123456789")] || number(port,65535)<1024) fail("HTTPS filter port");
+    return number(port,65535);
+}
+
+static void install_environment(const char *account,const char *scratch,const char *proxy,const char *filter) {
     const char *names[]={"TERM","COLORTERM","LANG","LC_ALL","LC_CTYPE","NO_COLOR",NULL};
     const char *values[sizeof(names)/sizeof(*names)]={0};
     for (int i=0;names[i];i++) values[i]=staged_value(names[i]);
@@ -128,11 +141,12 @@ static void install_environment(const char *account,const char *scratch,const ch
     set_environment("BROWSER","/usr/bin/true",1);
     set_environment("SSH_CONNECTION","127.0.0.1 49152 127.0.0.1 22",1);
     set_environment("AGY_CLI_DISABLE_AUTO_UPDATE","true",1);
+    if (filter) set_environment("HTTPS_PROXY",filter,1);
     if (proxy) {
         set_environment("HTTPS_PROXY",proxy,1);
         set_environment("HTTP_PROXY",proxy,1);
         set_environment("ALL_PROXY",proxy,1);
-        set_environment("NO_PROXY","",1);
+        set_environment("NO_PROXY","play.googleapis.com",1);
     }
 }
 
@@ -189,7 +203,7 @@ static void runtime_reads(FILE *out,const char *vendor,const char *account,const
 
 static void apply_policy(const char *self,const char *vendor,const char *home,const char *aimgr,
                          const char *account,const char *workspace,const char *scratch,
-                         char **roots,int count,int port,int login) {
+                         char **roots,int count,int port,int filter_port,int login,const char *tty_path) {
     char *policy=NULL;
     size_t size=0;
     FILE *out=open_memstream(&policy,&size);
@@ -208,6 +222,7 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
               "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n",out);
     }
 
+    if (filter_port) fprintf(out,"(allow network-outbound (remote tcp4 \"localhost:%d\"))\n",filter_port);
     // Children retain their normal filesystem access outside AIM state and
     // credential/IDE paths. They inherit the assigned socket policy and cannot
     // start the protected vendor again to recover its account-home authority.
@@ -251,7 +266,13 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
           "(sysctl-name-prefix \"net.route\"))\n"
           "(deny syscall-unix (syscall-number SYS_gethostuuid))\n"
           "(deny syscall-mig (kernel-mig-routine host_kernel_version))\n",out);
-    if (!login) fputs("(deny file-read-data (literal \"/dev/tty\")(regex #\"^/dev/tty(s|p)\"))\n",out);
+    if (*tty_path) {
+        fputs("(deny file-read-data (require-all (regex #\"^/dev/tty\") (require-not (require-any (literal \"/dev/tty\")",out);
+        rule(out,"literal",tty_path);
+        fputs("))))\n(with-filter (require-not ",out);
+        rule(out,"process-path",vendor);
+        fputs(") (deny file-read-data (literal \"/dev/tty\")(regex #\"^/dev/tty(s|p)\")))\n",out);
+    } else if (!login) fputs("(deny file-read-data (literal \"/dev/tty\")(regex #\"^/dev/tty(s|p)\"))\n",out);
 
     fputs("(with-filter ",out);
     rule(out,"process-path",vendor);
@@ -260,6 +281,7 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
           "(deny file-read* (require-not (require-any ",out);
     runtime_reads(out,vendor,account,scratch,workspace,roots,count,stock_hosts(),!port);
     if (login) fputs("(literal \"/dev/tty\")(regex #\"^/dev/ttys[0-9]+$\")",out);
+    if (*tty_path) { fputs("(literal \"/dev/tty\")",out); rule(out,"literal",tty_path); }
     fputs(")))\n(allow file-read-metadata ",out);
     ancestors(out,vendor);
     ancestors(out,account);
@@ -271,6 +293,7 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
           "(literal \"/System\")(literal \"/usr\"))\n"
           "(deny file-write* (require-not (require-any (literal \"/dev/null\")",out);
     if (login) fputs("(literal \"/dev/tty\")(regex #\"^/dev/ttys[0-9]+$\")",out);
+    if (*tty_path) { fputs("(literal \"/dev/tty\")",out); rule(out,"literal",tty_path); }
     rule(out,"subpath",account);
     rule(out,"subpath",scratch);
     rule(out,"subpath",workspace);
@@ -290,14 +313,22 @@ int main(int argc,char **argv) {
     // v1 OP ACCOUNT_HOME WORKSPACE SCRATCH ENVFD ROOT_COUNT ROOT... -- AGY_ARGS...
     if (!getuid() || getuid()!=geteuid() || argc<9 || strcmp(argv[1],"v1")) fail("invocation");
     int login=!strcmp(argv[2],"login");
+    int sharing=!strcmp(argv[2],"sharing");
+    int terminal=sharing || !strcmp(argv[2],"terminal");
     int acp=!strcmp(argv[2],"resume") || !strcmp(argv[2],"logout");
     int run=!strcmp(argv[2],"run"),credits=!strcmp(argv[2],"credits");
     int diagnostic=credits || !strcmp(argv[2],"usage");
-    if (!login && !acp && !run && !diagnostic) fail("operation");
+    if (!login && !terminal && !acp && !run && !diagnostic) fail("operation");
     int count=number(argv[7],MAX_ROOTS),separator=8+count;
     if (separator>=argc || strcmp(argv[separator],"--")) fail("working roots");
+    char tty_path[PATH_MAX]="";
+    if (terminal) {
+        foreground_terminal(tty_path,sizeof(tty_path));
+        if (sharing && (argv[separator+1] || count || strcmp(argv[4],argv[5]))) fail("account sharing requires private workspace");
+        terminal_arguments(argv+separator+1);
+    }
     if (diagnostic && (count || strcmp(argv[4],argv[5]))) fail("quota command requires private scratch workspace");
-    int slash_disabled=admit_arguments(!run,argv+separator+1);
+    int slash_disabled=terminal ? 0 : admit_arguments(!run,argv+separator+1);
 
     char image[PATH_MAX],self[PATH_MAX],vendor[PATH_MAX];
     uint32_t size=sizeof(image);
@@ -329,23 +360,30 @@ int main(int argc,char **argv) {
     restore_environment(number(argv[6],1024));
     const char *proxy=NULL;
     int port=proxy_port(&proxy);
-    install_environment(account,scratch,proxy);
+    const char *filter=staged_value("AGY_HTTPS_FILTER");
+    int filter_port=telemetry_filter_port(filter);
+    if ((!proxy && !filter) || (proxy && filter)) fail("a single protected network route is required");
+    install_environment(account,scratch,proxy,filter);
     close_inherited_descriptors();
-    if (!login) write_only_terminal_outputs();
+    if (!login && !terminal) write_only_terminal_outputs();
     if (run || diagnostic) {
         int input=open("/dev/null",O_RDONLY);
         if (input<0 || (input!=STDIN_FILENO && dup2(input,STDIN_FILENO)<0)) fail("headless input closure");
         if (input!=STDIN_FILENO) close(input);
     }
     if (chdir(workspace)) fail("workspace entry");
-    apply_policy(self,vendor,home,aimgr,account,workspace,scratch,argv+8,count,port,login);
+    apply_policy(self,vendor,home,aimgr,account,workspace,scratch,argv+8,count,port,filter_port,login,tty_path);
 
+    char sharing_log[PATH_MAX+32],sharing_settings[PATH_MAX+128];
+    snprintf(sharing_log,sizeof(sharing_log),"--log-file=%s/privacy.log",scratch);
+    snprintf(sharing_settings,sizeof(sharing_settings),"--settings={\"trustedWorkspaces\":[\"%s\"],\"disableSlashCommands\":false,\"useG1Credits\":false}",scratch);
+    char *sharing_args[]={vendor,sharing_log,sharing_settings,NULL};
     char *acp_args[]={vendor,"acp","--disable-telemetry",NULL};
     char *login_args[]={vendor,"acp","--login","--disable-telemetry",NULL};
     char *diagnostic_args[]={vendor,credits ? "--print=/credits" : "--print=/usage","--output-format=json",
         "--print-timeout=10s","--settings={\"disableSlashCommands\":false,\"useG1Credits\":false}",NULL};
     argv[separator]=vendor;
-    char **native_args=login ? login_args : acp ? acp_args : diagnostic ? diagnostic_args : argv+separator;
+    char **native_args=sharing ? sharing_args : login ? login_args : acp ? acp_args : diagnostic ? diagnostic_args : argv+separator;
     if (run && !slash_disabled) {
         size_t native_count=(size_t)(argc-separator);
         native_args=calloc(native_count+2,sizeof(*native_args));

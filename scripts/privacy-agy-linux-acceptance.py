@@ -4,7 +4,7 @@
 Run as root in `unshare --mount --propagation private --net` with the AIM
 checkout's dependencies already installed. All credentials are synthetic.
 Optionally test signed-out startup of the exact, locally supplied Linux x64
-Antigravity 1.5.11 binary. The runner never downloads or signs in.
+Antigravity 1.5.18 binary. The runner never downloads or signs in.
 """
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -38,7 +38,7 @@ RUNTIME = Path("/opt/aimgr-agy-runtime")
 HOST_SELECTOR = BASE / "AGY_TEST_HOST.json"
 PASSWD = Path("/etc/passwd")
 PROFILES = Path("/sys/kernel/security/apparmor/profiles")
-OFFICIAL_SHA256 = "01b063665007b7098116ac98015954d97ff49b7e3147086d75849c16e952ee0e"
+OFFICIAL_SHA256 = "7c96ad8c944c1a8d195ca34d2041a3d74d5166c96662b52183b748a3c455d52f"
 SYSTEM_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"}
 AMBIENT_CANARIES = {
     "GEMINI_API_KEY": "synthetic-api-key",
@@ -136,7 +136,7 @@ def check_installer(repo, root, node, user):
     approval = {"kind": "normal-use", "approver": "SYNTHETIC TEST ONLY", "reference": "Inert fixture",
                 "reviewEvidence": "Never-executed synthetic fixture", "approvedAt": "2026-11-01T00:00:00Z"}
     write_record(bundle / "approval.json", {"schema": 1, "platform": "linux", "arch": "x64", "version": version,
-                 "privacyAbi": "agy-privacy-v2", "entrypoint": "agy", "launcher": "launcher", "policy": "policy.json",
+                 "privacyAbi": "agy-privacy-v3", "entrypoint": "agy", "launcher": "launcher", "policy": "policy.json",
                  "reviewedAimRevision": "a" * 40, "files": files, "approval": approval})
     staged = installer.install(bundle, str(node), user, runtime=runtime)
     selector = runtime / "active.json"
@@ -174,7 +174,7 @@ def install_artifact(stage, launcher, vendor, version, source_sha):
         installed.chmod(0o4755 if name == "launcher" else 0o755 if executable else 0o644)
         require(digest(installed) == files[name]["sha256"], "Installed artifact bytes changed during copying.")
     write_record(target / "approval.json", {
-        "schema": 1, "platform": "linux", "arch": "x64", "version": version, "privacyAbi": "agy-privacy-v2",
+        "schema": 1, "platform": "linux", "arch": "x64", "version": version, "privacyAbi": "agy-privacy-v3",
         "entrypoint": "agy", "launcher": "launcher", "policy": "policy.json", "files": files,
         "candidateSourceSha256": source_sha,
         "approval": {"kind": "offsite-test", "normalUseApproved": False, "reference": "Offline acceptance"},
@@ -318,23 +318,29 @@ def wait_for_pty(master, expected, failure):
     raise RuntimeError(failure)
 
 
-def check_manual_prompt(artifact, owner, account, project):
+def check_native_screen(artifact, owner, account, project, operation):
     with direct_environment(owner, account, partial_proxy=False) as (scratch, envfd):
         pid, master = pty.fork()
         if pid == 0:
             try:
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 180, 0, 0))
+                os.fchown(0, *owner)
                 os.set_inheritable(envfd, True)
                 os.setgroups([])
                 os.setgid(owner[1])
                 os.setuid(owner[0])
                 os.chdir(project)
                 launcher = str(artifact / "launcher")
-                os.execve(launcher, [launcher, "v1", "login", str(account), str(project), str(scratch),
+                os.execve(launcher, [launcher, "v1", operation, str(account), str(project), str(scratch),
                                      str(envfd), "1", "/tmp", "--"], SYSTEM_ENV)
             finally:
                 os._exit(125)
         try:
+            if operation == "terminal":
+                wait_for_pty(master, [b"choose your color scheme"], "The native Antigravity terminal did not render setup.")
+                os.write(master, b"\r")
+                wait_for_pty(master, [b"data use"], "The native terminal did not accept keyboard input.")
+                return
             wait_for_pty(master, [b"google oauth"], "Pinned Antigravity did not show the Google OAuth picker.")
             os.write(master, b"\r")
             wait_for_pty(master, [b"authorization code", b"https://accounts.google.com/"],
@@ -355,20 +361,26 @@ def check_official(artifact, owner, state, project):
         account = candidate / "home"
         if not account.exists():
             owned_directory(owned_directory(candidate, owner) / "home", owner)
-        check_manual_prompt(artifact, owner, account, project)
+        check_native_screen(artifact, owner, account, project, "login")
         native = account / ".gemini/antigravity-cli"
         require(not (native / "antigravity-oauth-token").exists(), "Signed-out startup wrote an OAuth grant.")
         ids.append(uuid.UUID((native / "installation_id").read_text().strip()))
     require(all(value.version == 4 for value in ids) and ids[0] == ids[2] and ids[0] != ids[1],
             "Pinned Antigravity did not retain separate installation IDs across account homes.")
-    return {"sha256": OFFICIAL_SHA256, "manualGooglePromptChecks": len(ids), "separatePersistentInstallationIds": True}
+    terminal_home = make_account(state, "terminal-fixture", owner, signed_in=True)
+    token = terminal_home / ".gemini/antigravity-cli/antigravity-oauth-token"
+    token.write_text(json.dumps({"auth_method": "consumer", "id_token_email": "fixture@example.invalid",
+                                "token": {"access_token": "fixture", "refresh_token": "fixture",
+                                          "token_type": "Bearer", "expiry": "2030-01-01T00:00:00Z"}}))
+    check_native_screen(artifact, owner, terminal_home, project, "terminal")
+    return {"sha256": OFFICIAL_SHA256, "nativeScreenAndKeyboard": True, "manualGooglePromptChecks": len(ids), "separatePersistentInstallationIds": True}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--user", required=True, help="local, unprivileged fixture user")
     parser.add_argument("--node", type=Path, required=True, help="absolute path to Node.js 20 or newer")
-    parser.add_argument("--official", type=Path, help="optional existing Linux x64 Antigravity 1.5.11 binary")
+    parser.add_argument("--official", type=Path, help="optional existing Linux x64 Antigravity 1.5.18 binary")
     args = parser.parse_args()
     check_host()
     user = pwd.getpwnam(args.user)
@@ -381,7 +393,7 @@ def main():
     source = repo / "native/agy/approved_launch_linux.c"
     fixture_source = repo / "test/fixtures/agy/privacy-linux.c"
     require((repo / "node_modules/proper-lockfile").is_dir(), "Install AIM's Node.js dependencies before running offline.")
-    inventory = [source, source.with_name("credential-boundary.h"), fixture_source, repo / "native/privacy/launch_linux.h",
+    inventory = [source, source.with_name("credential-boundary.h"), source.with_name("terminal.h"), fixture_source, repo / "native/privacy/launch_linux.h",
                  repo / "native/privacy/profile_gc_linux.h", repo / "src/privacy/agy-native-invocation.js"]
     source_sha = hashlib.sha256("".join(digest(path) for path in inventory).encode()).hexdigest()
 
@@ -500,7 +512,7 @@ def main():
                   "exactNativeResume": True, "crossAccountResumeRejected": True, "selectedNativeLogout": True,
                   "syntheticInstallerStagingActivationAndByteRejection": True}
         if args.official:
-            official = install_artifact(stage, launcher, args.official, "1.5.11", source_sha)
+            official = install_artifact(stage, launcher, args.official, "1.5.18", source_sha)
             require(digest(official / "agy") == OFFICIAL_SHA256, "Installed official Antigravity does not match the pin.")
             report["official"] = check_official(official, owner, state, project)
     print(json.dumps(report, sort_keys=True))

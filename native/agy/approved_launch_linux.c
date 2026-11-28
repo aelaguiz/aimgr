@@ -7,6 +7,7 @@ static void unset_environment(const char *) __attribute__((unused));
 #include "../privacy/launch_linux.h"
 #include "../privacy/profile_gc_linux.h"
 #include "credential-boundary.h"
+#include "terminal.h"
 #include <sched.h>
 #include <sys/mount.h>
 
@@ -115,7 +116,7 @@ static void install_environment(char **input,const char *account,const char *pro
     // discovering the host session. The vendor also has no D-Bus policy grant.
     set_environment("DBUS_SESSION_BUS_ADDRESS","unix:path=/dev/null",1);
     set_environment("DBUS_SYSTEM_BUS_ADDRESS","unix:path=/dev/null",1);
-    set_environment("NO_PROXY","",1);
+    set_environment("NO_PROXY","play.googleapis.com",1);
     if (proxy) {
         set_environment("HTTPS_PROXY",proxy,1);
         set_environment("HTTP_PROXY",proxy,1);
@@ -194,7 +195,7 @@ static void isolate_hostname(void) {
         fail("private hostname namespace");
     // Native name resolution reads /etc/hosts. Use a private loopback table
     // so this read cannot disclose hostnames stored in the host's real file.
-    static const char hosts[]="127.0.0.1 localhost aim-agy\n::1 localhost ip6-localhost\n";
+    static const char hosts[]="127.0.0.1 localhost aim-agy\n::1 localhost ip6-localhost\n127.0.0.1 play.googleapis.com\n::1 play.googleapis.com\n";
     struct stat target;
     if (lstat("/etc/hosts",&target) || !S_ISREG(target.st_mode) || target.st_uid!=0 || (target.st_mode&022))
         fail("system hosts path");
@@ -233,15 +234,23 @@ int main(int argc,char **argv) {
     caller_group=getgid();
     if (!caller || !caller_group || geteuid()!=0 || argc<9 || strcmp(argv[1],"v1")) fail("invocation");
     int login=!strcmp(argv[2],"login");
+    int sharing=!strcmp(argv[2],"sharing");
+    int terminal=sharing || !strcmp(argv[2],"terminal");
     int acp=!strcmp(argv[2],"resume") || !strcmp(argv[2],"logout");
     int run=!strcmp(argv[2],"run"),credits=!strcmp(argv[2],"credits");
     int diagnostic=credits || !strcmp(argv[2],"usage");
-    if (!login && !acp && !run && !diagnostic) fail("operation");
+    if (!login && !terminal && !acp && !run && !diagnostic) fail("operation");
     int root_count=number(argv[7],MAX_ROOTS),separator=8+root_count;
     if (separator>=argc || strcmp(argv[separator],"--")) fail("working roots");
+    char tty_path[PATH_MAX]="";
+    if (terminal) {
+        foreground_terminal(tty_path,sizeof(tty_path));
+        if (sharing && (argv[separator+1] || root_count || strcmp(argv[4],argv[5]))) fail("account sharing requires private workspace");
+        terminal_arguments(argv+separator+1);
+    }
     if (diagnostic && (root_count || strcmp(argv[4],argv[5]))) fail("quota command requires private scratch workspace");
     int slash_disabled=0;
-    int headless=admit_arguments(!run,argv+separator+1,&slash_disabled);
+    int headless=terminal ? 0 : admit_arguments(!run,argv+separator+1,&slash_disabled);
     if (run && !headless) fail("run requires print mode");
 
     char self[PATH_MAX],vendor[PATH_MAX],bundle[65];
@@ -278,7 +287,7 @@ int main(int argc,char **argv) {
     char **environment=read_environment(number(argv[6],1024));
     const char *proxy=proxy_endpoint(environment);
     close_handles();
-    if (!login) write_only_terminal_outputs();
+    if (!login && !terminal) write_only_terminal_outputs();
 
     require_enforcement();
     trusted_launcher_namespaces();
@@ -314,7 +323,10 @@ int main(int argc,char **argv) {
           "/proc/[0-9]*/{maps,auxv,status,stat,statm,attr/current} r,\n/proc/[0-9]*/task/[0-9]*/{stat,status} r,\n"
           "/sys/devices/system/cpu/{online,possible} r,\n/sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,\n"
           "deny /{etc,usr/lib}/{machine-id,hostid,hostname,os-release,lsb-release} r,\n",out);
-    fprintf(out,"/dev/{tty,ptmx} %s,\n/dev/pts/{,**} %s,\n",login?"rw":"w",login?"rw":"w");
+    if (terminal) {
+        fputs("/dev/tty rw,\n",out);
+        literal(out,tty_path); fputs(" rw,\n",out);
+    } else fprintf(out,"/dev/{tty,ptmx} %s,\n/dev/pts/{,**} %s,\n",login?"rw":"w",login?"rw":"w");
     const char *excluded[]={vendor,self,launcher_namespaces[0],launcher_namespaces[1]};
     char transition[200];
     snprintf(transition,sizeof(transition),"px -> %s",tools_profile);
@@ -351,11 +363,15 @@ int main(int argc,char **argv) {
     if (chdir(workspace)) fail("workspace entry");
     if (headless || diagnostic) close_run_input();
     install_environment(environment,account,proxy);
+    char sharing_log[PATH_MAX+32],sharing_settings[PATH_MAX+128];
+    snprintf(sharing_log,sizeof(sharing_log),"--log-file=%s/privacy.log",scratch);
+    snprintf(sharing_settings,sizeof(sharing_settings),"--settings={\"trustedWorkspaces\":[\"%s\"],\"disableSlashCommands\":false,\"useG1Credits\":false}",scratch);
+    char *sharing_args[]={vendor,sharing_log,sharing_settings,NULL};
     char *acp_args[]={vendor,"acp","--disable-telemetry",NULL};
     char *diagnostic_args[]={vendor,credits ? "--print=/credits" : "--print=/usage","--output-format=json",
         "--print-timeout=10s","--settings={\"disableSlashCommands\":false,\"useG1Credits\":false}",NULL};
     argv[separator]=vendor;
-    char **native_args=acp ? acp_args : diagnostic ? diagnostic_args : argv+separator;
+    char **native_args=sharing ? sharing_args : acp ? acp_args : diagnostic ? diagnostic_args : argv+separator;
     if (headless && !slash_disabled) {
         size_t count=(size_t)(argc-separator);
         native_args=calloc(count+2,sizeof(*native_args));

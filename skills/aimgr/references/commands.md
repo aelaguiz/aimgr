@@ -6,13 +6,16 @@ disagree, the CLI is right.
 ## Antigravity
 
 ```sh
-aim agy status
+aim agy status [<label>]
+aim agy run
 aim agy run <label>
 aim agy run <label> -- --print "Summarize the project"
+aim agy resume <label> <conversation-id>
+aim agy resume-fresh <source-label> <conversation-id> --to <destination-label>
 aim agy resume <label> <conversation-id> -- --print "Continue"
 ```
 
-Run from the project directory. From your home directory the interactive command
+Interactive launches open the Google Antigravity terminal. `aim agy status` shows remaining quota by model group and reset window. Run from the project directory. From your home directory the interactive command
 uses `~/workspace/antigravity/<label>`. Use the account shown by `aim agy status`
 on the machine that owns the conversation.
 

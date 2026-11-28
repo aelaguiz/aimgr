@@ -74,6 +74,20 @@ static int session_protocol(const char *home, const char *cwd) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strncmp(argv[1], "--log-file=", 11) && !strncmp(argv[2], "--settings=", 11)) {
+        FILE *log = fopen(argv[1] + 11, "wx");
+        require(log && isatty(0), "native privacy diagnostic environment");
+        fputs("OAuth: authenticated successfully as fixture\nExperiments refreshed after login\n", log);
+        fclose(log);
+        puts("? for shortcuts");
+        fflush(stdout);
+        char input[64];
+        require(fgets(input, sizeof(input), stdin) && !strncmp(input, "/config", 7), "native settings request");
+        puts("Settings\nEnable Telemetry     off");
+        fflush(stdout);
+        pause();
+        return 0;
+    }
     const int acp = argc == 3 && !strcmp(argv[1], "acp") && !strcmp(argv[2], "--disable-telemetry");
     if (acp) {
         char workspace[PATH_MAX];
@@ -145,7 +159,7 @@ int main(int argc, char **argv) {
     reject_file("hidden-link");
     reject_file("dbus-link");
     reject_file("/etc/machine-id");
-    expect_file("/etc/hosts", "127.0.0.1 localhost aim-agy\n::1 localhost ip6-localhost\n");
+    expect_file("/etc/hosts", "127.0.0.1 localhost aim-agy\n::1 localhost ip6-localhost\n127.0.0.1 play.googleapis.com\n::1 play.googleapis.com\n");
 
     expect_file("workspace-input", "synthetic-workspace\n");
     join(file, cwd, "extra/fixture-input");

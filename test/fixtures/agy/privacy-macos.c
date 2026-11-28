@@ -28,9 +28,14 @@ int main(int argc, char **argv) {
     if (argc != 8) return 2;
     const char *mode = argv[1], *home = argv[2], *aimgr = argv[3], *account = argv[4];
     const char *workspace = argv[5], *scratch = argv[6], *tool = argv[7];
-    int vendor = !strcmp(mode, "vendor");
+    int terminal = !strcmp(mode, "terminal");
+    int vendor = !strcmp(mode, "vendor") || terminal;
     int control = !strcmp(mode, "control");
-    if (vendor) apply_policy(argv[0], argv[0], home, aimgr, account, workspace, scratch, NULL, 0, 9, 0);
+    char tty_path[PATH_MAX] = "";
+    if (terminal) foreground_terminal(tty_path, sizeof(tty_path));
+    if (vendor) apply_policy(argv[0], argv[0], home, aimgr, account, workspace, scratch, NULL, 0, 9, 0, 0, tty_path);
+    if (terminal || !strcmp(mode, "terminal-tool")) expect_access("/dev/tty", terminal);
+    if (terminal) expect_access(tty_path, 1);
     const char *protected_files[] = {
         ".aimgr/claude-integrations/figma/grant.json", ".aimgr/accounts/fixture-auth",
         ".gemini/antigravity-cli/installation_id", ".claude.json", ".codex/.env",
@@ -54,7 +59,7 @@ int main(int argc, char **argv) {
         pid_t child = fork();
         if (child < 0) return 1;
         if (!child) {
-            execl(tool, tool, "tool", home, aimgr, account, workspace, scratch, tool, (char *)NULL);
+            execl(tool, tool, terminal ? "terminal-tool" : "tool", home, aimgr, account, workspace, scratch, tool, (char *)NULL);
             _exit(127);
         }
         int status;

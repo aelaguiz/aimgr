@@ -1,6 +1,6 @@
 # Antigravity in AI Manager
 
-Run `aim agy run` from your project to start a conversation on an available account. AI Manager shows the selected label in the chat. Opening a second chat uses another available account. Each conversation stays with its original account.
+Run `aim agy run` from your project to start a conversation on an available account. The Google client shows the selected account in its terminal. Opening another chat while the first account is busy selects another available account. Each conversation stays with its original account.
 
 Use `aim agy status` to see which accounts can launch here. To select one by name, run
 
@@ -8,9 +8,9 @@ Use `aim agy status` to see which accounts can launch here. To select one by nam
 aim agy run work
 ```
 
-AI Manager opens a terminal conversation with Google's official Antigravity CLI
-using the Agent Client Protocol. You can ask follow-up questions, select a model
-and answer tool permission requests. Starting in your home directory gives the
+Google’s Antigravity CLI owns the terminal, including its composer, model picker,
+permission dialogs, shortcuts and window resizing. Type `/model` to select a model
+or `/usage` to see the current account’s limits. Starting in your home directory gives the
 account a persistent project at `~/workspace/antigravity/<label>`. Starting in a
 project uses that directory.
 
@@ -19,11 +19,16 @@ project uses that directory.
 | `aim agy login work` | Enroll a Google account on this machine. |
 | `aim agy run work -- --print "Summarize the project"` | Print a single response and exit. |
 | `aim agy resume work <conversation-id>` | Reopen the conversation in its original workspace with the same account and machine. Add `-- --print "Continue"` for one response. |
+| `aim agy resume-fresh work <conversation-id> --to personal` | Carry the visible working history into a fresh conversation on a different enrolled Google account, then open that conversation in the native terminal. Omit `--to personal` to select another available account. |
 | `aim agy status work` | Show the local grant, launch availability and Google's most recent quota reading. |
 | `aim agy privacy status` | Verify the selected local runtime offline. |
 | `aim agy refresh work` | Request a fresh quota reading. |
 | `aim cluster status` | See which machines have each account and its latest quota. |
 | `aim agy logout work` | Ask the native CLI to sign the account out on this machine. |
+
+Before opening your project or sending a continuation, AI Manager checks the account’s optional interaction-sharing setting with Google’s client in an empty workspace. It switches sharing off if needed and checks the saved choice again. If Google cannot confirm the setting, AIM stops before sending your task.
+
+A cross-account continuation reads the original client’s visible conversation from the original workspace. It sends that working context to the destination account in one model turn. AI Manager records the new conversation ID locally before submitting the turn so a retry can locate it. The Google account grants and private application stores stay separate. Task text, paths and files you choose to carry can still identify the project or its author.
 
 To enroll, choose a new label and enter the Google email when prompted. Open the
 URL in that account’s existing browser profile, verify the address in Google's
@@ -36,8 +41,10 @@ signed-out home, so the new login never inherits another identity’s history.
 
 The supported runtimes are macOS arm64 and Linux x64. The release installer
 activates the matching reviewed bundle from `~/.local/share/aimgr/runtime-bundles/`.
-Current bundles use `agy-privacy-v2` in their approval manifest. The CLI uses a separate local
+The native-terminal integration requires `agy-privacy-v3` in its approval manifest. The CLI uses a separate local
 home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows.
 
 [Google's Antigravity CLI documentation](https://antigravity.google/docs/cli/reference/)
+
+On macOS, a SOCKS-assigned account requires the native client to resolve its local listener inside the protected route. With a customized system hosts file the interactive client may stop at startup. AI Manager keeps the assigned route in effect. This limitation applies to accounts with an explicit SOCKS assignment.

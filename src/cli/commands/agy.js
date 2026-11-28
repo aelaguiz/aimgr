@@ -4,6 +4,7 @@ import {
   readAgyConnection,
   withAgyConnection,
 } from "../../credentials/agy-local.js";
+import { resumeFreshAgy } from "./agy-resume-fresh.js";
 import { inspectAgyRuntime } from "../../privacy/agy-artifacts.js";
 import { runAgyNative } from "../../privacy/agy-native-invocation.js";
 import { readAimgrConfig } from "../../config/aimgr-config.js";
@@ -37,16 +38,17 @@ export async function handleAgy(context) {
   const privacy = operation === "privacy";
   const resume = operation === "resume";
   const logout = operation === "logout";
+  const fresh = operation === "resume-fresh";
   if (privacy && label !== "status") throw new Error("Usage: aim agy privacy status [--json]");
-  if (!["login", "status", "refresh", "run", "resume", "logout", "privacy"].includes(operation)
-      || (label === undefined && operation !== "status" && !autoSelect) || extra.length !== Number(resume)) {
-    throw new Error("Use `aim agy login <label>`, `aim agy status [<label>] [--json]`, `aim agy refresh <label>`, `aim agy run [label] [-- --print <prompt>]`, `aim agy resume <label> <conversation-id> [-- --print <prompt>]`, or `aim agy logout <label>`.");
+  if (!["login", "status", "refresh", "run", "resume", "resume-fresh", "logout", "privacy"].includes(operation)
+      || (label === undefined && operation !== "status" && !autoSelect) || extra.length !== Number(resume || fresh)) {
+    throw new Error("Use `aim agy login <label>`, `aim agy status [<label>] [--json]`, `aim agy refresh <label>`, `aim agy run [label] [-- --print <prompt>]`, `aim agy resume <label> <conversation-id> [-- --print <prompt>]`, `aim agy resume-fresh <label> <conversation-id> [--to <label>]`, or `aim agy logout <label>`.");
   }
   const [sessionId] = extra;
-  if (resume && !conversationId.test(sessionId)) throw new Error("Antigravity resume needs the native conversation UUID.");
+  if ((resume || fresh) && !conversationId.test(sessionId)) throw new Error("Antigravity resume needs the native conversation UUID.");
   for (let i = 0; i < argv.length && argv[i] !== "--"; i += 1) {
     const argument = argv[i];
-    if (argument === "--home" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+    if ((argument === "--home" || (fresh && argument === "--to")) && argv[i + 1] && !argv[i + 1].startsWith("-")) {
       i += 1;
     } else if (argument.startsWith("-") && !(argument === "--json" && (operation === "status" || privacy))) {
       throw new Error("Use `--json` with Antigravity status and put native launch arguments after `--`.");
@@ -73,6 +75,12 @@ export async function handleAgy(context) {
 
   const runNative = context.runAgyNativeImpl ?? runAgyNative;
   const invocation = { operation, cwd, homeDir, config, env, stdout, stderr };
+  if (fresh) {
+    const result = await resumeFreshAgy({ label, sessionId, destination: opts.agyDestination, runNative, invocation,
+      isInteractive: context.isInteractive ?? (process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY) });
+    if (result.exitCode !== 0) setExitCode(result.exitCode ?? 1);
+    return;
+  }
   if (operation === "login") {
     const { redis } = config;
     const { alreadyEnrolled, archiveName } = await enrollAgyConnection(homeDir, label, async (accountHome, profileRef) => {
