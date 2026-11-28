@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Measure Antigravity weekly usage per account](https://github.com/aelaguiz/aimgr/issues/63).** A private rolling history supplies a Gemini usage rate to local and fleet JSON status after two hours of same-plan, same-window readings.
+
 - **[Show the Antigravity plan and Gemini usage limits](https://github.com/aelaguiz/aimgr/issues/59).** Provider, regular and cluster status show the signed-in plan and the Gemini quota windows Google reports.
 
 - **[Keep Antigravity in the shell’s current directory](https://github.com/aelaguiz/aimgr/issues/57).** Account selection and continuation preserve the project folder, including launches from the user’s home.

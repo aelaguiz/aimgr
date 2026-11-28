@@ -1,0 +1,60 @@
+// Keep at most one prior weekly reading per ten minutes, within the last day
+// of this enrollment's current plan and reset window. Only the rate is shared.
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const SPACING = HOUR / 6;
+const MAX_SAMPLES = DAY / SPACING;
+
+export function weeklyWindow(observation) {
+  return observation?.buckets?.find(b => b.id === "gemini-weekly");
+}
+
+export function parseWeeklyPace(pace, observedAtMs) {
+  if (!pace || !Number.isFinite(pace.fractionPerDay) || pace.fractionPerDay < 0 || pace.fractionPerDay > 12
+      || !Number.isFinite(pace.hours) || pace.hours < 2 || pace.hours > 24
+      || !Number.isSafeInteger(pace.observedAtMs) || pace.observedAtMs <= 0 || pace.observedAtMs > observedAtMs) return null;
+  return { fractionPerDay: pace.fractionPerDay, hours: pace.hours, observedAtMs: pace.observedAtMs };
+}
+
+export function weeklyHistory(cache, observation) {
+  const previous = cache?.observation;
+  const current = weeklyWindow(observation);
+  const before = weeklyWindow(previous);
+  if (!observation?.plan || observation.plan !== previous?.plan || current?.disabled || before?.disabled
+      || !Number.isFinite(current?.remainingFraction) || !Number.isFinite(before?.remainingFraction)
+      || !(current.resetAtMs > observation.observedAtMs) || before.resetAtMs !== current.resetAtMs
+      || current.remainingFraction > before.remainingFraction || previous.observedAtMs > observation.observedAtMs) return [];
+  const history = (cache.weeklySamples ?? []).filter(([at]) => at >= observation.observedAtMs - DAY);
+  if (previous.observedAtMs >= observation.observedAtMs - DAY && previous.observedAtMs < observation.observedAtMs
+      && (!history.length || previous.observedAtMs - history.at(-1)[0] >= SPACING)) {
+    history.push([previous.observedAtMs, before.remainingFraction]);
+  }
+  return history;
+}
+
+export function parseWeeklySamples(samples, observation) {
+  if (!Array.isArray(samples) || samples.length > MAX_SAMPLES || !observation) return [];
+  const weekly = weeklyWindow(observation);
+  let previousTime = 0, previousRemaining = 1;
+  for (const sample of samples) {
+    if (!Array.isArray(sample) || sample.length !== 2) return [];
+    const [at, left] = sample;
+    if (!Number.isSafeInteger(at) || at < observation.observedAtMs - DAY || at >= observation.observedAtMs
+        || (previousTime && at - previousTime < SPACING) || !Number.isFinite(left)
+        || left > previousRemaining || left < 0) return [];
+    previousTime = at;
+    previousRemaining = left;
+  }
+  if (!observation.plan || weekly?.disabled || !Number.isFinite(weekly?.remainingFraction)
+      || !(weekly.resetAtMs > observation.observedAtMs) || weekly.remainingFraction > previousRemaining) return [];
+  return samples;
+}
+
+export function measuredWeeklyPace(samples, observation) {
+  if (!samples.length) return null;
+  const [start, left] = samples[0];
+  const hours = (observation.observedAtMs - start) / HOUR;
+  if (hours < 2) return null;
+  return { fractionPerDay: (left - weeklyWindow(observation).remainingFraction) * (24 / hours),
+    hours, observedAtMs: observation.observedAtMs };
+}
