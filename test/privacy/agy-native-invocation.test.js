@@ -160,7 +160,7 @@ test("a plan check uses the selected grant and an empty workspace with no workin
   await assert.rejects(runAgyNative({ ...plan, args: ["--print=anything"] }, deps), /take no native launch arguments/);
   assert.deepEqual(await runAgyNative(plan, deps), { exitCode: 1 });
   assert.equal(calls.length, 0);
-  fs.mkdirSync(path.join(plan.accountHome, ".gemini", "antigravity-cli"), { recursive: true });
+  fs.mkdirSync(path.join(plan.accountHome, ".gemini", "antigravity-cli"), { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(plan.accountHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
     JSON.stringify({ id_token_email: "work@synthetic.invalid" }), { mode: 0o600 });
   const spawn = deps.spawnImpl;
