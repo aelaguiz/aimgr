@@ -928,9 +928,11 @@ export async function collectClaudeRedisAccountUsageStatus({
     lockSource = redisData.lockSource;
   }
   try { environment ??= readClaudeEnvironmentImpl(); } catch {}
+  // Pool-wide status and selection must not probe or display accounts removed
+  // from the pool. An explicitly named account remains available to inspect.
   const selectedFacts = selectFacts(authoritativeRecords, normalizedLabels, nowMs, {homeDir,environment,legacyAuthority});
-  const facts = forAccountSwitch
-    ? selectedFacts.filter(({ record }) => record.policy?.pool?.enabled !== false)
+  const facts = forAccountSwitch || normalizedLabels.length === 0
+    ? selectedFacts.filter(({ record }) => record?.policy?.pool?.enabled !== false)
     : selectedFacts;
   const factsByLabel = new Map(facts.map((entry) => [entry.record.label, entry]));
   const localProfiles = readAimgrConfig({ homeDir }).config.claudeProxyProfiles ?? {};

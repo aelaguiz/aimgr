@@ -273,19 +273,28 @@ test("automatic Claude selection honors disabled pool accounts on fresh and cach
   excluded.policy.pool.enabled = false;
   const { homeDir, connectRedisStoreImpl } = await setup([excluded, anthropicRecord("available")]);
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const probed = [];
   for (const offset of [0, 1]) {
     const result = await collectClaudeRedisAccountUsageStatus({
       homeDir, connectRedisStoreImpl, nowMs: NOW_MS + offset,
-      fetchClaudeUsageSnapshotImpl: async ({ record }) => successSnapshot(record.label === "excluded" ? 0 : 70),
+      fetchClaudeUsageSnapshotImpl: async ({ record }) => { probed.push(record.label); return successSnapshot(70); },
     });
-    const disabled = result.accounts.find(account => account.label === "excluded");
-    assert.equal(disabled.poolEnabled, false);
+    assert.deepEqual(result.accounts.map(account => account.label), ["available"]);
+    assert.doesNotMatch(renderClaudeRedisAccountUsageStatus(result), /excluded/);
+    const disabled = { ...result.accounts[0], label: "excluded", poolEnabled: false, errorKind: "proxy_unavailable" };
     for (const select of [selectClaudeAccountForSession, selectLeastUsedUnlockedClaudeAccount]) {
       assert.deepEqual(select(result, { preset: "opus", requireIndividualOAuth: true }), { label: "available", usedPercent: 70 });
-      assert.deepEqual(select({ accounts: [{ ...disabled, errorKind: "proxy_unavailable" }, result.accounts.find(account => account.label === "available")] },
+      assert.deepEqual(select({ accounts: [disabled, result.accounts[0]] },
         { preset: "opus", requireIndividualOAuth: true }), { label: "available", usedPercent: 70 });
     }
   }
+  assert.deepEqual(probed, ["available"]);
+  const named = await collectClaudeRedisAccountUsageStatus({
+    homeDir, connectRedisStoreImpl, nowMs: NOW_MS, selectedLabels: ["excluded"],
+    fetchClaudeUsageSnapshotImpl: async () => successSnapshot(0),
+  });
+  assert.equal(named.accounts[0].label, "excluded");
+  assert.equal(named.accounts[0].poolEnabled, false);
 });
 
 test("Redis Claude inventory is provider-filtered, offline, candidate-safe, and strictly allowlisted", async () => {
