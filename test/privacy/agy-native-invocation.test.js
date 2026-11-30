@@ -40,6 +40,7 @@ function fixture(t, { exitCode = 0 } = {}) {
       GOOGLE_APPLICATION_CREDENTIALS: "/ambient-credentials", GEMINI_API_KEY: "fixture-secret",
       DBUS_SESSION_BUS_ADDRESS: "ambient-keyring", AGY_ADC_AUTH: "true",
       PATH: "/untrusted-path", SSH_CONNECTION: "192.0.2.1 12345 192.0.2.2 22",
+      SHELL: "/bin/sh", TMPDIR: "/caller-tmp", TOOL_FIXTURE: "a '$quoted' value",
     },
   };
   return { calls, deps, request };
@@ -61,16 +62,24 @@ test("runs only through the admitted launcher with the selected private home", a
     "v1", "run", request.accountHome, request.cwd, scratch, "3", "1", request.cwd, "--", "--model=gemini-3.8-flash",
     "--print=--conversation looks like a flag", "--output-format=json",
   ]);
-  assert.deepEqual(call.environment.filter(Boolean).sort(), [
-    "AGY_CLI_DISABLE_AUTO_UPDATE=true", "BROWSER=/usr/bin/true", `HOME=${request.accountHome}`,
-    "PATH=/usr/bin:/bin", "SSH_CONNECTION=127.0.0.1 49152 127.0.0.1 22", "TERM=xterm",
+  assert.deepEqual(call.environment.filter(entry => entry && !/^(AIMGR_AGY_TOOL_|JETSKI_MCP_ENV_RESTORE_)/.test(entry)).sort(), [
+    "AGY_CLI_DISABLE_AUTO_UPDATE=true", `BASH_ENV=${path.join(scratch, ".zshenv")}`, "BROWSER=/usr/bin/true",
+    `HOME=${request.accountHome}`, "PATH=/untrusted-path", "SSH_CONNECTION=127.0.0.1 49152 127.0.0.1 22",
+    "TERM=xterm", `ZDOTDIR=${scratch}`,
   ]);
+  assert.ok(call.environment.includes("JETSKI_MCP_ENV_RESTORE_PREFIX=AIMGR_AGY_TOOL_"));
+  const mcpVariables = call.environment.find(entry => entry.startsWith("JETSKI_MCP_ENV_RESTORE_VARS=")).split("=")[1].split(",");
+  for (const [name, value] of Object.entries(request.env)) {
+    assert.ok(mcpVariables.includes(name));
+    assert.ok(call.environment.includes(`AIMGR_AGY_TOOL_${name}=${value}`));
+  }
 });
 
-test("refuses native conversation and remote flags before launching", async t => {
+test("refuses caller-supplied conversation, remote, and tool permission flags", async t => {
   const { calls, deps, request } = fixture(t);
   for (const args of [["--conversation", "existing"], ["--continue"], ["--remote-agent"], ["acp"],
-    ["--model", "--conversation=existing"], ["--print=first", "--print=second"]]) {
+    ["--model", "--conversation=existing"], ["--print=first", "--print=second"],
+    ["--print=hello", "--dangerously-skip-permissions"], ["--print=hello", "--sandbox=false"]]) {
     await assert.rejects(runAgyNative({ ...request, args }, deps), /Antigravity/);
   }
   assert.equal(calls.length, 0);
@@ -109,11 +118,12 @@ test("keeps the caller's directory for terminal, print and exact resume; only HO
     await runAgyNative({ ...run, args: ["--print", "hello"] }, deps);
     await runAgyNative({ ...run, operation: "resume", sessionId }, deps);
     assert.deepEqual(calls.map(c => c.args[1]), ["terminal", "run", "resume", "terminal"]);
-    assert.equal(calls.at(-1).args.at(-1), `--conversation=${sessionId}`);
+    assert.deepEqual(calls.at(-1).args.slice(-2), ["--", `--conversation=${sessionId}`]);
     for (const call of calls) {
       assert.equal(call.options.cwd, expected);
       assert.deepEqual(call.args.slice(2, 4), [request.accountHome, expected]);
       assert.ok(call.environment.includes(`HOME=${request.accountHome}`));
+      assert.ok(call.environment.includes(`AIMGR_AGY_TOOL_HOME=${request.env.HOME}`));
     }
   }
   assert.equal(fs.existsSync(path.join(homeDir, "workspace", "antigravity")), false);
@@ -221,7 +231,7 @@ test("forced shutdown ends the managed group when the wrapper exits and a child 
   }
 });
 
-test("launches resume and logout through the native ACP operation without provider arguments", async t => {
+test("launches headless resume with full access and leaves ACP logout unchanged", async t => {
   const { calls, deps, request } = fixture(t);
   const sessionId = "af42bcee-b692-49ea-923e-3b8c864fc044";
   for (const operation of ["resume", "logout"]) {
@@ -238,6 +248,7 @@ test("launches resume and logout through the native ACP operation without provid
     const call = calls.at(-1);
     assert.equal(call.args[1], operation);
     assert.equal(call.args.at(-1), "--");
+    assert.equal(call.environment.includes(`AIMGR_AGY_TOOL_HOME=${request.env.HOME}`), operation === "resume");
     assert.deepEqual(call.options.stdio.slice(0, 3), ["pipe", "pipe", "pipe"]);
     if (operation === "logout") {
       assert.equal(call.args[3], call.args[4]);
@@ -257,7 +268,7 @@ test("hands only the assigned native proxy to a routed launch", async t => {
   await runAgyNative(routeRequest, { ...deps, prepareRoute });
   const [call] = calls;
   assert.equal(call.command, "/approved/route");
-  assert.deepEqual(call.environment.filter(entry => /PROXY=/.test(entry)).sort(), [
+  assert.deepEqual(call.environment.filter(entry => /^(?:ALL|HTTPS|HTTP|NO)_PROXY=/.test(entry)).sort(), [
     `ALL_PROXY=${proxyUrl}`, `HTTPS_PROXY=${proxyUrl}`, `HTTP_PROXY=${proxyUrl}`, "NO_PROXY=",
   ]);
   await assert.rejects(runAgyNative(routeRequest, { ...deps, prepareRoute: () => { throw new Error("route failed"); } }), /route failed/);
@@ -318,8 +329,15 @@ test("uses the same native launch ABI on macOS arm64 and removes its temporary f
 test("passes the launch environment on descriptor three to a real child process", async t => {
   const { request } = fixture(t);
   const launcher = path.join(request.cwd, "launcher-fixture.cjs");
+  request.env.HOME = fs.mkdirSync(path.join(request.cwd, "caller home"), { recursive: true });
+  request.env.BASH_ENV = path.join(request.env.HOME, ".bashenv");
+  for (const file of [path.join(request.env.HOME, ".zshenv"), request.env.BASH_ENV]) {
+    fs.writeFileSync(file, 'export CALLER_STARTUP="$HOME"\n');
+  }
+  const command = `printf '%s\\n' "$HOME" "$SHELL" "$PATH" "$TMPDIR" "$TOOL_FIXTURE" "$HTTPS_PROXY" "$BROWSER" "$CALLER_STARTUP"; /usr/bin/env | /usr/bin/grep -c AIMGR_AGY_TOOL_ || :`;
   fs.writeFileSync(launcher, `#!${process.execPath}
 const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
 if (process.argv[3] === "sharing") {
   if (process.argv[5] !== process.argv[6] || process.argv[8] !== "0") process.exit(1);
   fs.writeFileSync("privacy.log", "OAuth: authenticated successfully as fixture\\nExperiments refreshed after login");
@@ -336,9 +354,13 @@ const variables = Object.fromEntries(bytes.toString("utf8").split("\\0").filter(
   const equals = entry.indexOf("=");
   return [entry.slice(0, equals), entry.slice(equals + 1)];
 }));
+variables.ANTIGRAVITY_SOURCE_METADATA = ${JSON.stringify(command)};
+const shells = process.platform === "darwin" ? ["/bin/zsh", "/bin/bash"] : ["/bin/bash"];
+const output = shells.map(shell => execFileSync(shell, ["-c", ${JSON.stringify(command)}],
+  { env: variables, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
 fs.writeFileSync("received.json", JSON.stringify({
   cwd: process.cwd(), home: variables.HOME, outside: variables.GEMINI_API_KEY,
-  helperHome: process.env.HOME, args: process.argv.slice(8),
+  helperHome: process.env.HOME, args: process.argv.slice(8), output,
 }));
 process.exitCode = 39;
 }
@@ -347,8 +369,11 @@ process.exitCode = 39;
     platform: "linux", arch: "x64", admitArtifact: () => ({ launcher }), resolveWorkingDirectories: () => [],
   });
   assert.deepEqual(result, { exitCode: 39 });
+  const output = ["HOME", "SHELL", "PATH", "TMPDIR", "TOOL_FIXTURE", "HTTPS_PROXY"].map(name => request.env[name]).join("\n")
+    + `\n\n${request.env.HOME}\n0\n`;
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(request.cwd, "received.json"), "utf8")), {
     cwd: request.cwd, home: request.accountHome, args: ["0", "--", "--print=hello"],
+    output: process.platform === "darwin" ? [output, output] : [output],
   });
 });
 

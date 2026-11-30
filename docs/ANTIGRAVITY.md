@@ -9,8 +9,10 @@ aim agy run work
 ```
 
 Google’s Antigravity CLI owns the terminal, including its composer, model picker,
-permission dialogs, shortcuts and window resizing. Type `/model` to select a model
+shortcuts and window resizing. Type `/model` to select a model
 or `/usage` to see the current account’s limits.
+Interactive and headless sessions start without tool permission prompts.
+Commands and local MCP servers run with your normal shell environment and account access.
 
 The native client starts in the directory where you run `aim`, including your
 shell home. Choosing an account selects its Google login and private state.
@@ -46,7 +48,7 @@ signed-out home, so the new login never inherits another identity’s history.
 
 The supported runtimes are macOS arm64 and Linux x64. The release installer
 activates the matching reviewed bundle from `~/.local/share/aimgr/runtime-bundles/`.
-The native-terminal integration requires `agy-privacy-v4` in its approval manifest. The CLI uses a separate local
+The native-terminal integration requires `agy-privacy-v5` in its approval manifest. The CLI uses a separate local
 home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows. If a quota refresh succeeds while the plan is unavailable, status keeps the last verified plan for this enrollment and shows its age once it is five minutes old.
 

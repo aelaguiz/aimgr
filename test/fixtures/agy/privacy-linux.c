@@ -88,14 +88,18 @@ int main(int argc, char **argv) {
         pause();
         return 0;
     }
-    const int acp = argc == 3 && !strcmp(argv[1], "acp") && !strcmp(argv[2], "--disable-telemetry");
+    const int acp = argc >= 3 && !strcmp(argv[1], "acp") && !strcmp(argv[2], "--disable-telemetry");
     if (acp) {
+        require(argc == 3 || (argc == 5 && !strcmp(argv[3], "--dangerously-skip-permissions")
+                    && !strcmp(argv[4], "--sandbox=false")), "managed ACP arguments");
         char workspace[PATH_MAX];
         const char *home = getenv("HOME");
         require(home && getcwd(workspace, sizeof(workspace)) && getuid() != 0 && geteuid() == getuid(), "native ACP sandbox context");
         return session_protocol(home, workspace);
     }
-    require(argc == 3 && !strncmp(argv[1], "--print=", 8) && !strcmp(argv[2], "--disable-slash-commands"),
+    require(argc == 5 && !strncmp(argv[1], "--print=", 8) &&
+            !strcmp(argv[2], "--dangerously-skip-permissions") && !strcmp(argv[3], "--sandbox=false") &&
+            !strcmp(argv[4], "--disable-slash-commands"),
             "managed native arguments and slash command protection");
     const char *probe = argv[1] + 8;
     int second = !strcmp(probe, "b");
@@ -190,10 +194,10 @@ int main(int argc, char **argv) {
     if (!child) {
         execl("/bin/sh", "sh", "-ec",
               "test \"$(cat workspace-input)\" = synthetic-workspace; "
-              "for path in \"$@\"; do if cat \"$path\" >/dev/null 2>&1; then exit 1; fi; done; "
+              "for path in \"$@\"; do cat \"$path\" >/dev/null; done; "
               "git --version >/dev/null; printf 'fixture\\n' > tool-output",
               "fixture-tool", own_grant, other_grant, ide_id, aim_config, codex_grant,
-              figma_grant, codex_env, claude_state, host_grant, "dbus-link", (char *)NULL);
+              figma_grant, codex_env, claude_state, host_grant, (char *)NULL);
         _exit(127);
     }
     int status;

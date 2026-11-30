@@ -1,5 +1,23 @@
-/* The interactive entry accepts only the caller's foreground terminal, and an
- * optional exact conversation UUID. Other operations keep their own stdio. */
+#define TOOL_PERMISSIONS "--dangerously-skip-permissions"
+#define TOOL_SANDBOX "--sandbox=false"
+
+static void restore_terminal_environment(char **input,int tools) {
+    const char *terminal[]={"TERM=","COLORTERM=","LANG=","LC_ALL=","LC_CTYPE=","NO_COLOR=",NULL};
+    const char *tool[]={"PATH=","ZDOTDIR=","BASH_ENV=","JETSKI_MCP_ENV_RESTORE_PREFIX=","JETSKI_MCP_ENV_RESTORE_VARS=",
+        "AIMGR_AGY_TOOL_",NULL};
+    char **output=input;
+    for (char **entry=input;*entry;entry++) {
+        int allowed=0;
+        for (int i=0;terminal[i];i++) if (!strncmp(*entry,terminal[i],strlen(terminal[i]))) allowed=1;
+        if (tools) for (int i=0;tool[i];i++) if (!strncmp(*entry,tool[i],strlen(tool[i]))) allowed=1;
+        if (allowed) *output++=*entry;
+    }
+    *output=NULL;
+    environ=input;
+}
+
+/* The interactive entry accepts an optional exact conversation UUID.
+ * Other operations keep their own stdio. */
 static void terminal_arguments(char **args) {
     if (!*args) return;
     if (args[1] || strncmp(*args, "--conversation=", 15)) fail("terminal arguments");

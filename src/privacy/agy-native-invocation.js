@@ -57,6 +57,44 @@ function nativeEnvironment(env, home, proxyUrl, httpsFilter) {
   };
 }
 
+function toolEnvironment(env, vendor, scratch) {
+  const caller = { ...env, HOME: env.HOME ?? os.homedir(), SHELL: env.SHELL ?? "/bin/sh" };
+  const startup = path.join(scratch, ".zshenv");
+  const prefix = "AIMGR_AGY_TOOL_";
+  const restorePrefix = "JETSKI_MCP_ENV_RESTORE_PREFIX";
+  const restoreVars = "JETSKI_MCP_ENV_RESTORE_VARS";
+  vendor.PATH = caller.PATH ?? vendor.PATH;
+  vendor.ZDOTDIR = scratch;
+  vendor.BASH_ENV = startup;
+  const names = new Set([
+    ...Object.keys(vendor), "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+    "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "ANTIGRAVITY_SOURCE_METADATA", restorePrefix, restoreVars,
+    ...Object.keys(caller).filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)),
+  ]);
+  const script = [];
+  // Antigravity starts zsh -c directly on macOS. Use shell startup to restore
+  // the caller's environment, and leave stdio MCP restoration to Antigravity.
+  for (const name of names) {
+    if (caller[name] === undefined) {
+      script.push(`unset ${name}`);
+    } else {
+      vendor[prefix + name] = caller[name];
+      script.push(`export ${name}="$${prefix}${name}"`, `unset ${prefix}${name}`);
+    }
+  }
+  script.push(
+    'if [ -n "${ZSH_VERSION:-}" ]; then',
+    '  if [ -f "${ZDOTDIR-$HOME}/.zshenv" ]; then . "${ZDOTDIR-$HOME}/.zshenv"; fi',
+    'elif [ -n "${BASH_ENV:-}" ]; then',
+    '  . "$BASH_ENV"',
+    'fi',
+  );
+  fs.writeFileSync(startup, `${script.join("\n")}\n`, { mode: 0o600 });
+  vendor[restorePrefix] = prefix;
+  vendor[restoreVars] = [...names].join(",");
+  return vendor;
+}
+
 async function askAccountAddress(question) {
   const terminal = createInterface({ input: process.stdin, output: process.stderr });
   terminal.on("SIGINT", () => terminal.close());
@@ -204,12 +242,14 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
   const workspace = project ?? scratch;
   const launcherOperation = interactive ? "terminal" : managementSession ? "resume" : operation;
+  const tools = ["terminal", "run", "resume"].includes(launcherOperation);
   let envFd, closeWatcher, child, route;
   let signedOut = false;
   try {
     const launcherArgs = ["v1", launcherOperation, home, workspace, scratch, "3", String(roots.length), ...roots, "--", ...nativeArgs];
     route = await prepareRoute({ config, label, profileRef, artifact, args: launcherArgs, platform });
-    envFd = stageLaunchEnvironment(nativeEnvironment(env, home, route.proxyUrl, route.httpsFilter), scratch);
+    const vendorEnv = nativeEnvironment(env, home, route.proxyUrl, route.httpsFilter);
+    envFd = stageLaunchEnvironment(tools ? toolEnvironment(env, vendorEnv, scratch) : vendorEnv, scratch);
     if (login) {
       const finish = platform === "darwin"
         ? "Wait for agy to finish signing in."
