@@ -120,6 +120,8 @@ These are the changes that affect how a later ban should be read.
 | from 10-02 | Amir is shrinking the pool: pro6's plan cancelled, pro7's lapsed (Redis `expired_by_choice`, 10-03 and 10-04), more to follow. Neither is a ban. |
 | correction to 10-01 ~07:20 | The DeepSeek runs no longer spend pooled usage, but Codex still loads the ChatGPT login in their Codex home and refreshes its token at startup: studio's 01:15 run refreshed pro7's token on 10-03, and M5's routine carried boss's login. |
 | found 10-04 | laptop: Hermes gateways `maxrivers` and `personal` call Codex daily at 02:00, 07:00 and 09:00. Not on any banned account. |
+| 11-20 ~06:10 | coder2 reset credit used at Amir's ask, at 100% weekly with 2.1 days left: Codex `/usage`, "Redeem reset", from the M3 Max, with no message sent (31,548 paid credits untouched). New week resets 11-27 12:07; 1 credit left (expires 12-12). No orchestrator was driving coder2 at the time. |
+| 11-20 ~06:05–06:20 | studio's Codex list widened at Amir's ask from 5 to 8 accounts (office, pro3 and illustrator added); the studio's login keeper signed in all three with no device-limit error. Each is now signed in on 4 machines. |
 
 **Still touching pooled ChatGPT accounts as of 10-04:**
 - M5 `chief-daily-maintenance` at 02:00 (picked boss on 10-01 and 10-02) and the Codex routine `psmobile-staging-build` (its 07:00 run made the last good read of pro16). Most other M5 routines are Claude routines.

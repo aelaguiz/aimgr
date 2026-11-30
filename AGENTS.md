@@ -97,3 +97,11 @@ Background: `docs/CODEX_CR_INTENT_VS_BUILT_2026-09-18.md`.
 When an OpenAI (Codex) pool account is banned, start with
 `docs/CODEX_BAN_LEDGER.md`: follow its checklist, add a ledger row, score its
 predictions, and update the thesis. Helpers: `scripts/codex-ban-forensics/`.
+
+## Claude model suspensions
+
+A Claude error `403 model: "<model>" is suspended for this organization until
+<time>` blocks one model on one account until that time. It is not a ban and
+not a usage limit, and signing in again does not clear it. Read
+`docs/CLAUDE_MODEL_SUSPENSIONS.md` for what to do and why it is thought to
+happen, and add a row to its ledger.

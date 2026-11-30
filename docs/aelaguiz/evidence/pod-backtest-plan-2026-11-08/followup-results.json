@@ -1,0 +1,65 @@
+{
+  "date": "2026-11-08",
+  "scope": "Ordinary-account follow-up rehearsal; no proxy testing",
+  "candidateSourceFix": "80b6e9c486ef31d86be5859678ea3fbbba81ca7b",
+  "results": {
+    "linux": {
+      "claude": {
+        "development": true,
+        "helper": true,
+        "sameAccountResume": true,
+        "services": true
+      },
+      "codex": {
+        "development": true,
+        "helper": true,
+        "sameAccountResume": true,
+        "services": true
+      },
+      "comparison": "Reviewed stock native versus protected candidate, independently issued guest-local grants"
+    },
+    "physicalDevice": {
+      "device": "Galaxy Tab A11+",
+      "claude": true,
+      "codex": true,
+      "nativeImageRead": true,
+      "returnedToLauncher": true,
+      "holdReleased": true
+    },
+    "crossMachineRefresh": {
+      "providers": [
+        "claude",
+        "codex"
+      ],
+      "refreshesPassed": 8,
+      "refreshesAttempted": 8,
+      "modelAndSameSessionContinuationPairsPassed": 8,
+      "independentLocalGrantsPreserved": true
+    },
+    "scheduling": {
+      "claudeBaselineNativeWake": true,
+      "claudeCandidateNativeWake": true,
+      "claudeCandidateCalendar": true,
+      "codexCandidateCalendar": true,
+      "duplicateOccurrencesSkipped": true,
+      "routineLocksReleased": true
+    }
+  },
+  "reportedClaudeCostUsd": 2.2845013,
+  "costLimitations": "Codex dollar cost and orchestration helper spend unavailable; token receipts retained privately",
+  "cleanup": {
+    "testLaunchdJobsUnloaded": true,
+    "testHerdrSessionStopped": true,
+    "taskBrowserStopped": true,
+    "temporarySshAuthorizationRemoved": true,
+    "linuxGuestStopped": true,
+    "guestDiskRetained": true
+  },
+  "preservation": {
+    "originalMacAimWrapperHashUnchanged": true,
+    "homePodProcesses": 8,
+    "homePodWorkingDirectoriesMatchOriginalInventory": true,
+    "homePodProcessesPredateRehearsal": true,
+    "initialPidListAvailable": false
+  }
+}

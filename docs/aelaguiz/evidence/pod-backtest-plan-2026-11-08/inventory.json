@@ -1,0 +1,435 @@
+{
+  "observed_date": "2026-11-08",
+  "timezone": "America/Chicago",
+  "observation_window": "approximately 08:56-09:05",
+  "meaning": "Recognized pane occupants, including waiting agents; not simultaneous inference requests.",
+  "machines": [
+    {
+      "source": "m5-pods",
+      "session": "pods",
+      "count": 32,
+      "agents": [
+        {
+          "pane_id": "wC:p1",
+          "agent": "claude",
+          "agent_status": "working",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/lessons/journey-owner",
+          "terminal_title_stripped": "Lessons pod restore"
+        },
+        {
+          "pane_id": "wC:p2",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/lessons/planner",
+          "terminal_title_stripped": "Lessons pod restore from save"
+        },
+        {
+          "pane_id": "wC:p3",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/lessons/solver",
+          "terminal_title_stripped": "Lessons pod restore"
+        },
+        {
+          "pane_id": "wC:p4",
+          "agent": "claude",
+          "agent_status": "working",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/lessons/writer",
+          "terminal_title_stripped": "Lessons pod restore"
+        },
+        {
+          "pane_id": "wC:p5",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/lessons/writer",
+          "terminal_title_stripped": "Lessons pod restore"
+        },
+        {
+          "pane_id": "wC:p6",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/lessons/simulated-players",
+          "terminal_title_stripped": "Lessons pod restore and simulated players"
+        },
+        {
+          "pane_id": "wC:p7",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/lessons/simulated-players",
+          "terminal_title_stripped": "Lessons pod restore after save"
+        },
+        {
+          "pane_id": "wC:p8",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/lessons/fresh-reader",
+          "terminal_title_stripped": "Lessons pod restore from save"
+        },
+        {
+          "pane_id": "wC:pA",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/lessons/watcher",
+          "terminal_title_stripped": "Watch session start"
+        },
+        {
+          "pane_id": "wD:p1",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/core-dev/lead",
+          "terminal_title_stripped": "Core-dev pod restore from save"
+        },
+        {
+          "pane_id": "wD:p2",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/core-dev/tech-lead",
+          "terminal_title_stripped": "Core-dev pod restore"
+        },
+        {
+          "pane_id": "wD:p3",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/core-dev/knowledge",
+          "terminal_title_stripped": "Core-dev pod restore"
+        },
+        {
+          "pane_id": "wD:p4",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/core-dev/project-management",
+          "terminal_title_stripped": "Core-dev pod restore"
+        },
+        {
+          "pane_id": "wD:p5",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/core-dev/psmobile-dev",
+          "terminal_title_stripped": "Core-dev pod restore from save"
+        },
+        {
+          "pane_id": "wD:p6",
+          "agent": "claude",
+          "agent_status": "working",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/core-dev/qa",
+          "terminal_title_stripped": "Core-dev pod restore from save"
+        },
+        {
+          "pane_id": "wD:p7",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/core-dev/release",
+          "terminal_title_stripped": "Core-dev pod restore from 6:56 save"
+        },
+        {
+          "pane_id": "wD:p8",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/core-dev/release",
+          "terminal_title_stripped": "Core-dev pod restore from save"
+        },
+        {
+          "pane_id": "wD:pA",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/core-dev/watcher",
+          "terminal_title_stripped": "Watch session startup"
+        },
+        {
+          "pane_id": "wF:p1",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/feature/lead",
+          "terminal_title_stripped": "Feature pod restore from save"
+        },
+        {
+          "pane_id": "wF:p2",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/feature/tech-lead",
+          "terminal_title_stripped": "Feature pod restore from save"
+        },
+        {
+          "pane_id": "wF:p3",
+          "agent": "claude",
+          "agent_status": "working",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/feature/engineer",
+          "terminal_title_stripped": "Feature pod restore"
+        },
+        {
+          "pane_id": "wF:p4",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/feature/qa",
+          "terminal_title_stripped": "Feature pod restore from Nov 6 save"
+        },
+        {
+          "pane_id": "wF:p5",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/feature/designer",
+          "terminal_title_stripped": "Feature pod designer restore"
+        },
+        {
+          "pane_id": "wF:p6",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/feature/analyst",
+          "terminal_title_stripped": "Feature pod restore from analyst save"
+        },
+        {
+          "pane_id": "wF:p9",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/feature/watcher",
+          "terminal_title_stripped": "Starting watch per AGENTS.md"
+        },
+        {
+          "pane_id": "wN:p1",
+          "agent": "claude",
+          "agent_status": "idle",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/meta/lead",
+          "terminal_title_stripped": "Pod first run walkthrough"
+        },
+        {
+          "pane_id": "wN:pC",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/meta/watcher",
+          "terminal_title_stripped": "Start watch per AGENTS.md"
+        },
+        {
+          "pane_id": "wN:pD",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/meta/measurement",
+          "terminal_title_stripped": "Meta takeover handover plan"
+        },
+        {
+          "pane_id": "wN:pE",
+          "agent": "claude",
+          "agent_status": "working",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/meta/content-creation",
+          "terminal_title_stripped": "Meta takeover handover from paid climbs"
+        },
+        {
+          "pane_id": "wN:pF",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/meta/creative-discovery",
+          "terminal_title_stripped": "Meta takeover handover plan"
+        },
+        {
+          "pane_id": "wN:pG",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/meta/user-acquisition",
+          "terminal_title_stripped": "Meta takeover handover from meta-lead"
+        },
+        {
+          "pane_id": "w13:p1",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/pod-lead",
+          "terminal_title_stripped": "Research setup for retention and revenue agents"
+        }
+      ]
+    },
+    {
+      "source": "mini1-pods",
+      "session": "pods",
+      "count": 18,
+      "agents": [
+        {
+          "pane_id": "w4:p1",
+          "agent": "claude",
+          "agent_status": "working",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/pod-lead",
+          "terminal_title_stripped": "Product pod restore from save"
+        },
+        {
+          "pane_id": "w4:p2",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/retention",
+          "terminal_title_stripped": "Product pod restore from save"
+        },
+        {
+          "pane_id": "w4:p3",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/revenue",
+          "terminal_title_stripped": "Product pod restore from Nov 7 save"
+        },
+        {
+          "pane_id": "w4:p4",
+          "agent": "claude",
+          "agent_status": "working",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/designer",
+          "terminal_title_stripped": "Product pod restore from save"
+        },
+        {
+          "pane_id": "w4:p5",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/analyst",
+          "terminal_title_stripped": "Product pod restore"
+        },
+        {
+          "pane_id": "w4:p6",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/lifecycle",
+          "terminal_title_stripped": "Product pod restore from save"
+        },
+        {
+          "pane_id": "w4:p7",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/tech-lead",
+          "terminal_title_stripped": "Product pod restore from save"
+        },
+        {
+          "pane_id": "w4:p8",
+          "agent": "claude",
+          "agent_status": "working",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/engineer",
+          "terminal_title_stripped": "Product pod restore from save"
+        },
+        {
+          "pane_id": "w4:p9",
+          "agent": "claude",
+          "agent_status": "working",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/qa",
+          "terminal_title_stripped": "Product pod restore from save"
+        },
+        {
+          "pane_id": "w4:pA",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/product/watcher",
+          "terminal_title_stripped": "Starting watch per AGENTS.md"
+        },
+        {
+          "pane_id": "w5:p1",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/growth/lead",
+          "terminal_title_stripped": "Growth pod restore from save"
+        },
+        {
+          "pane_id": "w5:p2",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/growth/tech-lead",
+          "terminal_title_stripped": "Growth pod restore from save"
+        },
+        {
+          "pane_id": "w5:p3",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/growth/engineer",
+          "terminal_title_stripped": "Growth pod restore"
+        },
+        {
+          "pane_id": "w5:p4",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/growth/qa",
+          "terminal_title_stripped": "Growth pod QA restore"
+        },
+        {
+          "pane_id": "w5:p5",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/growth/designer",
+          "terminal_title_stripped": "Growth pod designer restore"
+        },
+        {
+          "pane_id": "w5:p6",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/growth/marketer",
+          "terminal_title_stripped": "Growth pod marketer restore"
+        },
+        {
+          "pane_id": "w5:p7",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/growth/analyst",
+          "terminal_title_stripped": "Growth pod restore"
+        },
+        {
+          "pane_id": "w5:p8",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/Users/aelaguiz/workspace/psbrain/pods/growth/watcher",
+          "terminal_title_stripped": "AGENTS.md watch startup"
+        }
+      ]
+    },
+    {
+      "source": "home-pods",
+      "session": "pods",
+      "count": 8,
+      "agents": [
+        {
+          "pane_id": "w9:p1",
+          "agent": "claude",
+          "agent_status": "working",
+          "cwd": "/home/aelaguiz/workspace/psbrain/pods/ai/lead",
+          "terminal_title_stripped": "AI pod restore from save"
+        },
+        {
+          "pane_id": "w9:p2",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/home/aelaguiz/workspace/psbrain/pods/ai/training-researcher",
+          "terminal_title_stripped": "Training-researcher pod restore"
+        },
+        {
+          "pane_id": "w9:p3",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/home/aelaguiz/workspace/psbrain/pods/ai/game-theory-researcher",
+          "terminal_title_stripped": "Ai pod game-theory researcher restore"
+        },
+        {
+          "pane_id": "w9:p4",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/home/aelaguiz/workspace/psbrain/pods/ai/research-engineer",
+          "terminal_title_stripped": "Ai pod restore, engineer-undertrained"
+        },
+        {
+          "pane_id": "w9:p5",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/home/aelaguiz/workspace/psbrain/pods/ai/research-engineer",
+          "terminal_title_stripped": "AI pod restore recovery"
+        },
+        {
+          "pane_id": "w9:p6",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/home/aelaguiz/workspace/psbrain/pods/ai/reviewer",
+          "terminal_title_stripped": "AI pod reviewer restore"
+        },
+        {
+          "pane_id": "w9:p7",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/home/aelaguiz/workspace/psbrain/pods/ai/evaluator",
+          "terminal_title_stripped": "AI pod evaluator restore"
+        },
+        {
+          "pane_id": "w9:p8",
+          "agent": "claude",
+          "agent_status": "done",
+          "cwd": "/home/aelaguiz/workspace/psbrain/pods/ai/watcher",
+          "terminal_title_stripped": "Watch session startup"
+        }
+      ]
+    }
+  ]
+}
