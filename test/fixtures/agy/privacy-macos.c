@@ -24,6 +24,22 @@ static void expect_directory_protected(const char *directory, int protected) {
     }
 }
 
+static void expect_tool_pty(void) {
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master < 0 || grantpt(master) || unlockpt(master)) {
+        perror("PTY allocation in vendor policy");
+        exit(1);
+    }
+    const char *slave_path = ptsname(master);
+    int slave = slave_path ? open(slave_path, O_RDWR | O_NOCTTY | O_CLOEXEC) : -1;
+    if (slave < 0) {
+        perror("PTY slave open in vendor policy");
+        exit(1);
+    }
+    close(slave);
+    close(master);
+}
+
 int main(int argc, char **argv) {
     if (argc != 8) return 2;
     const char *mode = argv[1], *home = argv[2], *aimgr = argv[3], *account = argv[4];
@@ -33,7 +49,7 @@ int main(int argc, char **argv) {
     char tty_path[PATH_MAX] = "";
     if (terminal) {
         foreground_terminal(tty_path, sizeof(tty_path));
-        char *args[] = {TOOL_PERMISSIONS, TOOL_SANDBOX, "--conversation=af42bcee-b692-49ea-923e-3b8c864fc044", NULL};
+        char *args[] = {"--conversation=af42bcee-b692-49ea-923e-3b8c864fc044", NULL};
         terminal_arguments(args);
     }
     char cwd[PATH_MAX], project[PATH_MAX];
@@ -42,6 +58,7 @@ int main(int argc, char **argv) {
     if (snprintf(project, sizeof(project), "%s/workspace", home) >= (int)sizeof(project)) return 2;
     char *roots[] = {project};
     if (vendor) apply_policy(argv[0], argv[0], home, aimgr, account, workspace, scratch, roots, at_home, 9, 0, 0, tty_path);
+    if (vendor) expect_tool_pty();
     if (terminal || !strcmp(mode, "terminal-tool")) expect_access("/dev/tty", 1);
     if (terminal) expect_access(tty_path, 1);
     const char *protected_files[] = {

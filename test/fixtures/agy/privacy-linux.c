@@ -97,11 +97,11 @@ int main(int argc, char **argv) {
         require(home && getcwd(workspace, sizeof(workspace)) && getuid() != 0 && geteuid() == getuid(), "native ACP sandbox context");
         return session_protocol(home, workspace);
     }
-    const int tools = argc == 5 && !strcmp(argv[1], "--dangerously-skip-permissions") && !strcmp(argv[2], "--sandbox=false");
-    const int print = tools ? 3 : 1;
-    require(argc == print + 2 && !strncmp(argv[print], "--print=", 8) && !strcmp(argv[print + 1], "--disable-slash-commands"),
+    require(argc == 5 && !strncmp(argv[1], "--print=", 8) &&
+            !strcmp(argv[2], "--dangerously-skip-permissions") && !strcmp(argv[3], "--sandbox=false") &&
+            !strcmp(argv[4], "--disable-slash-commands"),
             "managed native arguments and slash command protection");
-    const char *probe = argv[print] + 8;
+    const char *probe = argv[1] + 8;
     int second = !strcmp(probe, "b");
     int direct = !strcmp(probe, "direct");
     int at_home = !strcmp(probe, "from-home");

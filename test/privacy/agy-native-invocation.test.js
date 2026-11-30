@@ -9,8 +9,6 @@ import test from "node:test";
 import { supportsAgyPlatform } from "../../src/privacy/agy-artifacts.js";
 import { runAgyNative } from "../../src/privacy/agy-native-invocation.js";
 
-const toolArguments = ["--dangerously-skip-permissions", "--sandbox=false"];
-
 function fixture(t, { exitCode = 0 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -50,8 +48,7 @@ function fixture(t, { exitCode = 0 } = {}) {
 
 test("runs only through the admitted launcher with the selected private home", async t => {
   const { calls, deps, request } = fixture(t);
-  request.args = ["--model", "gemini-3.8-flash", "--print=--conversation looks like a flag",
-    "--output-format", "json", "--dangerously-skip-permissions"];
+  request.args = ["--model", "gemini-3.8-flash", "--print=--conversation looks like a flag", "--output-format", "json"];
   assert.deepEqual(await runAgyNative(request, deps), { exitCode: 0 });
   const [call] = calls;
   const scratch = call.args[4];
@@ -62,7 +59,7 @@ test("runs only through the admitted launcher with the selected private home", a
   assert.equal(call.options.detached, false);
   assert.deepEqual(call.options.stdio.slice(0, 3), ["inherit", "inherit", "inherit"]);
   assert.deepEqual(call.args, [
-    "v1", "run", request.accountHome, request.cwd, scratch, "3", "1", request.cwd, "--", ...toolArguments, "--model=gemini-3.8-flash",
+    "v1", "run", request.accountHome, request.cwd, scratch, "3", "1", request.cwd, "--", "--model=gemini-3.8-flash",
     "--print=--conversation looks like a flag", "--output-format=json",
   ]);
   assert.deepEqual(call.environment.filter(entry => entry && !/^(AIMGR_AGY_TOOL_|JETSKI_MCP_ENV_RESTORE_)/.test(entry)).sort(), [
@@ -77,10 +74,11 @@ test("runs only through the admitted launcher with the selected private home", a
   }
 });
 
-test("refuses native conversation and remote flags before launching", async t => {
+test("refuses caller-supplied conversation, remote, and tool permission flags", async t => {
   const { calls, deps, request } = fixture(t);
   for (const args of [["--conversation", "existing"], ["--continue"], ["--remote-agent"], ["acp"],
-    ["--model", "--conversation=existing"], ["--print=first", "--print=second"]]) {
+    ["--model", "--conversation=existing"], ["--print=first", "--print=second"],
+    ["--print=hello", "--dangerously-skip-permissions"], ["--print=hello", "--sandbox=false"]]) {
     await assert.rejects(runAgyNative({ ...request, args }, deps), /Antigravity/);
   }
   assert.equal(calls.length, 0);
@@ -95,7 +93,7 @@ test("hands the real terminal to the admitted vendor on macOS and Linux", async 
     const call = calls.at(-1);
     assert.equal(call.command, "/approved/launcher");
     assert.equal(call.options.detached, false);
-    assert.deepEqual(call.args, ["v1", "terminal", chat.accountHome, chat.cwd, call.args[4], "3", "1", request.cwd, "--", ...toolArguments]);
+    assert.deepEqual(call.args, ["v1", "terminal", chat.accountHome, chat.cwd, call.args[4], "3", "1", request.cwd, "--"]);
     assert.deepEqual(call.options.stdio.slice(0, 3), ["inherit", "inherit", "inherit"]);
   }
 });
@@ -119,11 +117,12 @@ test("keeps the caller's directory for terminal, print and exact resume; only HO
     await runAgyNative({ ...run, args: ["--print", "hello"] }, deps);
     await runAgyNative({ ...run, operation: "resume", sessionId }, deps);
     assert.deepEqual(calls.map(c => c.args[1]), ["terminal", "run", "resume", "terminal"]);
-    assert.deepEqual(calls.at(-1).args.slice(-3), [...toolArguments, `--conversation=${sessionId}`]);
+    assert.deepEqual(calls.at(-1).args.slice(-2), ["--", `--conversation=${sessionId}`]);
     for (const call of calls) {
       assert.equal(call.options.cwd, expected);
       assert.deepEqual(call.args.slice(2, 4), [request.accountHome, expected]);
       assert.ok(call.environment.includes(`HOME=${request.accountHome}`));
+      assert.ok(call.environment.includes(`AIMGR_AGY_TOOL_HOME=${request.env.HOME}`));
     }
   }
   assert.equal(fs.existsSync(path.join(homeDir, "workspace", "antigravity")), false);
@@ -247,7 +246,8 @@ test("launches headless resume with full access and leaves ACP logout unchanged"
     assert.deepEqual(await runAgyNative({ ...request, operation, args, sessionId: suppliedSession }, { ...deps, runAcp }), { exitCode: 0 });
     const call = calls.at(-1);
     assert.equal(call.args[1], operation);
-    assert.deepEqual(call.args.slice(call.args.indexOf("--") + 1), operation === "resume" ? toolArguments : []);
+    assert.equal(call.args.at(-1), "--");
+    assert.equal(call.environment.includes(`AIMGR_AGY_TOOL_HOME=${request.env.HOME}`), operation === "resume");
     assert.deepEqual(call.options.stdio.slice(0, 3), ["pipe", "pipe", "pipe"]);
     if (operation === "logout") {
       assert.equal(call.args[3], call.args[4]);
@@ -362,7 +362,7 @@ process.exitCode = 39;
   });
   assert.deepEqual(result, { exitCode: 39 });
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(request.cwd, "received.json"), "utf8")), {
-    cwd: request.cwd, home: request.accountHome, args: ["0", "--", ...toolArguments, "--print=hello"],
+    cwd: request.cwd, home: request.accountHome, args: ["0", "--", "--print=hello"],
     shell: ["HOME", "SHELL", "PATH", "TMPDIR", "TOOL_FIXTURE", "HTTPS_PROXY"].map(name => request.env[name]).join("\n") + "\n\n",
   });
 });

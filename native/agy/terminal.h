@@ -1,10 +1,6 @@
 #define TOOL_PERMISSIONS "--dangerously-skip-permissions"
 #define TOOL_SANDBOX "--sandbox=false"
 
-static int tool_arguments(char **args) {
-    return args[0] && args[1] && !strcmp(args[0],TOOL_PERMISSIONS) && !strcmp(args[1],TOOL_SANDBOX);
-}
-
 static void restore_terminal_environment(char **input,int tools) {
     const char *terminal[]={"TERM=","COLORTERM=","LANG=","LC_ALL=","LC_CTYPE=","NO_COLOR=",NULL};
     const char *tool[]={"PATH=","SHELL=","JETSKI_MCP_ENV_RESTORE_PREFIX=","JETSKI_MCP_ENV_RESTORE_VARS=",
@@ -20,10 +16,9 @@ static void restore_terminal_environment(char **input,int tools) {
     environ=input;
 }
 
-/* The interactive entry accepts the fixed tool flags and an optional exact
- * conversation UUID. Other operations keep their own stdio. */
+/* The interactive entry accepts an optional exact conversation UUID.
+ * Other operations keep their own stdio. */
 static void terminal_arguments(char **args) {
-    if (tool_arguments(args)) args+=2;
     if (!*args) return;
     if (args[1] || strncmp(*args, "--conversation=", 15)) fail("terminal arguments");
     const char *id = *args + 15;

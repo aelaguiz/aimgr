@@ -17,7 +17,6 @@ const valueFlags = new Set([
 ]);
 const resumeFlags = new Set(["--print"]);
 const terminalVariables = ["TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR"];
-const toolArguments = ["--dangerously-skip-permissions", "--sandbox=false"];
 const emailAddress = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function printArguments(args, operation) {
@@ -27,7 +26,6 @@ function printArguments(args, operation) {
   const seen = new Set();
   for (let index = 0; index < args.length; index++) {
     const argument = args[index];
-    if (argument === toolArguments[0]) continue;
     const equals = argument.indexOf("=");
     const flag = equals === -1 ? argument : argument.slice(0, equals);
     // In particular, conversation selection, remote agents, and native login
@@ -204,9 +202,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   if (status && args?.length) throw new Error("Antigravity quota checks take no native launch arguments.");
   if (interactive && !isInteractive) throw new Error("Antigravity chat requires an interactive terminal. Use `-- --print <prompt>` for headless runs.");
   const printArgs = !interactive && (operation === "run" || operation === "resume") ? printArguments(args, operation) : [];
-  const tools = operation === "run" || operation === "resume";
-  const nativeArgs = tools ? [...toolArguments] : [];
-  if (operation === "run") nativeArgs.push(...printArgs);
+  const nativeArgs = operation === "run" ? printArgs : [];
   if (interactive && operation === "resume") {
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) throw new Error("Invalid Antigravity conversation ID.");
     // Keep the caller's account lock throughout lookup and handoff to Google's TUI.
@@ -239,6 +235,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
   const workspace = project ?? scratch;
   const launcherOperation = interactive ? "terminal" : managementSession ? "resume" : operation;
+  const tools = ["terminal", "run", "resume"].includes(launcherOperation);
   let envFd, closeWatcher, child, route;
   let signedOut = false;
   try {

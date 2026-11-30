@@ -231,23 +231,24 @@ int main(int argc,char **argv) {
     int login=!strcmp(argv[2],"login");
     int sharing=!strcmp(argv[2],"sharing");
     int terminal=sharing || !strcmp(argv[2],"terminal");
-    int acp=!strcmp(argv[2],"resume") || !strcmp(argv[2],"logout");
+    int resume=!strcmp(argv[2],"resume");
+    int acp=resume || !strcmp(argv[2],"logout");
     int run=!strcmp(argv[2],"run"),credits=!strcmp(argv[2],"credits");
+    int tools=!sharing && (terminal || run || resume);
     int diagnostic=credits || !strcmp(argv[2],"usage");
     if (!login && !terminal && !acp && !run && !diagnostic) fail("operation");
     int root_count=number(argv[7],MAX_ROOTS),separator=8+root_count;
     if (separator>=argc || strcmp(argv[separator],"--")) fail("working roots");
     char **args=argv+separator+1;
-    int tools=!sharing && (terminal || run || !strcmp(argv[2],"resume")) && tool_arguments(args);
     char tty_path[PATH_MAX]="";
     if (terminal) {
         foreground_terminal(tty_path,sizeof(tty_path));
-        if (sharing && (argv[separator+1] || root_count || strcmp(argv[4],argv[5]))) fail("account sharing requires private workspace");
-        terminal_arguments(argv+separator+1);
+        if (sharing && (*args || root_count || strcmp(argv[4],argv[5]))) fail("account sharing requires private workspace");
+        terminal_arguments(args);
     }
     if (diagnostic && (root_count || strcmp(argv[4],argv[5]))) fail("quota command requires private scratch workspace");
     int slash_disabled=0;
-    int headless=terminal ? 0 : admit_arguments(!run,args+(tools?2:0),&slash_disabled);
+    int headless=terminal ? 0 : admit_arguments(!run,args,&slash_disabled);
     if (run && !headless) fail("run requires print mode");
 
     char self[PATH_MAX],vendor[PATH_MAX],bundle[65];
@@ -315,7 +316,7 @@ int main(int argc,char **argv) {
     for (int i=8;i<separator;i++) subtree(out,argv[i],"rwlk");
     literal(out,vendor);fputs(" rm,\n",out);
     resolver_read(out);
-    fputs("/{usr,bin,sbin,lib,lib64}{,/**} rm,\n/dev/{null,zero,random,urandom} rw,\n"
+    fputs("/{usr,bin,sbin,lib,lib64}{,/**} rm,\n/dev/{null,zero,random,urandom,ptmx} rw,\n/dev/pts/{,**} rw,\n"
           "/etc/{hosts,resolv.conf,nsswitch.conf,gai.conf,localtime,ld.so.cache,passwd,group} r,\n/etc/{ssl,ca-certificates}{,/**} r,\n"
           "/proc/{meminfo,stat,filesystems,loadavg,uptime} r,\n/proc/sys/{vm/overcommit_memory,kernel/ngroups_max} r,\n"
           "/proc/[0-9]*/{maps,auxv,status,stat,statm,attr/current} r,\n/proc/[0-9]*/task/[0-9]*/{stat,status} r,\n"
@@ -324,7 +325,7 @@ int main(int argc,char **argv) {
     if (terminal) {
         fputs("/dev/tty rw,\n",out);
         literal(out,tty_path); fputs(" rw,\n",out);
-    } else fprintf(out,"/dev/{tty,ptmx} %s,\n/dev/pts/{,**} %s,\n",login?"rw":"w",login?"rw":"w");
+    } else fprintf(out,"/dev/tty %s,\n",login?"rw":"w");
     const char *excluded[]={vendor,self,launcher_namespaces[0],launcher_namespaces[1]};
     char transition[200];
     snprintf(transition,sizeof(transition),"px -> %s",tools_profile);
@@ -366,13 +367,15 @@ int main(int argc,char **argv) {
     char *diagnostic_args[]={vendor,credits ? "--print=/credits" : "--print=/usage","--output-format=json",
         "--print-timeout=10s","--settings={\"disableSlashCommands\":false,\"useG1Credits\":false}",NULL};
     argv[separator]=vendor;
-    char **native_args=sharing ? sharing_args : acp ? (tools ? tool_acp_args : acp_args) : diagnostic ? diagnostic_args : argv+separator;
-    if (headless && !slash_disabled) {
+    char **native_args=sharing ? sharing_args : resume ? tool_acp_args : acp ? acp_args : diagnostic ? diagnostic_args : argv+separator;
+    if (tools && !acp) {
         size_t count=(size_t)(argc-separator);
-        native_args=calloc(count+2,sizeof(*native_args));
+        native_args=calloc(count+4,sizeof(*native_args));
         if (!native_args) fail("native arguments allocation");
         memcpy(native_args,argv+separator,count*sizeof(*native_args));
-        native_args[count]="--disable-slash-commands";
+        native_args[count++]=TOOL_PERMISSIONS;
+        native_args[count++]=TOOL_SANDBOX;
+        if (headless && !slash_disabled) native_args[count]="--disable-slash-commands";
     }
     execv(vendor,native_args);
     fail("approved vendor exec");
