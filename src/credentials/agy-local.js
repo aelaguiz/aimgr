@@ -121,8 +121,9 @@ export function agyGrantOwner(accountHome) {
 
 const ownerFile = accountHome => path.join(path.dirname(accountHome), "native-owner.sha256");
 
-// Hold the connection lock while binding an existing enrollment on its first terminal launch.
-// Google's token refresh may replace the file while preserving the Google account.
+// Bind an existing enrollment on its first terminal launch. Concurrent first launches
+// publish the same owner atomically. Google's token refresh may replace the file while
+// preserving the Google account.
 export function watchAgyTerminalOwner(accountHome, onSignOut) {
   const owner = agyGrantOwner(accountHome);
   if (!owner) throw stateError();
@@ -191,26 +192,18 @@ export function listAgyConnections(homeDir) {
     .map((label) => inspectConnection(path.join(root, label), label));
 }
 
-export function isAgyConnectionInUse(accountHome) {
-  // This checks the same path and stale timeout as acquisition without
-  // refreshing the existing lock or creating one for status.
-  return lockfile.checkSync(path.dirname(accountHome), { realpath: false });
-}
-
-async function lockAgyConnection(root, label, skipBusy = false) {
-  const connection = path.join(root, label);
+// Sessions on one account run side by side without this lock. It serializes the
+// operations that change or read the account's grant: sign-in, sign-out and quota reads.
+async function lockAgyPath(target, busyMessage) {
   let release;
   let compromised = false;
   try {
-    release = await lockfile.lock(connection, {
+    release = await lockfile.lock(target, {
       realpath: false,
       onCompromised: () => { compromised = true; },
     });
   } catch (error) {
-    if (error.code === "ELOCKED") {
-      if (skipBusy) return null;
-      throw new Error(`An Antigravity operation is already in progress for ${label}.`);
-    }
+    if (error.code === "ELOCKED") throw new Error(busyMessage);
     throw stateError();
   }
   return {
@@ -219,19 +212,30 @@ async function lockAgyConnection(root, label, skipBusy = false) {
   };
 }
 
-export async function withAgyConnection(homeDir, label, useConnection, { skipBusy = false } = {}) {
-  validateAgyLabel(label);
-  const root = rootDirectory(homeDir);
-  if (!root) return useConnection({ label, status: "not-enrolled" });
-  const lock = await lockAgyConnection(root, label, skipBusy);
-  if (!lock) return;
+const lockAgyConnection = (root, label) =>
+  lockAgyPath(path.join(root, label), `An Antigravity sign-in, sign-out or quota check is already in progress for ${label}.`);
+
+async function whileHeld(lock, use) {
   try {
-    const result = await useConnection(inspectConnection(path.join(root, label), label));
+    const result = await use();
     lock.assertHeld();
     return result;
   } finally {
     await lock.release();
   }
+}
+
+// Serialize moves of one conversation so a retry reuses the first move's receipt.
+export async function withAgyHandoffLock(receiptFile, use) {
+  return whileHeld(await lockAgyPath(receiptFile, "Antigravity is already moving this conversation to another account."), use);
+}
+
+export async function withAgyConnection(homeDir, label, useConnection) {
+  validateAgyLabel(label);
+  const root = rootDirectory(homeDir);
+  if (!root) return useConnection({ label, status: "not-enrolled" });
+  const lock = await lockAgyConnection(root, label);
+  return whileHeld(lock, () => useConnection(inspectConnection(path.join(root, label), label)));
 }
 
 function finishAgyReplacement(root, label, connection, pending) {

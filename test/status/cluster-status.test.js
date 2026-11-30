@@ -359,7 +359,8 @@ test("ordinary and cluster status refresh Antigravity quota on demand with a sha
 
   now += AGY_STATUS_STALE_MS;
   await withAgyConnection(home, "workspace", async () => {
-    assert.match((await status()).stdout, /workspace.*in use.*100% left/);
+    // Another quota check holds the account. Status keeps the last reading and the account stays launchable.
+    assert.match((await status()).stdout, /workspace.*ready to launch.*100% left/);
     assert.equal(calls.length, 4);
   });
   failed = true;

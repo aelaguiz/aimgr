@@ -212,7 +212,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   const nativeArgs = operation === "run" ? printArgs : [];
   if (interactive && operation === "resume") {
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) throw new Error("Invalid Antigravity conversation ID.");
-    // Keep the caller's account lock throughout lookup and handoff to Google's TUI.
+    // Confirm the conversation belongs to this account before handing over to Google's TUI.
     const lookup = await runAgyNative({ operation: "lookup", label, accountHome, cwd, homeDir, config,
       profileRef, env, args: [], sessionId, stdout, stderr },
       { platform, arch, isInteractive, admitArtifact, spawnImpl, askAddress, resolveWorkingDirectories, prepareRoute, runAcp, watchOwner, verifySharing });

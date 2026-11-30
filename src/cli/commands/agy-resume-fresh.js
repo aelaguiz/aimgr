@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { agyGrantOwner, assertAgyRouteMatches, listAgyConnections, validateAgyLabel, withAgyConnection } from "../../credentials/agy-local.js";
+import { agyGrantOwner, assertAgyRouteMatches, listAgyConnections, readAgyConnection, validateAgyLabel, withAgyHandoffLock } from "../../credentials/agy-local.js";
 import { agyProfileRef } from "../../network/agy-native-route.js";
 
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -43,8 +43,8 @@ function writeReceipt(file, value) {
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
-// Source and destination locks cover the snapshot and the single seeding turn.
-// Release the source before opening the destination's foreground session.
+// Both accounts keep running their other sessions. Only the move of this one
+// conversation is serialized, so a retry reuses the first move's receipt.
 export async function resumeFreshAgy({ label, sessionId, destination, runNative, invocation, isInteractive }) {
   if (!isInteractive) throw new Error("Antigravity resume-fresh requires an interactive terminal.");
   if (!uuid.test(sessionId)) throw new Error("Antigravity resume-fresh needs a native conversation UUID.");
@@ -55,13 +55,15 @@ export async function resumeFreshAgy({ label, sessionId, destination, runNative,
   const native = (connection, options) => runNative({ ...invocation, label: connection.label, accountHome: connection.accountHome,
     profileRef: connection.profileRef, cwd: project, args: [], ...options });
 
-  const handoff = await withAgyConnection(homeDir, label, async source => {
-    const sourceOwner = owner(source, config);
-    const exported = await native(source, { operation: "export", sessionId });
-    if (exported.exitCode !== 0) return exported;
-    const fingerprint = hash(JSON.stringify([sourceOwner, sessionId, project, exported.history]));
-    const directory = path.dirname(source.accountHome);
-    let file = path.join(directory, `handoff-${fingerprint}.json`);
+  const source = readAgyConnection(homeDir, label);
+  const sourceOwner = owner(source, config);
+  const exported = await native(source, { operation: "export", sessionId });
+  if (exported.exitCode !== 0) return exported;
+  const fingerprint = hash(JSON.stringify([sourceOwner, sessionId, project, exported.history]));
+  const directory = path.dirname(source.accountHome);
+  const firstFile = path.join(directory, `handoff-${fingerprint}.json`);
+  const handoff = await withAgyHandoffLock(firstFile, async () => {
+    let file = firstFile;
     const first = readReceipt(file);
     if (first) {
       if (!destination || first.label === destination) return first;
@@ -73,29 +75,27 @@ export async function resumeFreshAgy({ label, sessionId, destination, runNative,
       .filter(c => c.status === "ready" && c.label !== label).map(c => c.label);
 
     for (const targetLabel of labels) {
-      const result = await withAgyConnection(homeDir, targetLabel, async target => {
-        const targetOwner = owner(target, config);
-        if (targetOwner === sourceOwner) {
-          if (destination) throw new Error("Both labels use the same Google account.");
-          return;
-        }
-        let receipt;
-        const seeded = await native(target, { operation: "import", sessionId, history: exported.history,
-          onCreated(id) {
-            receipt = { label: targetLabel, owner: targetOwner, id, state: "created" };
-            writeReceipt(file, receipt);
-          },
-        });
-        if (seeded.exitCode !== 0) {
-          if (receipt) stderr.write(`Google created a conversation on ${targetLabel}. Its history transfer is unconfirmed. Existing work is intact.\n`);
-          return seeded;
-        }
-        if (!receipt || receipt.id !== seeded.sessionId) throw new Error("Antigravity did not confirm the new conversation.");
-        receipt.state = "complete";
-        writeReceipt(file, receipt);
-        return receipt;
-      }, { skipBusy: !destination });
-      if (result) return result;
+      const target = readAgyConnection(homeDir, targetLabel);
+      const targetOwner = owner(target, config);
+      if (targetOwner === sourceOwner) {
+        if (destination) throw new Error("Both labels use the same Google account.");
+        continue;
+      }
+      let receipt;
+      const seeded = await native(target, { operation: "import", sessionId, history: exported.history,
+        onCreated(id) {
+          receipt = { label: targetLabel, owner: targetOwner, id, state: "created" };
+          writeReceipt(file, receipt);
+        },
+      });
+      if (seeded.exitCode !== 0) {
+        if (receipt) stderr.write(`Google created a conversation on ${targetLabel}. Its history transfer is unconfirmed. Existing work is intact.\n`);
+        return seeded;
+      }
+      if (!receipt || receipt.id !== seeded.sessionId) throw new Error("Antigravity did not confirm the new conversation.");
+      receipt.state = "complete";
+      writeReceipt(file, receipt);
+      return receipt;
     }
     throw new Error("No other enrolled Google account is available for this continuation.");
   });
@@ -104,9 +104,8 @@ export async function resumeFreshAgy({ label, sessionId, destination, runNative,
     throw new Error(`The history transfer was interrupted. Inspect the existing thread in this workspace with ` +
       `\`aim agy resume ${handoff.label} ${handoff.id}\`. The original is intact.`);
   }
-  return withAgyConnection(homeDir, handoff.label, async target => {
-    if (owner(target, config) !== handoff.owner) throw new Error("The destination label has been enrolled to a different Google account.");
-    stderr.write(`Continuing on Antigravity account ${target.label} in new conversation ${handoff.id}.\n`);
-    return native(target, { operation: "resume", sessionId: handoff.id });
-  });
+  const target = readAgyConnection(homeDir, handoff.label);
+  if (owner(target, config) !== handoff.owner) throw new Error("The destination label has been enrolled to a different Google account.");
+  stderr.write(`Continuing on Antigravity account ${target.label} in new conversation ${handoff.id}.\n`);
+  return native(target, { operation: "resume", sessionId: handoff.id });
 }

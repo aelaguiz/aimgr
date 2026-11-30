@@ -403,7 +403,7 @@ test("Antigravity enrollment serializes attempts for the same label", async (t) 
   });
   try {
     await Promise.race([entered, enrollment]);
-    await assert.rejects(runCli(["agy", "login", "first"], deps), /operation is already in progress/);
+    await assert.rejects(runCli(["agy", "login", "first"], deps), /sign-in, sign-out or quota check is already in progress/);
     assert.match(await runCli(["agy", "status", "first"], deps), /not enrolled here/);
   } finally {
     onProceed();
@@ -442,30 +442,38 @@ test("dispatches a bare Antigravity run under the selected local connection", as
   });
 });
 
-test("logout waits for the label to be idle and confirms only its native grant was removed", async t => {
+test("several sessions run on one account at once, and logout confirms only its native grant was removed", async t => {
   const deps = fixture(t);
   for (const label of ["first", "second"]) {
     await runCli(["agy", "login", label], { ...deps, runAgyNativeImpl: enroll });
   }
-  let onEntered;
-  let onFinish;
-  const entered = new Promise(resolve => { onEntered = resolve; });
-  const finish = new Promise(resolve => { onFinish = resolve; });
-  const run = runCli(["agy", "run", "first", "--", "--print=hi"], {
+  const sessionId = "af42bcee-b692-49ea-923e-3b8c864fc044";
+  const running = [];
+  let allEntered, finish;
+  const entered = new Promise(resolve => { allEntered = resolve; });
+  const release = new Promise(resolve => { finish = resolve; });
+  const held = {
     ...deps,
-    async runAgyNativeImpl() {
-      onEntered();
-      await finish;
+    async runAgyNativeImpl({ label, operation }) {
+      running.push(`${operation} ${label}`);
+      if (running.length === 4) allEntered();
+      await release;
       return { exitCode: 0 };
     },
-  });
-  await entered;
+  };
+  const sessions = Promise.all([
+    runCli(["agy", "run", "first"], held),
+    runCli(["agy", "run", "first", "--", "--print=hi"], held),
+    runCli(["agy", "resume", "first", sessionId, "--", "--print=hi"], held),
+    runCli(["agy", "run", "second"], held),
+  ]);
   try {
-    await assert.rejects(runCli(["agy", "logout", "first"], deps), /operation is already in progress/);
-    await runCli(["agy", "run", "second", "--", "--print=hi"], { ...deps, runAgyNativeImpl: () => ({ exitCode: 0 }) });
+    await Promise.race([entered, sessions.then(() => assert.fail("Expected four sessions running together"))]);
+    assert.deepEqual(running.toSorted(), ["resume first", "run first", "run first", "run second"]);
+    assert.doesNotMatch(await runCli(["agy", "status", "first"], deps), /in use/);
   } finally {
-    onFinish();
-    await run;
+    finish();
+    await sessions;
   }
   await assert.rejects(runCli(["agy", "logout", "first"], {
     ...deps, runAgyNativeImpl: () => ({ exitCode: 0 }),
@@ -518,7 +526,7 @@ test("Antigravity keeps an enrolled route across config edits", async (t) => {
   });
 });
 
-test("simultaneous automatic launches select separate local accounts and a named launch stays pinned", async t => {
+test("simultaneous automatic launches all start and a named launch stays pinned", async t => {
   const deps = fixture(t);
   for (const label of ["work", "personal"]) {
     await runCli(["agy", "login", label], { ...deps, runAgyNativeImpl: enroll });
@@ -526,8 +534,8 @@ test("simultaneous automatic launches select separate local accounts and a named
   const entered = [];
   // Return the same ready snapshot to both launches to exercise the acquisition race.
   const ready = { connections: ["work", "personal"].map(label => ({ label, availability: "ready" })) };
-  let bothEntered, finish;
-  const started = new Promise(resolve => { bothEntered = resolve; });
+  let allEntered, finish;
+  const started = new Promise(resolve => { allEntered = resolve; });
   const release = new Promise(resolve => { finish = resolve; });
   const parallel = {
     ...deps, cwd: deps.env.HOME, readLocalAgyStatusImpl: () => ready,
@@ -536,17 +544,20 @@ test("simultaneous automatic launches select separate local accounts and a named
       assert.equal(operation, "run");
       assert.equal(accountHome, path.join(deps.root, label, "home"));
       entered.push(label);
-      if (entered.length === 2) bothEntered();
+      if (entered.length === 4) allEntered();
       await release;
       return { exitCode: 0 };
     },
   };
-  const runs = Promise.all([runCli(["agy", "run"], parallel), runCli(["agy", "run"], parallel)]);
+  const runs = Promise.all([
+    runCli(["agy", "run"], parallel), runCli(["agy", "run"], parallel), runCli(["agy", "run"], parallel),
+    runCli(["agy", "run", "personal"], parallel),
+  ]);
   try {
-    await Promise.race([started, runs.then(() => assert.fail("Expected two held sessions"))]);
-    assert.deepEqual(entered.toSorted(), ["personal", "work"]);
-    await assert.rejects(runCli(["agy", "run"], parallel), /No Antigravity account is available/);
-    await assert.rejects(runCli(["agy", "run", "personal"], parallel), /in progress for personal/);
+    await Promise.race([started, runs.then(() => assert.fail("Expected four held sessions"))]);
+    assert.equal(entered.length, 4);
+    assert.ok(entered.every(label => ["work", "personal"].includes(label)));
+    assert.ok(entered.includes("personal"));
   } finally {
     finish();
     await runs;
@@ -593,12 +604,22 @@ for (const fromHome of [false, true]) test(`resume-fresh from ${fromHome ? "home
     },
   };
   await assert.rejects(resumeFreshAgy({ ...options, destination: "alias" }), /same Google account/);
+  // Running sessions on either account do not block a move. A second move of
+  // the same conversation waits for the first one's receipt.
+  let seeding, seeded;
+  const importing = new Promise(resolve => { seeding = resolve; });
+  const imported = new Promise(resolve => { seeded = resolve; });
+  const first = resumeFreshAgy({ ...options, async runNative(args) {
+    if (args.operation === "import") { seeding(); await imported; }
+    return options.runNative(args);
+  } });
   await withAgyConnection(homeDir, "b", async () => {
-    await assert.rejects(resumeFreshAgy(options), /No other enrolled/);
-    await assert.rejects(resumeFreshAgy({ ...options, destination: "b" }), /already in progress/);
+    await importing;
+    await assert.rejects(resumeFreshAgy(options), /already moving this conversation/);
+    seeded();
+    assert.deepEqual(await first, { exitCode: 0 });
   });
   await assert.rejects(resumeFreshAgy({ ...options, isInteractive: false }), /interactive terminal/);
-  assert.deepEqual(await resumeFreshAgy(options), { exitCode: 0 });
   assert.deepEqual(await resumeFreshAgy(options), { exitCode: 0 });
   assert.deepEqual(await resumeFreshAgy({ ...options, destination: "b" }), { exitCode: 0 });
   assert.equal(seen.filter(([op]) => op === "import").length, 1);

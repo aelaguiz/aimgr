@@ -72,23 +72,14 @@ test("Antigravity readiness distinguishes grant state, runtime presence, and uns
   assert.deepEqual(inaccessible.connections, [{ label, status: "unknown", availability: "unknown" }]);
 });
 
-test("Antigravity status checks the real connection lock without refreshing or acquiring it", async (t) => {
+test("Antigravity status shows an account as ready to launch during a sign-in, sign-out or quota check", async (t) => {
   const { home, stateRoot, runtimeRoot, enroll } = fixture(t);
   await enroll("work");
   const options = { ...mac, runtimeRoot, label: "work" };
-  const lockPath = path.join(stateRoot, "work.lock");
   await withAgyConnection(home, "work", () => {
-    const before = fs.statSync(lockPath).mtimeMs;
-    assert.deepEqual(readLocalAgyStatus(home, options).connections, [{ ...work, availability: "in-use" }]);
-    assert.equal(fs.statSync(lockPath).mtimeMs, before);
+    assert.equal(fs.existsSync(path.join(stateRoot, "work.lock")), true);
+    assert.deepEqual(readLocalAgyStatus(home, options).connections, [{ ...work, availability: "ready" }]);
   });
-  assert.deepEqual(readLocalAgyStatus(home, options).connections, [{ ...work, availability: "ready" }]);
-  assert.equal(fs.existsSync(lockPath), false);
-  fs.mkdirSync(lockPath);
-  const stale = new Date(Date.now() - 60_000);
-  fs.utimesSync(lockPath, stale, stale);
-  assert.deepEqual(readLocalAgyStatus(home, options).connections, [{ ...work, availability: "ready" }]);
-  assert.equal(fs.existsSync(lockPath), true);
 });
 
 test("Antigravity status shares route configuration validation and leaves reachability unverified", async (t) => {

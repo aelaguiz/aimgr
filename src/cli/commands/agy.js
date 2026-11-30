@@ -142,11 +142,13 @@ export async function handleAgy(context) {
     const start = Math.floor(Math.random() * ready.length);
     for (let offset = 0; offset < ready.length; offset += 1) {
       const candidate = ready[(start + offset) % ready.length];
-      if (await withAgyConnection(homeDir, candidate.label, useConnection, { skipBusy: true })) return;
+      if (await useConnection(readAgyConnection(homeDir, candidate.label))) return;
     }
     throw new Error("No Antigravity account is available on this machine. Run `aim agy status` to see why, or `aim agy login <label>` to add an account.");
   }
-  await withAgyConnection(homeDir, label, useConnection);
+  // Any number of sessions can run on one account at once.
+  if (operation === "run" || resume) await useConnection(readAgyConnection(homeDir, label));
+  else await withAgyConnection(homeDir, label, useConnection);
   if (operation === "refresh") {
     const report = readLocalAgyStatus(homeDir, { config, label });
     stdout.write(`${renderLocalAgyStatusLines(report, nowMs).join("\n")}\n`);

@@ -1,4 +1,4 @@
-import { isAgyConnectionInUse, isAgyLabel, listAgyConnections, readAgyConnection, validateAgyLabel } from "../credentials/agy-local.js";
+import { isAgyLabel, listAgyConnections, readAgyConnection, validateAgyLabel } from "../credentials/agy-local.js";
 import { checkAgyNativeRouteConfiguration } from "../network/agy-native-route.js";
 import { hasAgyRuntime, supportsAgyPlatform } from "../privacy/agy-artifacts.js";
 import { parseAgyObservation, readAgyObservation } from "./agy-observation.js";
@@ -15,6 +15,7 @@ export const AGY_GRANT_STATE_TEXT = Object.freeze({
 
 const availabilityStates = new Set([
   ...Object.keys(AGY_GRANT_STATE_TEXT),
+  // Releases before November 30, 2026 reported in-use while a session ran.
   "in-use", "limited", "unsupported", "runtime-missing", "route-error",
 ]);
 
@@ -24,14 +25,9 @@ function grantAvailability(status, runtime) {
 }
 
 function readConnectionAvailability(connection, { config, platform, runtime, runtimeInstalled, checkRoute }) {
-  const { label, status, accountHome, profileRef } = connection;
+  const { label, status, profileRef } = connection;
   const availability = grantAvailability(status, runtime);
   if (availability !== "ready") return { availability };
-  try {
-    if (isAgyConnectionInUse(accountHome)) return { availability: "in-use" };
-  } catch {
-    return { availability: "unknown" };
-  }
   if (!runtimeInstalled) return { availability: "runtime-missing" };
   try {
     const routed = checkRoute({ config, label, profileRef, platform });

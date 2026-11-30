@@ -1,6 +1,6 @@
 # Antigravity in AI Manager
 
-Run `aim agy run` from your project to start a conversation on an available account. The Google client shows the selected account in its terminal. Opening another chat while the first account is busy selects another available account. Each conversation stays with its original account.
+Run `aim agy run` from your project to start a conversation on an available account. The Google client shows the selected account in its terminal. Each new chat picks one of this machine's signed-in accounts at random, and any account can run several chats at once. Each conversation stays with its original account.
 
 Use `aim agy status` to see which accounts can launch here. To select one by name, run
 
