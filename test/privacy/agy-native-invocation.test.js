@@ -63,8 +63,9 @@ test("runs only through the admitted launcher with the selected private home", a
     "--print=--conversation looks like a flag", "--output-format=json",
   ]);
   assert.deepEqual(call.environment.filter(entry => entry && !/^(AIMGR_AGY_TOOL_|JETSKI_MCP_ENV_RESTORE_)/.test(entry)).sort(), [
-    "AGY_CLI_DISABLE_AUTO_UPDATE=true", "BROWSER=/usr/bin/true", `HOME=${request.accountHome}`,
-    "PATH=/untrusted-path", `SHELL=${path.join(scratch, "sh")}`, "SSH_CONNECTION=127.0.0.1 49152 127.0.0.1 22", "TERM=xterm",
+    "AGY_CLI_DISABLE_AUTO_UPDATE=true", `BASH_ENV=${path.join(scratch, ".zshenv")}`, "BROWSER=/usr/bin/true",
+    `HOME=${request.accountHome}`, "PATH=/untrusted-path", "SSH_CONNECTION=127.0.0.1 49152 127.0.0.1 22",
+    "TERM=xterm", `ZDOTDIR=${scratch}`,
   ]);
   assert.ok(call.environment.includes("JETSKI_MCP_ENV_RESTORE_PREFIX=AIMGR_AGY_TOOL_"));
   const mcpVariables = call.environment.find(entry => entry.startsWith("JETSKI_MCP_ENV_RESTORE_VARS=")).split("=")[1].split(",");
@@ -328,7 +329,12 @@ test("uses the same native launch ABI on macOS arm64 and removes its temporary f
 test("passes the launch environment on descriptor three to a real child process", async t => {
   const { request } = fixture(t);
   const launcher = path.join(request.cwd, "launcher-fixture.cjs");
-  const command = `printf '%s\\n' "$HOME" "$SHELL" "$PATH" "$TMPDIR" "$TOOL_FIXTURE" "$HTTPS_PROXY" "$BROWSER"`;
+  request.env.HOME = fs.mkdirSync(path.join(request.cwd, "caller home"), { recursive: true });
+  request.env.BASH_ENV = path.join(request.env.HOME, ".bashenv");
+  for (const file of [path.join(request.env.HOME, ".zshenv"), request.env.BASH_ENV]) {
+    fs.writeFileSync(file, 'export CALLER_STARTUP="$HOME"\n');
+  }
+  const command = `printf '%s\\n' "$HOME" "$SHELL" "$PATH" "$TMPDIR" "$TOOL_FIXTURE" "$HTTPS_PROXY" "$BROWSER" "$CALLER_STARTUP"; /usr/bin/env | /usr/bin/grep -c AIMGR_AGY_TOOL_ || :`;
   fs.writeFileSync(launcher, `#!${process.execPath}
 const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
@@ -348,11 +354,13 @@ const variables = Object.fromEntries(bytes.toString("utf8").split("\\0").filter(
   const equals = entry.indexOf("=");
   return [entry.slice(0, equals), entry.slice(equals + 1)];
 }));
-const shell = execFileSync(variables.SHELL, ["-c", ${JSON.stringify(command)}],
-  { env: variables, encoding: "utf8" });
+variables.ANTIGRAVITY_SOURCE_METADATA = ${JSON.stringify(command)};
+const shells = process.platform === "darwin" ? ["/bin/zsh", "/bin/bash"] : ["/bin/bash"];
+const output = shells.map(shell => execFileSync(shell, ["-c", ${JSON.stringify(command)}],
+  { env: variables, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
 fs.writeFileSync("received.json", JSON.stringify({
   cwd: process.cwd(), home: variables.HOME, outside: variables.GEMINI_API_KEY,
-  helperHome: process.env.HOME, args: process.argv.slice(8), shell,
+  helperHome: process.env.HOME, args: process.argv.slice(8), output,
 }));
 process.exitCode = 39;
 }
@@ -361,9 +369,11 @@ process.exitCode = 39;
     platform: "linux", arch: "x64", admitArtifact: () => ({ launcher }), resolveWorkingDirectories: () => [],
   });
   assert.deepEqual(result, { exitCode: 39 });
+  const output = ["HOME", "SHELL", "PATH", "TMPDIR", "TOOL_FIXTURE", "HTTPS_PROXY"].map(name => request.env[name]).join("\n")
+    + `\n\n${request.env.HOME}\n0\n`;
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(request.cwd, "received.json"), "utf8")), {
     cwd: request.cwd, home: request.accountHome, args: ["0", "--", "--print=hello"],
-    shell: ["HOME", "SHELL", "PATH", "TMPDIR", "TOOL_FIXTURE", "HTTPS_PROXY"].map(name => request.env[name]).join("\n") + "\n\n",
+    output: process.platform === "darwin" ? [output, output] : [output],
   });
 });
 

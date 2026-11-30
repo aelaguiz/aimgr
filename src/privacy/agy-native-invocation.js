@@ -59,20 +59,21 @@ function nativeEnvironment(env, home, proxyUrl, httpsFilter) {
 
 function toolEnvironment(env, vendor, scratch) {
   const caller = { ...env, HOME: env.HOME ?? os.homedir(), SHELL: env.SHELL ?? "/bin/sh" };
-  const shell = path.join(scratch, path.basename(caller.SHELL));
+  const startup = path.join(scratch, ".zshenv");
   const prefix = "AIMGR_AGY_TOOL_";
   const restorePrefix = "JETSKI_MCP_ENV_RESTORE_PREFIX";
   const restoreVars = "JETSKI_MCP_ENV_RESTORE_VARS";
   vendor.PATH = caller.PATH ?? vendor.PATH;
-  vendor.SHELL = shell;
+  vendor.ZDOTDIR = scratch;
+  vendor.BASH_ENV = startup;
   const names = new Set([
     ...Object.keys(vendor), "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
-    "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", restorePrefix, restoreVars,
+    "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "ANTIGRAVITY_SOURCE_METADATA", restorePrefix, restoreVars,
     ...Object.keys(caller).filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)),
   ]);
-  const script = ["#!/bin/sh"];
-  // The CLI launches its terminal through SHELL and stdio MCP servers directly.
-  // Both get the original variables without configuring the Google process with them.
+  const script = [];
+  // Antigravity starts zsh -c directly on macOS. Use shell startup to restore
+  // the caller's environment, and leave stdio MCP restoration to Antigravity.
   for (const name of names) {
     if (caller[name] === undefined) {
       script.push(`unset ${name}`);
@@ -81,8 +82,14 @@ function toolEnvironment(env, vendor, scratch) {
       script.push(`export ${name}="$${prefix}${name}"`, `unset ${prefix}${name}`);
     }
   }
-  script.push('exec "$SHELL" "$@"');
-  fs.writeFileSync(shell, `${script.join("\n")}\n`, { mode: 0o700 });
+  script.push(
+    'if [ -n "${ZSH_VERSION:-}" ]; then',
+    '  if [ -f "${ZDOTDIR-$HOME}/.zshenv" ]; then . "${ZDOTDIR-$HOME}/.zshenv"; fi',
+    'elif [ -n "${BASH_ENV:-}" ]; then',
+    '  . "$BASH_ENV"',
+    'fi',
+  );
+  fs.writeFileSync(startup, `${script.join("\n")}\n`, { mode: 0o600 });
   vendor[restorePrefix] = prefix;
   vendor[restoreVars] = [...names].join(",");
   return vendor;
