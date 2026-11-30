@@ -100,15 +100,11 @@ static const char *proxy_endpoint(char **input) {
     return proxy;
 }
 
-static void install_environment(char **input,const char *account,const char *proxy) {
-    if (clearenv()) fail("environment reset");
-    const char *terminal[]={"TERM","COLORTERM","LANG","LC_ALL","LC_CTYPE","NO_COLOR"};
-    for (size_t i=0;i<sizeof(terminal)/sizeof(*terminal);i++) {
-        const char *value=staged_value(input,terminal[i]);
-        if (value) set_environment(terminal[i],value,1);
-    }
-    set_environment("PATH","/usr/bin:/bin",1);
+static void install_environment(char **input,const char *account,const char *scratch,const char *proxy,int tools) {
+    restore_terminal_environment(input,tools);
+    set_environment("PATH","/usr/bin:/bin",0);
     set_environment("HOME",account,1);
+    if (tools) set_environment("TMPDIR",scratch,1);
     set_environment("BROWSER","/usr/bin/true",1);
     set_environment("SSH_CONNECTION","127.0.0.1 49152 127.0.0.1 22",1);
     set_environment("AGY_CLI_DISABLE_AUTO_UPDATE","true",1);
@@ -156,7 +152,7 @@ static void deny_directory_writes(FILE *out,const char *directory) {
     fputs(" w,\n",out);
 }
 
-static void common_rules(FILE *out,const char *home,const char *account,const char *scratch,const char *bundle) {
+static void vendor_rules(FILE *out,const char *home,const char *account,const char *bundle) {
     deny_other_artifacts(out,bundle);
     // The ordinary /tmp work grant must never expose desktop state or socket
     // fallbacks. Writable Antigravity state cannot become a vendor executable.
@@ -181,7 +177,6 @@ static void common_rules(FILE *out,const char *home,const char *account,const ch
     if (snprintf(path,sizeof(path),"%s/.config",home)>=(int)sizeof(path)) fail("host state path");
     deny_directory_writes(out,path);
     deny_subtree(out,account,"x");
-    deny_subtree(out,scratch,"x");
 }
 
 static void routed_rules(FILE *out) {
@@ -242,6 +237,8 @@ int main(int argc,char **argv) {
     if (!login && !terminal && !acp && !run && !diagnostic) fail("operation");
     int root_count=number(argv[7],MAX_ROOTS),separator=8+root_count;
     if (separator>=argc || strcmp(argv[separator],"--")) fail("working roots");
+    char **args=argv+separator+1;
+    int tools=!sharing && (terminal || run || !strcmp(argv[2],"resume")) && tool_arguments(args);
     char tty_path[PATH_MAX]="";
     if (terminal) {
         foreground_terminal(tty_path,sizeof(tty_path));
@@ -250,7 +247,7 @@ int main(int argc,char **argv) {
     }
     if (diagnostic && (root_count || strcmp(argv[4],argv[5]))) fail("quota command requires private scratch workspace");
     int slash_disabled=0;
-    int headless=terminal ? 0 : admit_arguments(!run,argv+separator+1,&slash_disabled);
+    int headless=terminal ? 0 : admit_arguments(!run,args+(tools?2:0),&slash_disabled);
     if (run && !headless) fail("run requires print mode");
 
     char self[PATH_MAX],vendor[PATH_MAX],bundle[65];
@@ -333,7 +330,7 @@ int main(int argc,char **argv) {
     snprintf(transition,sizeof(transition),"px -> %s",tools_profile);
     other_exec(out,"/",excluded,4,transition);
     literal(out,vendor);fputs(" ix,\n",out);
-    common_rules(out,home,account,scratch,bundle);
+    vendor_rules(out,home,account,bundle);
     if (proxy) routed_rules(out);
     fputs("}\n",out);
 
@@ -341,12 +338,8 @@ int main(int argc,char **argv) {
     ordinary_access(out);
     other_exec(out,"/",excluded,4,"ix");
     launcher_exec(out);
-    // Tools have no need for the native OAuth store. Only the vendor profile
-    // may re-execute the approved image, and that re-execution stays confined.
-    deny_subtree(out,aimgr,"rwmlkx");
-    fputs("deny /dev/{tty,ptmx} r,\ndeny /dev/pts/{,**} r,\n",out);
-    common_rules(out,home,account,scratch,bundle);
-    if (proxy) routed_rules(out);
+    literal(out,self);fputs(" Ux,\n",out);
+    literal(out,vendor);fprintf(out," px -> %s,\n",profile);
     fputs("}\n",out);
     if (fclose(out) || size>2*1024*1024) fail("policy generation");
 
@@ -363,16 +356,17 @@ int main(int argc,char **argv) {
     drop();
     if (chdir(workspace)) fail("workspace entry");
     if (headless || diagnostic) close_run_input();
-    install_environment(environment,account,proxy);
+    install_environment(environment,account,scratch,proxy,tools);
     char sharing_log[PATH_MAX+32],sharing_settings[PATH_MAX+128];
     snprintf(sharing_log,sizeof(sharing_log),"--log-file=%s/privacy.log",scratch);
     snprintf(sharing_settings,sizeof(sharing_settings),"--settings={\"trustedWorkspaces\":[\"%s\"],\"disableSlashCommands\":false,\"useG1Credits\":false}",scratch);
     char *sharing_args[]={vendor,sharing_log,sharing_settings,NULL};
     char *acp_args[]={vendor,"acp","--disable-telemetry",NULL};
+    char *tool_acp_args[]={vendor,"acp","--disable-telemetry",TOOL_PERMISSIONS,TOOL_SANDBOX,NULL};
     char *diagnostic_args[]={vendor,credits ? "--print=/credits" : "--print=/usage","--output-format=json",
         "--print-timeout=10s","--settings={\"disableSlashCommands\":false,\"useG1Credits\":false}",NULL};
     argv[separator]=vendor;
-    char **native_args=sharing ? sharing_args : acp ? acp_args : diagnostic ? diagnostic_args : argv+separator;
+    char **native_args=sharing ? sharing_args : acp ? (tools ? tool_acp_args : acp_args) : diagnostic ? diagnostic_args : argv+separator;
     if (headless && !slash_disabled) {
         size_t count=(size_t)(argc-separator);
         native_args=calloc(count+2,sizeof(*native_args));

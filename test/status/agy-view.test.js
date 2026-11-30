@@ -21,7 +21,7 @@ function fixture(t) {
   const bundle = path.join(runtimeRoot, "artifacts", artifactSet);
   fs.mkdirSync(bundle, { recursive: true });
   fs.writeFileSync(path.join(runtimeRoot, "active.json"), JSON.stringify({ schema: 1, artifactSet }));
-  fs.writeFileSync(path.join(bundle, "approval.json"), JSON.stringify({ privacyAbi: "agy-privacy-v4" }));
+  fs.writeFileSync(path.join(bundle, "approval.json"), JSON.stringify({ privacyAbi: "agy-privacy-v5" }));
   for (const name of ["agy", "launcher", "policy.json"]) {
     fs.writeFileSync(path.join(bundle, name), "synthetic installation file");
   }
@@ -56,7 +56,7 @@ test("Antigravity readiness distinguishes grant state, runtime presence, and uns
   const legacy = readLocalAgyStatus(home, { ...mac, runtimeRoot, label });
   assert.equal(legacy.runtimeInstalled, false);
   assert.deepEqual(legacy.connections, [{ ...work, availability: "runtime-missing" }]);
-  fs.writeFileSync(path.join(bundle, "approval.json"), JSON.stringify({ privacyAbi: "agy-privacy-v4" }));
+  fs.writeFileSync(path.join(bundle, "approval.json"), JSON.stringify({ privacyAbi: "agy-privacy-v5" }));
   fs.unlinkSync(path.join(bundle, "launcher"));
   const missing = readLocalAgyStatus(home, { ...mac, runtimeRoot, label });
   assert.equal(missing.runtimeInstalled, false);

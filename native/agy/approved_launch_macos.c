@@ -128,14 +128,9 @@ static int telemetry_filter_port(const char *value) {
     return number(port,65535);
 }
 
-static void install_environment(const char *account,const char *scratch,const char *proxy,const char *filter) {
-    const char *names[]={"TERM","COLORTERM","LANG","LC_ALL","LC_CTYPE","NO_COLOR",NULL};
-    const char *values[sizeof(names)/sizeof(*names)]={0};
-    for (int i=0;names[i];i++) values[i]=staged_value(names[i]);
-    environ=calloc(1,sizeof(char *));
-    if (!environ) fail("environment allocation");
-    for (int i=0;names[i];i++) if (values[i]) set_environment(names[i],values[i],1);
-    set_environment("PATH","/usr/bin:/bin",1);
+static void install_environment(const char *account,const char *scratch,const char *proxy,const char *filter,int tools) {
+    restore_terminal_environment(environ,tools);
+    set_environment("PATH","/usr/bin:/bin",0);
     set_environment("HOME",account,1);
     set_environment("TMPDIR",scratch,1);
     set_environment("BROWSER","/usr/bin/true",1);
@@ -224,13 +219,13 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
     }
 
     if (filter_port) fprintf(out,"(allow network-outbound (remote tcp4 \"localhost:%d\"))\n",filter_port);
-    // Children retain their normal filesystem access outside AIM state and
-    // credential/IDE paths. They inherit the assigned socket policy and cannot
-    // start the protected vendor again to recover its account-home authority.
+    // Drop Seatbelt at ordinary tool exec, as in the Claude launcher.
+    fputs("(allow process-exec (require-not ",out);
+    rule(out,"literal",vendor);
+    fputs(") (with no-sandbox))\n",out);
     fputs("(deny process-exec ",out);
     rule(out,"subpath",RUNTIME);
     rule(out,"subpath",account);
-    rule(out,"subpath",scratch);
     fputs(")(with-filter (require-any ",out);
     rule(out,"process-path",self);
     rule(out,"process-path",vendor);
@@ -279,7 +274,8 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
     rule(out,"process-path",vendor);
     fputs("\n(allow network-bind network-inbound (local tcp \"localhost:*\"))\n"
           "(deny iokit-open)(deny ipc-posix*)\n(deny process-info* (require-not (target self)))\n"
-          "(deny file-read* (require-not (require-any ",out);
+          // Go checks file metadata before exec, including for MCP commands on PATH.
+          "(deny file-read-data file-read-xattr (require-not (require-any ",out);
     runtime_reads(out,vendor,account,scratch,project,roots,count,stock_hosts(),!port);
     if (login) fputs("(literal \"/dev/tty\")(regex #\"^/dev/ttys[0-9]+$\")",out);
     if (*tty_path) { fputs("(literal \"/dev/tty\")",out); rule(out,"literal",tty_path); }
@@ -322,6 +318,8 @@ int main(int argc,char **argv) {
     if (!login && !terminal && !acp && !run && !diagnostic) fail("operation");
     int count=number(argv[7],MAX_ROOTS),separator=8+count;
     if (separator>=argc || strcmp(argv[separator],"--")) fail("working roots");
+    char **args=argv+separator+1;
+    int tools=!sharing && (terminal || run || !strcmp(argv[2],"resume")) && tool_arguments(args);
     char tty_path[PATH_MAX]="";
     if (terminal) {
         foreground_terminal(tty_path,sizeof(tty_path));
@@ -329,7 +327,7 @@ int main(int argc,char **argv) {
         terminal_arguments(argv+separator+1);
     }
     if (diagnostic && (count || strcmp(argv[4],argv[5]))) fail("quota command requires private scratch workspace");
-    int slash_disabled=terminal ? 0 : admit_arguments(!run,argv+separator+1);
+    int slash_disabled=terminal ? 0 : admit_arguments(!run,args+(tools?2:0));
 
     char image[PATH_MAX],self[PATH_MAX],vendor[PATH_MAX];
     uint32_t size=sizeof(image);
@@ -365,7 +363,7 @@ int main(int argc,char **argv) {
     const char *filter=staged_value("AGY_HTTPS_FILTER");
     int filter_port=telemetry_filter_port(filter);
     if ((!proxy && !filter) || (proxy && filter)) fail("a single protected network route is required");
-    install_environment(account,scratch,proxy,filter);
+    install_environment(account,scratch,proxy,filter,tools);
     close_inherited_descriptors();
     if (!login && !terminal) write_only_terminal_outputs();
     if (run || diagnostic) {
@@ -381,11 +379,12 @@ int main(int argc,char **argv) {
     snprintf(sharing_settings,sizeof(sharing_settings),"--settings={\"trustedWorkspaces\":[\"%s\"],\"disableSlashCommands\":false,\"useG1Credits\":false}",scratch);
     char *sharing_args[]={vendor,sharing_log,sharing_settings,NULL};
     char *acp_args[]={vendor,"acp","--disable-telemetry",NULL};
+    char *tool_acp_args[]={vendor,"acp","--disable-telemetry",TOOL_PERMISSIONS,TOOL_SANDBOX,NULL};
     char *login_args[]={vendor,"acp","--login","--disable-telemetry",NULL};
     char *diagnostic_args[]={vendor,credits ? "--print=/credits" : "--print=/usage","--output-format=json",
         "--print-timeout=10s","--settings={\"disableSlashCommands\":false,\"useG1Credits\":false}",NULL};
     argv[separator]=vendor;
-    char **native_args=sharing ? sharing_args : login ? login_args : acp ? acp_args : diagnostic ? diagnostic_args : argv+separator;
+    char **native_args=sharing ? sharing_args : login ? login_args : acp ? (tools ? tool_acp_args : acp_args) : diagnostic ? diagnostic_args : argv+separator;
     if (run && !slash_disabled) {
         size_t native_count=(size_t)(argc-separator);
         native_args=calloc(native_count+2,sizeof(*native_args));

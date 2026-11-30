@@ -30,16 +30,19 @@ int main(int argc, char **argv) {
     const char *workspace = argv[5], *scratch = argv[6], *tool = argv[7];
     int terminal = !strcmp(mode, "terminal");
     int vendor = !strcmp(mode, "vendor") || terminal;
-    int control = !strcmp(mode, "control");
     char tty_path[PATH_MAX] = "";
-    if (terminal) foreground_terminal(tty_path, sizeof(tty_path));
+    if (terminal) {
+        foreground_terminal(tty_path, sizeof(tty_path));
+        char *args[] = {TOOL_PERMISSIONS, TOOL_SANDBOX, "--conversation=af42bcee-b692-49ea-923e-3b8c864fc044", NULL};
+        terminal_arguments(args);
+    }
     char cwd[PATH_MAX], project[PATH_MAX];
     if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, workspace)) return 1;
     int at_home = !strcmp(workspace, home);
     if (snprintf(project, sizeof(project), "%s/workspace", home) >= (int)sizeof(project)) return 2;
     char *roots[] = {project};
     if (vendor) apply_policy(argv[0], argv[0], home, aimgr, account, workspace, scratch, roots, at_home, 9, 0, 0, tty_path);
-    if (terminal || !strcmp(mode, "terminal-tool")) expect_access("/dev/tty", terminal);
+    if (terminal || !strcmp(mode, "terminal-tool")) expect_access("/dev/tty", 1);
     if (terminal) expect_access(tty_path, 1);
     const char *protected_files[] = {
         ".aimgr/claude-integrations/figma/grant.json", ".aimgr/accounts/fixture-auth",
@@ -50,14 +53,14 @@ int main(int argc, char **argv) {
     char path[PATH_MAX];
     for (size_t i = 0; i < sizeof(protected_files) / sizeof(*protected_files); i++) {
         if (snprintf(path, sizeof(path), "%s/%s", home, protected_files[i]) >= (int)sizeof(path)) return 2;
-        expect_access(path, control);
+        expect_access(path, !vendor);
     }
     if (snprintf(path, sizeof(path), "%s/.gemini", home) >= (int)sizeof(path)) return 2;
-    expect_directory_protected(path, !control);
-    expect_directory_protected(aimgr, !control);
-    expect_directory_protected(home, !control);
+    expect_directory_protected(path, vendor);
+    expect_directory_protected(aimgr, vendor);
+    expect_directory_protected(home, vendor);
     if (snprintf(path, sizeof(path), "%s/.gemini/antigravity-cli/antigravity-oauth-token", account) >= (int)sizeof(path)) return 2;
-    expect_access(path, vendor || control);
+    expect_access(path, 1);
     if (snprintf(path, sizeof(path), "%s/fixture-input", workspace) >= (int)sizeof(path)) return 2;
     expect_access(path, !at_home || !vendor);
     if (at_home && vendor) {

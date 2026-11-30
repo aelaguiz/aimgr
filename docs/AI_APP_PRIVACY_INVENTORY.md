@@ -457,15 +457,16 @@ This document is an awareness inventory. Its entries do not authorize new restri
 The native CLI stores its Google grant and conversation history in its local home.
 Each managed connection uses its own home on each machine. AI Manager shares the
 connection label and reports local readiness and quota. The Google CLI handles
-sign-in, refresh, and model requests. Only the selected vendor process needs its
-native grant. Its child tools must not have access to AI Manager's credentials.
+sign-in, refresh, and model requests. The selected vendor process uses its
+account's private grant. Ordinary tools run with the user's normal access,
+as they do in Claude and Codex.
 
 The signed-out Linux 1.5.11 client created a persistent installation ID and read
 an IDE installation ID when that file was accessible. These were local observations.
 The captured requests used a local fixture. They establish no claim about fields
 in encrypted requests to Google. [Antigravity integration](ANTIGRAVITY.md).
 
-Antigravity uses the shell’s physical current directory for project operations and the selected account’s private home for Google state. Like Claude and Codex, launching in the user’s home omits the recursive project grant for that directory. The existing configured work directories and the separate credential rules for ordinary tools still apply. [Working-directory plan and verification](https://github.com/aelaguiz/aimgr/issues/57).
+Antigravity uses the shell’s physical current directory for project operations and the selected account’s private home for Google state. Like Claude and Codex, launching in the user’s home omits the recursive project grant for that directory. The native privacy policy applies to Google's executable. On macOS, Google can check ordinary file metadata for executable lookup while the existing credential denials and file-content restrictions remain in effect. Shell commands and local MCP servers use the caller's home and environment. [Working-directory plan and verification](https://github.com/aelaguiz/aimgr/issues/57). [Tool access](https://github.com/aelaguiz/aimgr/issues/66).
 
 In the 1.5.18 native terminal, first-run consumer setup offered interaction-data sharing with its checkbox selected. After clearing it in a disconnected disposable account, `/config` showed **Enable Telemetry off**. The same client recorded a failed server read and a failed update. An offline rendering therefore cannot establish the account’s saved preference. The native headless `/config` report completed with zero model turns and omitted the account telemetry setting. Its structured settings cannot establish the preference either. Google documents the account setting and the separate ACP-only disable switch. [Antigravity settings](https://antigravity.google/docs/settings?tab=cli) · [Native terminal and usage tests](ANTIGRAVITY_NATIVE_TERMINAL_AND_USAGE_2026-11-28.md).
 

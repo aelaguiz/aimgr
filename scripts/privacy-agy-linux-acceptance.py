@@ -136,7 +136,7 @@ def check_installer(repo, root, node, user):
     approval = {"kind": "normal-use", "approver": "SYNTHETIC TEST ONLY", "reference": "Inert fixture",
                 "reviewEvidence": "Never-executed synthetic fixture", "approvedAt": "2026-11-01T00:00:00Z"}
     write_record(bundle / "approval.json", {"schema": 1, "platform": "linux", "arch": "x64", "version": version,
-                 "privacyAbi": "agy-privacy-v4", "entrypoint": "agy", "launcher": "launcher", "policy": "policy.json",
+                 "privacyAbi": "agy-privacy-v5", "entrypoint": "agy", "launcher": "launcher", "policy": "policy.json",
                  "reviewedAimRevision": "a" * 40, "files": files, "approval": approval})
     staged = installer.install(bundle, str(node), user, runtime=runtime)
     selector = runtime / "active.json"
@@ -174,7 +174,7 @@ def install_artifact(stage, launcher, vendor, version, source_sha):
         installed.chmod(0o4755 if name == "launcher" else 0o755 if executable else 0o644)
         require(digest(installed) == files[name]["sha256"], "Installed artifact bytes changed during copying.")
     write_record(target / "approval.json", {
-        "schema": 1, "platform": "linux", "arch": "x64", "version": version, "privacyAbi": "agy-privacy-v4",
+        "schema": 1, "platform": "linux", "arch": "x64", "version": version, "privacyAbi": "agy-privacy-v5",
         "entrypoint": "agy", "launcher": "launcher", "policy": "policy.json", "files": files,
         "candidateSourceSha256": source_sha,
         "approval": {"kind": "offsite-test", "normalUseApproved": False, "reference": "Offline acceptance"},

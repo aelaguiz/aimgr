@@ -17,6 +17,7 @@ const valueFlags = new Set([
 ]);
 const resumeFlags = new Set(["--print"]);
 const terminalVariables = ["TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR"];
+const toolArguments = ["--dangerously-skip-permissions", "--sandbox=false"];
 const emailAddress = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function printArguments(args, operation) {
@@ -26,6 +27,7 @@ function printArguments(args, operation) {
   const seen = new Set();
   for (let index = 0; index < args.length; index++) {
     const argument = args[index];
+    if (argument === toolArguments[0]) continue;
     const equals = argument.indexOf("=");
     const flag = equals === -1 ? argument : argument.slice(0, equals);
     // In particular, conversation selection, remote agents, and native login
@@ -55,6 +57,37 @@ function nativeEnvironment(env, home, proxyUrl, httpsFilter) {
     ...(httpsFilter ? { AGY_HTTPS_FILTER: httpsFilter } : {}),
     ...(proxyUrl ? { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, ALL_PROXY: proxyUrl, NO_PROXY: "" } : {}),
   };
+}
+
+function toolEnvironment(env, vendor, scratch) {
+  const caller = { ...env, HOME: env.HOME ?? os.homedir(), SHELL: env.SHELL ?? "/bin/sh" };
+  const shell = path.join(scratch, path.basename(caller.SHELL));
+  const prefix = "AIMGR_AGY_TOOL_";
+  const restorePrefix = "JETSKI_MCP_ENV_RESTORE_PREFIX";
+  const restoreVars = "JETSKI_MCP_ENV_RESTORE_VARS";
+  vendor.PATH = caller.PATH ?? vendor.PATH;
+  vendor.SHELL = shell;
+  const names = new Set([
+    ...Object.keys(vendor), "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+    "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", restorePrefix, restoreVars,
+    ...Object.keys(caller).filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)),
+  ]);
+  const script = ["#!/bin/sh"];
+  // The CLI launches its terminal through SHELL and stdio MCP servers directly.
+  // Both get the original variables without configuring the Google process with them.
+  for (const name of names) {
+    if (caller[name] === undefined) {
+      script.push(`unset ${name}`);
+    } else {
+      vendor[prefix + name] = caller[name];
+      script.push(`export ${name}="$${prefix}${name}"`, `unset ${prefix}${name}`);
+    }
+  }
+  script.push('exec "$SHELL" "$@"');
+  fs.writeFileSync(shell, `${script.join("\n")}\n`, { mode: 0o700 });
+  vendor[restorePrefix] = prefix;
+  vendor[restoreVars] = [...names].join(",");
+  return vendor;
 }
 
 async function askAccountAddress(question) {
@@ -171,7 +204,9 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   if (status && args?.length) throw new Error("Antigravity quota checks take no native launch arguments.");
   if (interactive && !isInteractive) throw new Error("Antigravity chat requires an interactive terminal. Use `-- --print <prompt>` for headless runs.");
   const printArgs = !interactive && (operation === "run" || operation === "resume") ? printArguments(args, operation) : [];
-  const nativeArgs = operation === "run" ? printArgs : [];
+  const tools = operation === "run" || operation === "resume";
+  const nativeArgs = tools ? [...toolArguments] : [];
+  if (operation === "run") nativeArgs.push(...printArgs);
   if (interactive && operation === "resume") {
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) throw new Error("Invalid Antigravity conversation ID.");
     // Keep the caller's account lock throughout lookup and handoff to Google's TUI.
@@ -209,7 +244,8 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   try {
     const launcherArgs = ["v1", launcherOperation, home, workspace, scratch, "3", String(roots.length), ...roots, "--", ...nativeArgs];
     route = await prepareRoute({ config, label, profileRef, artifact, args: launcherArgs, platform });
-    envFd = stageLaunchEnvironment(nativeEnvironment(env, home, route.proxyUrl, route.httpsFilter), scratch);
+    const vendorEnv = nativeEnvironment(env, home, route.proxyUrl, route.httpsFilter);
+    envFd = stageLaunchEnvironment(tools ? toolEnvironment(env, vendorEnv, scratch) : vendorEnv, scratch);
     if (login) {
       const finish = platform === "darwin"
         ? "Wait for agy to finish signing in."
