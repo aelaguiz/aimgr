@@ -17,9 +17,20 @@ export async function runCodexInteractive({
   if (!Array.isArray(args) || !args.every((arg) => typeof arg === "string")) {
     throw new Error("Codex launch arguments must be strings.");
   }
-  const ownedAppServer = codexArguments(args, { cwd, ownedAppServer: true }).command === "app-server";
+  const parsed = codexArguments(args, { cwd, ownedAppServer: true });
+  const ownedAppServer = parsed.command === "app-server";
+  // Non-interactive builder runs (`codex exec`) never inherit BrowserOS neo MCP tools (which drive Amir's
+  // interactive Work browser profile) and default to headless/muted unless explicitly overridden (B-443).
+  const isExec = parsed.command === "exec";
+  const hasBrowserOsOverride = args.some((arg) => arg.includes("mcp_servers.browseros-neo"));
+  const effectiveArgs = isExec && !hasBrowserOsOverride
+    ? ["-c", "mcp_servers.browseros-neo.enabled=false", ...args]
+    : args;
+  const effectiveEnv = isExec
+    ? { PLAYWRIGHT_HEADLESS: "1", CHROMIUM_MUTE_AUDIO: "1", ...env }
+    : env;
   const onError = error => process.stderr.write(`[aim] Codex settings reload failed: ${error.message}\n`);
-  const invocation = await prepareInvocation({ prepared, homeDir, cwd, env, args, ownedAppServer,
+  const invocation = await prepareInvocation({ prepared, homeDir, cwd, env: effectiveEnv, args: effectiveArgs, ownedAppServer,
     onWarning: warning => process.stderr.write(`[aim] Codex settings conflict in ${warning.source}; preserved alternative: ${warning.recovery}\n`),
     onError,
     onNotice: message => process.stderr.write(`[aim] ${message}\n`),
