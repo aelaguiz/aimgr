@@ -1,7 +1,28 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { prepareCodexNativeInvocation } from "../privacy/codex-native-invocation.js";
 import { codexArguments } from "../privacy/codex-arguments.js";
 import { superviseCodexAppServerStdio } from "../io/codex-app-server-stdio.js";
+
+function configDefinesBrowserOsNeo(homeDir, prepared) {
+  const candidates = [
+    prepared?.codexHome ? path.join(prepared.codexHome, "config.toml") : null,
+    path.join(homeDir ?? os.homedir(), ".codex", "config.toml"),
+  ].filter(Boolean);
+  for (const file of new Set(candidates)) {
+    try {
+      const text = fs.readFileSync(file, "utf8");
+      if (/^\s*\[mcp_servers\.(?:browseros-neo|"browseros-neo"|'browseros-neo')\]/m.test(text)) {
+        return true;
+      }
+    } catch {
+      // Missing or unreadable config.toml means browseros-neo is not configured there.
+    }
+  }
+  return false;
+}
 
 export async function runCodexInteractive({
   homeDir,
@@ -20,10 +41,13 @@ export async function runCodexInteractive({
   const parsed = codexArguments(args, { cwd, ownedAppServer: true });
   const ownedAppServer = parsed.command === "app-server";
   // Non-interactive builder runs (`codex exec`) never inherit BrowserOS neo MCP tools (which drive Amir's
-  // interactive Work browser profile) and default to headless/muted unless explicitly overridden (B-443).
-  const isExec = parsed.command === "exec";
+  // interactive Work browser profile) and default to headless/muted unless explicitly overridden (B-443, B-445).
+  // Only inject `-c mcp_servers.browseros-neo.enabled=false` when user config is loaded and actually defines
+  // `browseros-neo`; otherwise Codex rejects an enabled-only table with no command/url.
+  const isExec = parsed.command === "exec" || parsed.command === "e";
+  const ignoresUserConfig = parsed.ignoreUserConfig === true;
   const hasBrowserOsOverride = args.some((arg) => arg.includes("mcp_servers.browseros-neo"));
-  const effectiveArgs = isExec && !hasBrowserOsOverride
+  const effectiveArgs = isExec && !ignoresUserConfig && !hasBrowserOsOverride && configDefinesBrowserOsNeo(homeDir, prepared)
     ? ["-c", "mcp_servers.browseros-neo.enabled=false", ...args]
     : args;
   const effectiveEnv = isExec
