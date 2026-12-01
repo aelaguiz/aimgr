@@ -48,3 +48,29 @@ for (const change of ["logout", "different account", "unreadable identity"]) {
       assert.equal(fs.readFileSync(path.join(path.dirname(path.dirname(accountHome)), archiveName, "home/private-history"), "utf8"), "fixture");
     });
 }
+
+test("transient mid-write truncation or unlink during OAuth refresh does not close the session",
+  { timeout: 6000 }, async (t) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "aim-agy-refresh-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    await enrollAgyConnection(home, "first", account => grant(account, "first@example.invalid"));
+    const { accountHome } = readAgyConnection(home, "first");
+    const token = path.join(accountHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    let revoked = false;
+    const stop = watchAgyTerminalOwner(accountHome, () => { revoked = true; });
+    t.after(() => stop());
+
+    // Simulate non-atomic O_TRUNC partial write followed by valid token write.
+    fs.writeFileSync(token, "{\"id_token_", { mode: 0o600 });
+    await delay(100);
+    grant(accountHome, "first@example.invalid");
+    await delay(250);
+    assert.equal(revoked, false);
+
+    // Simulate brief unlink followed by valid token rewrite.
+    fs.unlinkSync(token);
+    await delay(100);
+    grant(accountHome, "FIRST@example.invalid");
+    await delay(250);
+    assert.equal(revoked, false);
+  });

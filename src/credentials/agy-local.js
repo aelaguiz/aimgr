@@ -121,9 +121,12 @@ export function agyGrantOwner(accountHome) {
 
 const ownerFile = accountHome => path.join(path.dirname(accountHome), "native-owner.sha256");
 
+const TRANSIENT_REFRESH_GRACE_MS = 1500;
+const TRANSIENT_RECHECK_MS = 150;
+
 // Bind an existing enrollment on its first terminal launch. Concurrent first launches
 // publish the same owner atomically. Google's token refresh may replace the file while
-// preserving the Google account.
+// preserving the Google account, including brief non-atomic writes or unlinks.
 export function watchAgyTerminalOwner(accountHome, onSignOut) {
   const owner = agyGrantOwner(accountHome);
   if (!owner) throw stateError();
@@ -138,12 +141,47 @@ export function watchAgyTerminalOwner(accountHome, onSignOut) {
   }
   if (privateText(binding, 64) !== owner) throw stateError();
   let stopped = false;
+  let missingSince = null;
+  let retryTimer = null;
+  const clearRetry = () => {
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  };
   const revoke = () => {
+    clearRetry();
     if (!stopped) { stopped = true; onSignOut(); }
   };
+  const handleTransient = () => {
+    if (stopped) return;
+    const now = Date.now();
+    if (missingSince === null) missingSince = now;
+    const elapsed = now - missingSince;
+    if (elapsed >= TRANSIENT_REFRESH_GRACE_MS) {
+      revoke();
+      return;
+    }
+    if (!retryTimer) {
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        check();
+      }, Math.min(TRANSIENT_RECHECK_MS, TRANSIENT_REFRESH_GRACE_MS - elapsed));
+      retryTimer.unref();
+    }
+  };
   const check = () => {
-    try { if (agyGrantOwner(accountHome) !== owner) revoke(); }
-    catch { revoke(); }
+    if (stopped) return;
+    let current;
+    try { current = agyGrantOwner(accountHome); }
+    catch { handleTransient(); return; }
+    if (current === owner) {
+      missingSince = null;
+      clearRetry();
+      return;
+    }
+    if (current !== null) {
+      revoke();
+      return;
+    }
+    handleTransient();
   };
   const watcher = fs.watch(path.join(accountHome, ".gemini", "antigravity-cli"), (event, name) => {
     if (!name || name === "antigravity-oauth-token") check();
@@ -153,7 +191,7 @@ export function watchAgyTerminalOwner(accountHome, onSignOut) {
   const timer = setInterval(check, 1000);
   timer.unref();
   check();
-  return () => { clearInterval(timer); watcher.close(); };
+  return () => { stopped = true; clearRetry(); clearInterval(timer); watcher.close(); };
 }
 
 function inspectConnection(connection, label) {
