@@ -35,21 +35,35 @@ const MODEL_ONLY_CODEX_CONFIG = [
 ].join("\n");
 
 function modelOnlyCodexArgs(args) {
-  const execIdx = args.findIndex((arg) => arg === "exec" || arg === "e");
+  const cleaned = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") {
+      cleaned.push(...args.slice(i));
+      break;
+    }
+    if (arg === "-C" || arg === "--cd" || arg === "--add-dir") {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--cd=") || arg.startsWith("--add-dir=")) continue;
+    cleaned.push(arg);
+  }
+  const execIdx = cleaned.findIndex((arg) => arg === "exec" || arg === "e");
   const injected = [];
   if (execIdx !== -1) {
-    if (!args.includes("--skip-git-repo-check")) injected.push("--skip-git-repo-check");
-    if (!args.includes("--ephemeral")) injected.push("--ephemeral");
-    if (!args.includes("--ignore-rules")) injected.push("--ignore-rules");
-    if (!args.includes("-s") && !args.includes("--sandbox") && !args.some((a) => a.startsWith("--sandbox="))) {
+    if (!cleaned.includes("--skip-git-repo-check")) injected.push("--skip-git-repo-check");
+    if (!cleaned.includes("--ephemeral")) injected.push("--ephemeral");
+    if (!cleaned.includes("--ignore-rules")) injected.push("--ignore-rules");
+    if (!cleaned.includes("-s") && !cleaned.includes("--sandbox") && !cleaned.some((a) => a.startsWith("--sandbox="))) {
       injected.push("-s", "read-only");
     }
-    return [...args.slice(0, execIdx + 1), ...injected, ...args.slice(execIdx + 1)];
+    return [...cleaned.slice(0, execIdx + 1), ...injected, ...cleaned.slice(execIdx + 1)];
   }
-  if (!args.includes("-s") && !args.includes("--sandbox") && !args.some((a) => a.startsWith("--sandbox="))) {
+  if (!cleaned.includes("-s") && !cleaned.includes("--sandbox") && !cleaned.some((a) => a.startsWith("--sandbox="))) {
     injected.push("-s", "read-only");
   }
-  return [...injected, ...args];
+  return [...injected, ...cleaned];
 }
 
 /** One launch owner carries the exact selected account through admission,
