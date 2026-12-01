@@ -50,8 +50,8 @@ export async function handleAgy(context) {
     const argument = argv[i];
     if ((argument === "--home" || (fresh && argument === "--to")) && argv[i + 1] && !argv[i + 1].startsWith("-")) {
       i += 1;
-    } else if (argument.startsWith("-") && !(argument === "--json" && (operation === "status" || privacy))) {
-      throw new Error("Use `--json` with Antigravity status and put native launch arguments after `--`.");
+    } else if (argument.startsWith("-") && !(argument === "--json" && (operation === "status" || privacy)) && !(argument === "--model-only" && operation === "run")) {
+      throw new Error("Use `--json` with Antigravity status, `--model-only` with `run`, and put native launch arguments after `--`.");
     }
   }
   if (operation !== "run" && !resume && opts.afterDoubleDash.length) {
@@ -122,7 +122,8 @@ export async function handleAgy(context) {
       return;
     }
     if (autoSelect) stderr.write(`Using Antigravity account ${label}.\n`);
-    const result = await runNative({ ...invocation, label, profileRef, accountHome, sessionId, args: opts.afterDoubleDash });
+    const result = await runNative({ ...invocation, label, profileRef, accountHome, sessionId,
+      args: opts.afterDoubleDash, modelOnly: Boolean(opts.modelOnly) });
     if (result?.exitCode !== 0) {
       setExitCode(Number.isInteger(result?.exitCode) ? result.exitCode : 1);
     } else if (logout) {

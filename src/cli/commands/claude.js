@@ -343,7 +343,7 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
       } });
     const plan = planCrossAccountClaudeResume({ homeDir, label, configDir, cwd: launchCwd, args: opts.afterDoubleDash, sessionFork });
     if (plan.sessionFork) stagedSessionFork = stageManagedClaudeSessionFork({ session: plan.sessionFork, targetConfigDir: configDir });
-    inheritClaudeProjectConsent({ userHomeDir: homeDir, configDir, cwd: launchCwd });
+    if (!opts.modelOnly) inheritClaudeProjectConsent({ userHomeDir: homeDir, configDir, cwd: launchCwd });
     const target = runtime.state.targets.claudeCli;
     target.lastRunLabel = label;
     delete target.claudeDir; delete target.credentialsPath; delete target.appStatePath;
@@ -366,7 +366,8 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
     const launched = await (context.runClaudeCliImpl ?? runClaudeCli)({ assignmentLock, egressProfile: profile,
       expectedIdentity: local.nativeClaudeBundle.oauthAccount, command: prepared.command, preparedLaunch: prepared,
       userHomeDir: homeDir, homeDir: claudeHome, configDir, cwd: launchCwd,
-      args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork) });
+      args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork),
+      modelOnly: Boolean(opts.modelOnly) });
     if (launched?.signal) process.kill(process.pid, launched.signal);
     else if (launched?.status !== 0) setExitCode(Number.isInteger(launched?.status) ? launched.status : 1);
   } finally {

@@ -13,16 +13,55 @@ import { stageLaunchEnvironment } from "./launch-environment.js";
 import { codexStateIO } from "../io/codex-state-io.js";
 import { prepareCodexWorktree, codexWorktreeDatabases, finishCodexWorktree } from "./codex-worktree.js";
 
+const MODEL_ONLY_CODEX_CONFIG = [
+  'mcp_oauth_credentials_store = "file"',
+  'web_search = "disabled"',
+  "suppress_unstable_features_warning = true",
+  "",
+  "[agents]",
+  "enabled = false",
+  "",
+  "[features]",
+  "shell_tool = false",
+  "unified_exec = false",
+  "apps = false",
+  "plugins = false",
+  "hooks = false",
+  "multi_agent_v2 = false",
+  "view_image = false",
+  "skill_search = false",
+  "skip_host_skill_discovery = true",
+  "",
+].join("\n");
+
+function modelOnlyCodexArgs(args) {
+  const execIdx = args.findIndex((arg) => arg === "exec" || arg === "e");
+  const injected = [];
+  if (execIdx !== -1) {
+    if (!args.includes("--skip-git-repo-check")) injected.push("--skip-git-repo-check");
+    if (!args.includes("--ephemeral")) injected.push("--ephemeral");
+    if (!args.includes("--ignore-rules")) injected.push("--ignore-rules");
+    if (!args.includes("-s") && !args.includes("--sandbox") && !args.some((a) => a.startsWith("--sandbox="))) {
+      injected.push("-s", "read-only");
+    }
+    return [...args.slice(0, execIdx + 1), ...injected, ...args.slice(execIdx + 1)];
+  }
+  if (!args.includes("-s") && !args.includes("--sandbox") && !args.some((a) => a.startsWith("--sandbox="))) {
+    injected.push("-s", "read-only");
+  }
+  return [...injected, ...args];
+}
+
 /** One launch owner carries the exact selected account through admission,
  * settings supervision and spawn. No global selection is read after this. */
 export async function prepareCodexNativeInvocation({ prepared, command, homeDir, cwd = process.cwd(), env = process.env,
-  args = [], ownedAppServer = false, onWarning = () => {}, onError = () => {}, onNotice = () => {},
+  args = [], ownedAppServer = false, modelOnly = false, onWarning = () => {}, onError = () => {}, onNotice = () => {},
   admitArtifact = admitCodexArtifact, inspectManagedPolicy = inspectCodexManagedPolicy,
   environment = readCodexEnvironment(), resolveInputs = resolveCodexLaunchInputs,
   nativeInputs = prepareCodexNativeInputs,
   worktreeOperation,
 } = {}) {
-  let supervisor, scratch, environmentFd, worktree;
+  let supervisor, scratch, environmentFd, worktree, modelOnlyCodexHome;
   try {
     if (!prepared?.accountId || prepared.environmentId !== environment.binding) throw new Error("Codex needs the selected account's authorization from this environment.");
     const account = prepareCodexAccountState({ homeDir, accountId: prepared.accountId, label: prepared.label,
@@ -31,12 +70,33 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     const local = prepared.keyBacked && prepared.accountId === "api-provider:deepseek" ? { status: "ready", credential: null }
       : readLocalCodexCredential({ homeDir, env: { CODEX_HOME: account.sharedHome }, accountId: account.accountId, environment });
     if (local.status !== "ready") throw new Error(`Codex account ${account.label ?? "selected"} needs a healthy local login (${local.status}).`);
+    // Only the unlinked environment descriptor is staged here. Native Codex
+    // and ordinary tools retain the caller's TMPDIR, including after exit.
+    scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), `aim-codex-${process.getuid()}-`));
+    fs.chmodSync(scratch, 0o700);
+    let effectiveCwd = cwd;
+    let effectiveAccount = account;
+    let effectiveEnv = env;
+    let launchArgs = args;
+    if (modelOnly) {
+      modelOnlyCodexHome = fs.mkdtempSync(path.join(account.accountRoot, "model-only-"));
+      fs.chmodSync(modelOnlyCodexHome, 0o700);
+      for (const name of ["auth.json", "auth.lock", "installation_id"]) {
+        codexStateLink(path.join(modelOnlyCodexHome, name), path.join(account.accountRoot, name));
+      }
+      fs.writeFileSync(path.join(modelOnlyCodexHome, "config.toml"), MODEL_ONLY_CODEX_CONFIG, { mode: 0o600 });
+      effectiveCwd = path.join(scratch, "cwd");
+      fs.mkdirSync(effectiveCwd, { mode: 0o700 });
+      effectiveAccount = Object.freeze({ ...account, codexHome: modelOnlyCodexHome });
+      effectiveEnv = { ...env, CODEX_HOME: modelOnlyCodexHome };
+      launchArgs = modelOnlyCodexArgs(args);
+    }
     // AIM keeps Codex MCP OAuth tokens in Codex's file store, never the OS
     // keychain: a keychain item another program created makes macOS ask for
     // the login password on unattended machines. Every account home links the
     // shared .credentials.json (prepareCodexAccountState). Later explicit CLI
     // overrides retain native precedence and are checked against the effective mode.
-    let parsedArgs = codexArguments(["-c", 'mcp_oauth_credentials_store="file"', ...args], { cwd, ownedAppServer });
+    let parsedArgs = codexArguments(["-c", 'mcp_oauth_credentials_store="file"', ...launchArgs], { cwd: effectiveCwd, ownedAppServer });
     // Native Clap exits before reading configuration for these exact forms.
     // Do not use parsedArgs.inspection: passthrough child argv can contain help.
     const inspectionOnly = (args.length === 1 && ["--help", "-h", "--version", "-V"].includes(args[0]))
@@ -46,29 +106,27 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     if (policy.schema !== 1 || policy.version !== artifact.version || policy.platform !== process.platform || policy.arch !== process.arch
       || policy.settingsManifest !== 1 || !/^[a-f0-9]{40}$/.test(policy.sourceCommit ?? "")) throw new Error("Codex approved settings compatibility record is invalid.");
     const managed = inspectManagedPolicy({ artifact, credential: local.credential });
-    const entries = (inspectionOnly ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {
+    const entries = (inspectionOnly || modelOnly ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {
       const entry = codexSettingsView({ base: account.base, source: path.join(account.sharedHome, name), home: homeDir });
       codexStateLink(path.join(account.codexHome, name), entry.view);
       return entry;
     });
-    if (!inspectionOnly) supervisor = await superviseCodexSettings(entries, { onWarning, onError,
+    if (!inspectionOnly && !modelOnly) supervisor = await superviseCodexSettings(entries, { onWarning, onError,
       stateIO: request => codexStateIO(request, { helperPath: artifact.stateIO }) });
-    // Only the unlinked environment descriptor is staged here. Native Codex
-    // and ordinary tools retain the caller's TMPDIR, including after exit.
-    scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), `aim-codex-${process.getuid()}-`));
-    fs.chmodSync(scratch, 0o700);
-    const environmentValues = codexPrivacyEnvironment({ env, prepared: account, artifact });
-    if (!inspectionOnly) worktree = await prepareCodexWorktree({ parsedArgs, nativeInputs, artifact, prepared: account,
+    const environmentValues = codexPrivacyEnvironment({ env: effectiveEnv, prepared: effectiveAccount, artifact });
+    if (!inspectionOnly && !modelOnly) worktree = await prepareCodexWorktree({ parsedArgs, nativeInputs, artifact, prepared: effectiveAccount,
       env: environmentValues, managed, operate: worktreeOperation });
     if (worktree) parsedArgs = worktree.parsedArgs;
-    const effectiveInputs = inspectionOnly ? null : await nativeInputs({ artifact, prepared: account, parsedArgs,
+    const effectiveInputs = (inspectionOnly || modelOnly) ? null : await nativeInputs({ artifact, prepared: effectiveAccount, parsedArgs,
       env: environmentValues, managed, ownedAppServer });
-    if (!inspectionOnly && effectiveInputs.mcp_store !== "file") {
+    if (!inspectionOnly && !modelOnly && effectiveInputs.mcp_store !== "file") {
       throw new Error('AIM keeps Codex MCP credentials out of the OS keychain and requires mcp_oauth_credentials_store="file". Remove the conflicting command-line or administrator setting before starting Codex.');
     }
     const worktreeDatabases = worktree ? codexWorktreeDatabases(effectiveInputs) : null;
-    const inputs = inspectionOnly ? { cwd: parsedArgs.cwd, writes: [], reads: [], databases: [] } : resolveInputs({ prepared: account, parsedArgs, homeDir, env: environmentValues,
-      managedFiles: managed.files, effectiveInputs });
+    const inputs = (inspectionOnly || modelOnly)
+      ? { cwd: effectiveCwd, writes: [], reads: [], databases: [] }
+      : resolveInputs({ prepared: effectiveAccount, parsedArgs, homeDir, env: environmentValues,
+        managedFiles: managed.files, effectiveInputs });
     environmentFd = stageLaunchEnvironment(environmentValues, scratch);
     // Only the private view directory is admitted. Its ordinary permissions
     // mirror source replaceability and can recover within this session; an
@@ -83,17 +141,17 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     if (process.platform === "darwin") for (const root of new Set([homeDir, env.HOME || homeDir])) {
       denied.push(codexCanonicalPath(path.join(root, "Library/Application Support/com.openai.codex/production-appcast-bootstrap.json")));
     }
-    const nativeArgs = ["v1", fs.realpathSync(account.accountRoot), fs.realpathSync(account.codexHome), scratch, "3",
+    const nativeArgs = ["v1", fs.realpathSync(effectiveAccount.accountRoot), fs.realpathSync(effectiveAccount.codexHome), scratch, "3",
       String(writes.length), ...writes, String(reads.length), ...reads, String(databases.length), ...databases,
       String(denied.length), ...denied, "--", ...parsedArgs.args];
     let closed = false, startedAt, endedAt;
-    return { command: artifact.launcher, args: nativeArgs, artifact, prepared: account, entries, inputs, parsedArgs,
+    return { command: artifact.launcher, args: nativeArgs, artifact, prepared: effectiveAccount, entries, inputs, parsedArgs,
       environment: environmentValues, environmentFd,
       // A privileged entry receives only fixed bootstrap variables. All user
       // tool environment crosses the unlinked descriptor after policy entry.
       // Keep original process cwd for native argument semantics. A requested
       // worktree has already been created and receives absolute -C/add-dir.
-      env: { PATH: "/usr/bin:/bin" }, cwd: parsedArgs.processCwd,
+      env: { PATH: "/usr/bin:/bin" }, cwd: modelOnly ? effectiveCwd : parsedArgs.processCwd,
       beforeSpawn() { startedAt = new Date().toISOString(); },
       childClosed() { endedAt = new Date().toISOString(); },
       flushSettings: async () => supervisor?.flush(),
@@ -102,17 +160,23 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
         if (closed) return; closed = true;
         if (environmentFd !== undefined) { fs.closeSync(environmentFd); environmentFd = undefined; }
         if (worktree && startedAt && endedAt) await finishCodexWorktree({ worktree, nativeInputs, artifact,
-          prepared: account, parsedArgs, env: environmentValues, managed, databases: worktreeDatabases,
+          prepared: effectiveAccount, parsedArgs, env: environmentValues, managed, databases: worktreeDatabases,
           startedAt, endedAt, onNotice });
         else if (worktree) { try { onNotice(`Codex kept the worktree at ${worktree.checkout.root}.`); } catch {} }
         await supervisor?.close();
-        // Environment staging is independent of native/tool temporary files.
-        try { fs.rmdirSync(scratch); } catch (error) { if (!["ENOTEMPTY", "EEXIST"].includes(error.code)) throw error; }
+        if (modelOnlyCodexHome) fs.rmSync(modelOnlyCodexHome, { recursive: true, force: true });
+        if (modelOnly) {
+          fs.rmSync(scratch, { recursive: true, force: true });
+        } else {
+          // Environment staging is independent of native/tool temporary files.
+          try { fs.rmdirSync(scratch); } catch (error) { if (!["ENOTEMPTY", "EEXIST"].includes(error.code)) throw error; }
+        }
       },
     };
   } catch (error) {
     if (environmentFd !== undefined) fs.closeSync(environmentFd);
     if (supervisor) await supervisor.close().catch(() => {});
+    if (modelOnlyCodexHome) fs.rmSync(modelOnlyCodexHome, { recursive: true, force: true });
     if (scratch) fs.rmSync(scratch, { recursive: true, force: true }); // No child has been started.
     if (worktree) error.message += ` The worktree was kept at ${worktree.checkout.root}.`;
     throw error;

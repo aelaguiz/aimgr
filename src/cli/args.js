@@ -39,18 +39,34 @@ function expandClaudeRunPreset(argv) {
   if (argv[0] !== "claude" || argv[1] !== "run" || !argv[2]) {
     return { argv, autoSelect: false, autoSelectPreset: null };
   }
-  const explicitPresetArgs = claudeRunPresetArgs(argv[3]);
-  const autoPresetArgs = explicitPresetArgs ? null : claudeRunPresetArgs(argv[2]);
+  const leadFlags = [];
+  let cursor = 2;
+  while (cursor < argv.length && argv[cursor] === "--model-only") {
+    leadFlags.push(argv[cursor]);
+    cursor += 1;
+  }
+  if (!argv[cursor]) {
+    return { argv, autoSelect: false, autoSelectPreset: null };
+  }
+  const explicitPresetArgs = claudeRunPresetArgs(argv[cursor + 1]);
+  const autoPresetArgs = explicitPresetArgs ? null : claudeRunPresetArgs(argv[cursor]);
   const presetArgs = explicitPresetArgs ?? autoPresetArgs;
   if (!presetArgs) return { argv, autoSelect: false, autoSelectPreset: null };
-  const prefixLength = autoPresetArgs ? 2 : 3;
-  const tailIndex = autoPresetArgs ? 3 : 4;
+  const prefixLength = autoPresetArgs ? cursor : cursor + 1;
+  const tailIndex = autoPresetArgs ? cursor + 1 : cursor + 2;
   const tail = argv.slice(tailIndex);
-  const passthroughTail = tail[0] === "--" ? tail.slice(1) : tail;
+  const trailingAimFlags = [];
+  let passthroughStart = 0;
+  while (passthroughStart < tail.length && tail[passthroughStart] === "--model-only") {
+    trailingAimFlags.push(tail[passthroughStart]);
+    passthroughStart += 1;
+  }
+  const rest = tail.slice(passthroughStart);
+  const passthroughTail = rest[0] === "--" ? rest.slice(1) : rest;
   return {
-    argv: [...argv.slice(0, prefixLength), "--", ...presetArgs, ...passthroughTail],
+    argv: [...argv.slice(0, prefixLength), ...trailingAimFlags, "--", ...presetArgs, ...passthroughTail],
     autoSelect: Boolean(autoPresetArgs),
-    autoSelectPreset: autoPresetArgs ? argv[2] : null,
+    autoSelectPreset: autoPresetArgs ? argv[cursor] : null,
   };
 }
 
@@ -117,6 +133,7 @@ export function parseArgs(argv) {
     codexResumeFreshKeepReasoning: false,
     codexResumeFreshDropCompaction: false,
     codexResumeFreshMaxCopyMb: undefined,
+    modelOnly: false,
     afterDoubleDash: [],
   };
   const positional = [];
@@ -278,6 +295,13 @@ export function parseArgs(argv) {
         throw new Error("Unknown option: --manual");
       }
       opts.routineManual = true;
+      continue;
+    }
+    if (arg === "--model-only") {
+      if (!["claude", "codex", "agy"].includes(argv[0]) || argv[1] !== "run") {
+        throw new Error("Unknown option: --model-only is only valid for `aim claude run`, `aim codex run`, or `aim agy run`.");
+      }
+      opts.modelOnly = true;
       continue;
     }
     if (arg === "--port" || arg === "--bind") {

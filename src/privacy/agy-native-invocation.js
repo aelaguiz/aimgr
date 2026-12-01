@@ -184,7 +184,7 @@ async function checkAgyAccount({ planOwner, artifact, config, label, profileRef,
   }
 }
 
-export async function runAgyNative({ operation, label, accountHome, cwd, homeDir, config, profileRef, env, args, sessionId, history, onCreated, stdout, stderr }, {
+export async function runAgyNative({ operation, label, accountHome, cwd, homeDir, config, profileRef, env, args, sessionId, history, onCreated, stdout, stderr, modelOnly = false }, {
   platform = process.platform,
   arch = process.arch,
   isInteractive = process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY,
@@ -209,7 +209,9 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   if (status && args?.length) throw new Error("Antigravity quota checks take no native launch arguments.");
   if (interactive && !isInteractive) throw new Error("Antigravity chat requires an interactive terminal. Use `-- --print <prompt>` for headless runs.");
   const printArgs = !interactive && (operation === "run" || operation === "resume") ? printArguments(args, operation) : [];
-  const nativeArgs = operation === "run" ? printArgs : [];
+  const nativeArgs = operation === "run"
+    ? (modelOnly && !printArgs.includes("--disable-slash-commands") ? ["--disable-slash-commands", ...printArgs] : printArgs)
+    : [];
   if (interactive && operation === "resume") {
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) throw new Error("Invalid Antigravity conversation ID.");
     // Confirm the conversation belongs to this account before handing over to Google's TUI.
@@ -236,13 +238,13 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     const sharing = await verifySharing({ artifact, config, label, profileRef, platform, home, env, isInteractive, prepareRoute, spawnImpl });
     if (sharing.exitCode !== 0) return sharing;
   }
-  const project = privateWorkspace ? null : fs.realpathSync(cwd);
-  const roots = privateWorkspace ? [] : [...new Set(resolveWorkingDirectories({ homeDir, env, platform, accountRoot: home, config,
+  const project = (privateWorkspace || modelOnly) ? null : fs.realpathSync(cwd);
+  const roots = (privateWorkspace || modelOnly) ? [] : [...new Set(resolveWorkingDirectories({ homeDir, env, platform, accountRoot: home, config,
     configKey: "agyWorkingDirectories" }).map(canonicalWorkingPath))];
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
   const workspace = project ?? scratch;
   const launcherOperation = interactive ? "terminal" : managementSession ? "resume" : operation;
-  const tools = ["terminal", "run", "resume"].includes(launcherOperation);
+  const tools = !modelOnly && ["terminal", "run", "resume"].includes(launcherOperation);
   let envFd, closeWatcher, child, route;
   let signedOut = false;
   try {

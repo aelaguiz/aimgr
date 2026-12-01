@@ -15,6 +15,42 @@ import { readClaudeLaunchState, stageClaudeLaunchEnvironment, buildClaudePrivacy
 
 const fail = reason => { throw new ClaudePrivacySettingsError(reason); };
 
+const MODEL_ONLY_STRIP_VALUE_FLAGS = new Set([
+  "--mcp-config", "--plugin-dir", "--plugin-dir-no-mcp", "--add-dir",
+  "--setting-sources", "--tools", "--allowedTools", "--allowed-tools",
+]);
+const MODEL_ONLY_STRIP_BOOL_FLAGS = new Set([
+  "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
+]);
+
+function modelOnlyClaudeArgs(args) {
+  const cleaned = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") {
+      cleaned.push(...args.slice(i));
+      break;
+    }
+    if (MODEL_ONLY_STRIP_BOOL_FLAGS.has(arg)) continue;
+    const eq = arg.indexOf("=");
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (MODEL_ONLY_STRIP_VALUE_FLAGS.has(flag)) {
+      if (eq === -1) i += 1;
+      continue;
+    }
+    cleaned.push(arg);
+  }
+  return [
+    "--tools", "",
+    "--strict-mcp-config",
+    "--mcp-config", '{"mcpServers":{}}',
+    "--setting-sources", "",
+    "--disable-slash-commands",
+    "--no-session-persistence",
+    ...cleaned,
+  ];
+}
+
 /** Assemble the same admitted native entry for interactive, unattended and
  * maintenance launches. Call under the existing account guard, after credential
  * reconciliation. Route setup remains outside this function and must complete
@@ -29,6 +65,7 @@ export async function prepareClaudeNativeInvocation({
   preparedLaunch, args, env, cwd, readRoots, updateRoots,
   workingDirectories = claudeWorkingDirectories,
   expectedIdentity, requiredHooks = {},
+  modelOnly = false,
   stdoutIsTTY = Boolean(process.stdout.isTTY),
   admitArtifact = admitClaudeArtifact, inspectManagedPolicy = inspectClaudeManagedPolicy,
   validateSnapshot = validateClaudeSettingsSnapshot,
@@ -71,20 +108,41 @@ export async function prepareClaudeNativeInvocation({
     const nativeTempDirectory = path.resolve(cwd, env.CLAUDE_CODE_TMPDIR || os.tmpdir(), `claude-${process.getuid()}`);
     scratch = fs.realpathSync(fs.mkdtempSync(path.join(configDir, ".aim-private-runtime-")));
     fs.chmodSync(scratch, 0o700);
+    let effectiveCwd = cwd;
+    let effectiveArgs = args;
+    let effectiveRequiredHooks = requiredHooks;
+    let defaultFlagSettings = {};
+    if (modelOnly) {
+      effectiveCwd = path.join(scratch, "cwd");
+      fs.mkdirSync(effectiveCwd, { mode: 0o700 });
+      effectiveArgs = modelOnlyClaudeArgs(args);
+      effectiveRequiredHooks = {};
+      defaultFlagSettings = {
+        disableAllHooks: true,
+        enabledPlugins: {},
+        enableAllProjectMcpServers: false,
+      };
+    }
     const emptyProfiles = path.join(scratch, "profiles");
     fs.mkdirSync(emptyProfiles, { mode: 0o500 });
     const providerEnvironment = claudeStoredOAuthEnvironment({ emptyProfiles, subscriptionType: identity?.subscriptionType });
-    const composition = composeClaudePrivacySettings({ args, cwd, protectedAccount, requiredHooks, nativeTempDirectory, providerEnvironment });
+    const composition = composeClaudePrivacySettings({
+      args: effectiveArgs, cwd: effectiveCwd, protectedAccount,
+      defaultFlagSettings, requiredHooks: effectiveRequiredHooks, nativeTempDirectory, providerEnvironment,
+    });
     const validation = { expected: { version: artifact.version, commit: policy.vendorCommit,
       platform: process.platform, arch: process.arch, entrypoint: artifact.command },
     nativeLauncher: artifact.launcher, scratchParent: scratch };
-    providerEnvironment.ANTHROPIC_CUSTOM_HEADERS = await resolveClaudeSessionHeaders({ args, cwd, configDir,
+    providerEnvironment.ANTHROPIC_CUSTOM_HEADERS = await resolveClaudeSessionHeaders({ args: effectiveArgs, cwd: effectiveCwd, configDir,
       userHomeDir: preparedLaunch.userHomeDir, composition, env, appState, stdoutIsTTY,
       sourceAccepted: source => validateHeaderSource(source, validation) });
     pinClaudeSessionHeaders(composition, providerEnvironment.ANTHROPIC_CUSTOM_HEADERS);
-    const managedPolicy = inspectManagedPolicy({ protectedAccount, providerEnvironment, cwd, userHomeDir: preparedLaunch.userHomeDir });
-    if (readRoots === undefined) {
-      const task = resolveClaudeConfiguredInputs({ args, cwd, configDir, userHomeDir: preparedLaunch.userHomeDir,
+    const managedPolicy = inspectManagedPolicy({ protectedAccount, providerEnvironment, cwd: effectiveCwd, userHomeDir: preparedLaunch.userHomeDir });
+    if (modelOnly) {
+      readRoots = [...(managedPolicy.tlsReadPaths ?? [])];
+      updateRoots = [];
+    } else if (readRoots === undefined) {
+      const task = resolveClaudeConfiguredInputs({ args: effectiveArgs, cwd: effectiveCwd, configDir, userHomeDir: preparedLaunch.userHomeDir,
         composition, env, appState, stdoutIsTTY, loginStaging: preparedLaunch.loginStaging });
       executableAliases = task.executableAliases ?? [];
       task.taskFiles.push(...(managedPolicy.tlsReadPaths ?? []));
@@ -95,7 +153,7 @@ export async function prepareClaudeNativeInvocation({
         workingDirectories: workingDirectories({ homeDir: preparedLaunch.userHomeDir, env, accountRoot: path.dirname(configDir) }),
         userPluginDirs: [...task.userPluginDirs, ...(preparedLaunch.userPluginDirs ?? [])] });
     }
-    updateRoots ??= resolveClaudeUpdateRoots({ userHomeDir: preparedLaunch.userHomeDir, env, cwd, vendorCommand: artifact.command });
+    updateRoots ??= resolveClaudeUpdateRoots({ userHomeDir: preparedLaunch.userHomeDir, env, cwd: effectiveCwd, vendorCommand: artifact.command });
     snapshot = stageClaudeSettingsSnapshot(composition);
     await validateSnapshot({ ...validation, snapshot, managedPolicy });
     const environment = buildClaudePrivacyEnvironment({ env: { ...env, ...providerEnvironment }, protectedAccount,
@@ -107,8 +165,10 @@ export async function prepareClaudeNativeInvocation({
     // explicit different selection must still pass ordinary artifact checks.
     environment.PATH = path.dirname(artifact.command) + (environment.PATH ? path.delimiter + environment.PATH : "");
     environmentFd = stageClaudeLaunchEnvironment(environment, scratch);
-    const combinedReads = [...new Set([...readRoots, ...(artifact.readPaths ?? []), ...managedPolicy.resolvedReadPaths])];
-    if (process.platform === "darwin") {
+    const combinedReads = modelOnly
+      ? [...new Set([...readRoots, ...(artifact.readPaths ?? [])])]
+      : [...new Set([...readRoots, ...(artifact.readPaths ?? []), ...managedPolicy.resolvedReadPaths])];
+    if (!modelOnly && process.platform === "darwin") {
       // Only the new immutable helper understands executable-alias entries.
       // Old approved bundles retain their original native MCP behavior; an
       // incomplete optional-server inventory must not refuse unrelated work.
@@ -124,8 +184,9 @@ export async function prepareClaudeNativeInvocation({
     retention = retainClaudeLaunchFiles({ configDir, settings: snapshot.file, scratch });
     const nativeArgs = ["v1", "protected", configDir,
       fs.realpathSync(snapshot.file), scratch, "3", String(combinedReads.length), ...combinedReads,
-      String(updateRoots.length), ...updateRoots, "--", ...claudeArgsWithSettingsSnapshot(args, snapshot)];
+      String(updateRoots.length), ...updateRoots, "--", ...claudeArgsWithSettingsSnapshot(effectiveArgs, snapshot)];
     return Object.freeze({ command: artifact.launcher, args: Object.freeze(nativeArgs),
+      cwd: effectiveCwd,
       vendorCommand: artifact.command, artifact, environment, environmentFd,
       // Caller closes its FD immediately after spawn; the supervisor holds
       // its inherited copy and passes it as fd3 only to the fixed native entry.

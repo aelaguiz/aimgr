@@ -952,6 +952,7 @@ export async function runClaudeCli({
   prepareClaudeNativeInvocationImpl = prepareClaudeNativeInvocation,
   expectedIdentity,
   requiredHooks = {},
+  modelOnly = false,
   prepareClaudeCliLaunchImpl = prepareClaudeCliLaunch,
   spawnImpl = spawn,
 } = {}) {
@@ -991,10 +992,15 @@ export async function runClaudeCli({
   // Preserve IPC/TTY descriptors: routing must not remove pause/resume or tools.
   // Regressions: claude-native-background.test.js and native-pty-fixture.js.
   const containedEnv = buildContainedLaunchEnvironment({ preparedLaunch: prepared, env });
-  const figmaMcpConfigPath = prepareManagedClaudeFigmaMcp({ preparedLaunch: prepared, args, cwd: resolvedCwd, egressProfile });
-  const native = await prepareClaudeNativeInvocationImpl({ preparedLaunch: prepared, args: buildClaudeArgs(prepared, args, figmaMcpConfigPath),
+  const figmaMcpConfigPath = modelOnly
+    ? null
+    : prepareManagedClaudeFigmaMcp({ preparedLaunch: prepared, args, cwd: resolvedCwd, egressProfile });
+  const launchArgs = modelOnly
+    ? (Array.isArray(args) ? args : [])
+    : buildClaudeArgs(prepared, args, figmaMcpConfigPath);
+  const native = await prepareClaudeNativeInvocationImpl({ preparedLaunch: prepared, args: launchArgs,
     env: egressProfile ? nativeProxyEnvironment(containedEnv) : containedEnv, cwd: resolvedCwd,
-    protectedAccount: true, expectedIdentity, requiredHooks });
+    protectedAccount: true, expectedIdentity, requiredHooks: modelOnly ? {} : requiredHooks, modelOnly });
   let child;
   try {
     const invocation = await prepareSupervisedNativeInvocation({ native, egressProfile, signal,
@@ -1006,7 +1012,7 @@ export async function runClaudeCli({
     assignmentLock?.assertOwned();
     child = spawnClaude(invocation, {
       stdio: ["inherit", "inherit", "inherit", "ipc", assignmentLock?.fd ?? "ignore", native.environmentFd],
-      env: native.environment, cwd: resolvedCwd, shell: false,
+      env: native.environment, cwd: native.cwd ?? resolvedCwd, shell: false,
     }, spawnImpl, egressProfile);
     native.markStarted();
   } catch (error) { native.disposeBeforeStart(); throw error; }

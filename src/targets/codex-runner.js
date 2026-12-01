@@ -30,6 +30,7 @@ export async function runCodexInteractive({
   env = process.env,
   args = [],
   prepared,
+  modelOnly = false,
   spawnImpl = spawn,
   prepareInvocation = prepareCodexNativeInvocation,
   stdin = process.stdin,
@@ -47,14 +48,14 @@ export async function runCodexInteractive({
   const isExec = parsed.command === "exec" || parsed.command === "e";
   const ignoresUserConfig = parsed.ignoreUserConfig === true;
   const hasBrowserOsOverride = args.some((arg) => arg.includes("mcp_servers.browseros-neo"));
-  const effectiveArgs = isExec && !ignoresUserConfig && !hasBrowserOsOverride && configDefinesBrowserOsNeo(homeDir, prepared)
+  const effectiveArgs = !modelOnly && isExec && !ignoresUserConfig && !hasBrowserOsOverride && configDefinesBrowserOsNeo(homeDir, prepared)
     ? ["-c", "mcp_servers.browseros-neo.enabled=false", ...args]
     : args;
   const effectiveEnv = isExec
     ? { PLAYWRIGHT_HEADLESS: "1", CHROMIUM_MUTE_AUDIO: "1", ...env }
     : env;
   const onError = error => process.stderr.write(`[aim] Codex settings reload failed: ${error.message}\n`);
-  const invocation = await prepareInvocation({ prepared, homeDir, cwd, env: effectiveEnv, args: effectiveArgs, ownedAppServer,
+  const invocation = await prepareInvocation({ prepared, homeDir, cwd, env: effectiveEnv, args: effectiveArgs, ownedAppServer, modelOnly,
     onWarning: warning => process.stderr.write(`[aim] Codex settings conflict in ${warning.source}; preserved alternative: ${warning.recovery}\n`),
     onError,
     onNotice: message => process.stderr.write(`[aim] ${message}\n`),

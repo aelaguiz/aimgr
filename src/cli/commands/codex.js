@@ -157,6 +157,7 @@ async function handleRedisCodexRun(context) {
     env: codexLaunchEnv(context, result.activated.prepared),
     prepared: result.activated.prepared,
     args,
+    modelOnly: Boolean(context.opts.modelOnly),
   }));
   if (launched?.code !== 0) setExitCode(Number.isInteger(launched?.code) ? launched.code : 1);
 }
