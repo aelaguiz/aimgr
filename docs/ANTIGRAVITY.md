@@ -52,7 +52,7 @@ The native-terminal integration requires `agy-privacy-v5` in its approval manife
 home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows. If a quota refresh succeeds while the plan is unavailable, status keeps the last verified plan for this enrollment and shows its age once it is five minutes old.
 
-A weekly observation can include `weeklyPace` in JSON status. Its `fractionPerDay` measures how much of that account’s Gemini weekly allowance it used per day over the reported `hours`. It requires at least two hours of readings and looks back up to 24 hours. The samples stay in the enrollment’s private status file. A plan change, quota increase or weekly reset starts a new measurement.
+A weekly observation can include `weeklyPace` in JSON status. Its `fractionPerDay` measures how much of that account’s Gemini weekly allowance it used per day over the reported `hours`. It requires at least two hours of readings and looks back up to 24 hours. The samples stay in the enrollment’s private status file. A plan change or weekly reset starts a new measurement. Google can give back a little of an account's weekly allowance between readings; that counts toward the net rate, which never goes below zero.
 
 [Google's Antigravity CLI documentation](https://antigravity.google/docs/cli/reference/)
 

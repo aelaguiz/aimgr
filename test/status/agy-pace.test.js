@@ -32,12 +32,22 @@ test("account pace survives a retry, matures after two hours, and does not cross
   writeAgyUsageCache(home, measured, START + 3 * HOUR);
   assert.deepEqual(readAgyObservation(home), measured);
   assert.ok(!("weeklySamples" in measured));
-  assert.equal(put(observation(3, .9)).weeklyPace, undefined);
+  assert.equal(put(observation(3, .9)).weeklyPace.fractionPerDay, 0);
   assert.equal(put(observation(5, .9)).weeklyPace.fractionPerDay, 0);
   assert.equal(put(observation(6, .8, "Starter")).weeklyPace, undefined);
   assert.equal(put(observation(9, .7, "Starter", RESET + 24 * HOUR)).weeklyPace, undefined);
   clearAgyObservation(home);
   assert.equal(readAgyObservation(home), null);
+});
+
+test("a small rise in the weekly allowance between readings keeps the measurement going", t => {
+  const home = enrollment(t);
+  const put = reading => { writeAgyUsageCache(home, reading); return readAgyObservation(home); };
+  // iPhone SE 2, Dec 2: 76.06%, 75.44%, then 75.84% left as Google gave a little back, then down again.
+  for (const [at, left] of [[0, .7606], [.5, .7544], [1, .7584], [1.5, .7534], [2, .7480], [2.5, .7431]]) put(observation(at, left));
+  const pace = readAgyObservation(home).weeklyPace;
+  assert.equal(pace.hours, 2.5);
+  assert.ok(Math.abs(pace.fractionPerDay - (.7606 - .7431) * 24 / 2.5) < 1e-9);
 });
 
 test("only a bounded day of weekly percentages is retained and only normalized pace leaves the host", t => {
