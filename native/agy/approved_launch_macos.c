@@ -395,12 +395,14 @@ int main(int argc,char **argv) {
         native_args[native_count++]=TOOL_PERMISSIONS;
         native_args[native_count++]=TOOL_SANDBOX;
         if (run && !slash_disabled) native_args[native_count]="--disable-slash-commands";
-    } else if (model_only && !slash_disabled) {
+    } else if (model_only) {
         size_t native_count=(size_t)(argc-separator);
-        native_args=calloc(native_count+2,sizeof(*native_args));
+        native_args=calloc(native_count+3,sizeof(*native_args));
         if (!native_args) fail("native arguments allocation");
         memcpy(native_args,argv+separator,native_count*sizeof(*native_args));
-        native_args[native_count]="--disable-slash-commands";
+        // Hand kernel Seatbelt EPERM denials back to the model instead of aborting headless mode with empty output.
+        native_args[native_count++]=TOOL_PERMISSIONS;
+        if (!slash_disabled) native_args[native_count]="--disable-slash-commands";
     }
     execv(vendor,native_args);
     fail("approved vendor exec");
