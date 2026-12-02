@@ -49,6 +49,19 @@ test("managed-policy validation rejects native unheaded substitution notices", (
   assert.throws(() => assertClaudeSettingsDoctorResult(result, expected, { managedPolicy: true }), { code: "AIMGR_CLAUDE_PRIVACY_SETTINGS" });
 });
 
+test("2.1.334 layout: API connectivity lines pass, settings notices after them still refuse", () => {
+  // Order from the 2.1.334 doctor: header, API connectivity, unheaded settings
+  // notices, Remote Control; the footer gains " on this machine".
+  const connectivity = "\nAPI connectivity\n- API (api.anthropic.com): failed after 2 ms: Can't reach the API server (ENOTFOUND)\n"
+    + "- Sign-in (platform.claude.com): failed after 2 ms: ENOTFOUND\n  A proxy, firewall, VPN or security software can cause these results.\n";
+  const current = stdout.replace("\nRemote Control\n", connectivity + "\nRemote Control\n")
+    .replace("in a Claude Code session.\n", "in a Claude Code session on this machine.\n");
+  assert.doesNotThrow(() => assertClaudeSettingsDoctorResult({ ...good, stdout: current }, expected, { managedPolicy: true }));
+  const notice = current.replace("\nRemote Control\n", "\n- A managed value could not be applied as written.\n\nRemote Control\n");
+  assert.throws(() => assertClaudeSettingsDoctorResult({ ...good, stdout: notice }, expected, { managedPolicy: true }), { code: "AIMGR_CLAUDE_PRIVACY_SETTINGS" });
+  refused({ ...good, stdout: current.replace("on this machine.", "on another machine.") });
+});
+
 test("wrong binary receipt or credentials in the validator refuse", () => {
   for (const [from, to] of [["2.1.316", "2.1.999"], ["cd7ceb459c68", "000000000000"], ["darwin-arm64", "darwin-x64"],
     ["/opt/synthetic/claude", "/mutable/claude"], ["no usable credentials for the settings fetch", "loaded"],

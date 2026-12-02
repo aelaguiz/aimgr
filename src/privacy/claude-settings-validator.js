@@ -50,8 +50,14 @@ export function assertClaudeSettingsDoctorResult(result, expected, { managedPoli
   // They include tolerant-schema substitution/ignored policy. Reject them in
   // the machine-source pass; ordinary diagnostics after Remote Control (such
   // as the intentionally denied Keychain probe) are a separate section.
-  if (managedPolicy && output.split("\nRemote Control\n")[0].split(/\r?\n/)
-    .some(line => /^\s*- /.test(line))) fail();
+  // 2.1.331 prints an "API connectivity" section, up to its blank line, before
+  // those notices; its "- " lines report reachability, not settings.
+  if (managedPolicy) {
+    const head = output.split("\nRemote Control\n")[0].split(/\r?\n/);
+    const start = head.indexOf("API connectivity"), end = start < 0 ? -1 : head.indexOf("", start);
+    const checked = start < 0 ? head : [...head.slice(0, start), ...(end < 0 ? [] : head.slice(end))];
+    if (checked.some(line => /^\s*- /.test(line))) fail();
+  }
   const lines = output.trimEnd().split(/\r?\n/);
   const once = value => lines.filter(line => line.trimEnd() === value).length === 1;
   if (lines[0] !== "Claude Code doctor" || !FOOTERS.has(lines.at(-1))
