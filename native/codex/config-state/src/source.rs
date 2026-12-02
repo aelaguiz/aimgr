@@ -84,6 +84,7 @@ pub(super) async fn lookup(store: &LocalThreadStore, config: &Config, request: &
     let mut found: Option<StoredThread> = None;
     loop {
         let page = store.list_threads(ListThreadsParams {
+            included_thread_ids: None,
             page_size: 100, cursor: cursor.clone(), sort_key: if request.headless { ThreadSortKey::UpdatedAt } else { ThreadSortKey::CreatedAt },
             sort_direction: SortDirection::Desc,
             allowed_sources: if request.headless { vec![] } else { vec![SessionSource::Cli, SessionSource::VSCode] },

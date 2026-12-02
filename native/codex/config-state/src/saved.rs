@@ -85,6 +85,7 @@ async fn candidates(store: &LocalThreadStore, config: &Config, request: &Request
             let mut cursor = None;
             loop {
                 let page = store.list_threads(ListThreadsParams {
+                    included_thread_ids: None,
                     page_size: if request.last { 1 } else { 100 }, cursor: cursor.clone(),
                     sort_key: if request.last { ThreadSortKey::UpdatedAt } else { ThreadSortKey::CreatedAt },
                     sort_direction: SortDirection::Desc, allowed_sources: sources.clone(), model_providers: providers.clone(),

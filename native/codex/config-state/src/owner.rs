@@ -56,6 +56,7 @@ pub(super) async fn select(runtime: &StateRuntime, request: &Request) -> Result<
         let mut anchor = None;
         loop {
             let page = runtime.list_threads(100, ThreadFilterOptions {
+                included_thread_ids: None,
                 archived_only: archived, allowed_sources: &sources, model_providers: Some(&[]),
                 cwd_filters: Some(&cwds), section: None, project_id: None,
                 anchor: anchor.as_ref(), sort_key: SortKey::CreatedAt, sort_direction: SortDirection::Desc, search_term: None,

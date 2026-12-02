@@ -19,7 +19,7 @@ impl Choice {
     }
 }
 
-// Exact constants from revision d32063f96c2dff1dc96af839b3952abb6acfeda4.
+// Exact constants from revision fcff6f6317b59220fa4a928b10c8f75cc706960d.
 // Importing utils/oss just for this lookup pulls both service-readiness clients
 // and their mock-server dependencies into this finite offline helper.
 pub(super) fn model(provider: &str, explicit: Option<&str>) -> Option<String> {
