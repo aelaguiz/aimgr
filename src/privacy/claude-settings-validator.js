@@ -1,7 +1,9 @@
 import { ClaudePrivacySettingsError } from "./claude-settings.js";
 
 const RECEIPT = "Remote Control is disabled by your organization's policy (managed setting disableRemoteControl).";
-const FOOTER = "For a full setup checkup that can also fix issues, run /doctor in a Claude Code session.";
+// 2.1.321 ends with the first footer; 2.1.334 adds " on this machine".
+const FOOTERS = new Set(["For a full setup checkup that can also fix issues, run /doctor in a Claude Code session.",
+  "For a full setup checkup that can also fix issues, run /doctor in a Claude Code session on this machine."]);
 const NO_AUTH = "Managed settings (remote): not fetched — no usable credentials for the settings fetch";
 const NO_POLICY_AUTH = "Organization policy: not fetched: no API key or claude.ai sign-in for the policy lookup (apiKeyHelper keys are not used for it)";
 export const CLAUDE_SOURCE_MARKER = "0";
@@ -52,7 +54,7 @@ export function assertClaudeSettingsDoctorResult(result, expected, { managedPoli
     .some(line => /^\s*- /.test(line))) fail();
   const lines = output.trimEnd().split(/\r?\n/);
   const once = value => lines.filter(line => line.trimEnd() === value).length === 1;
-  if (lines[0] !== "Claude Code doctor" || lines.at(-1) !== FOOTER
+  if (lines[0] !== "Claude Code doctor" || !FOOTERS.has(lines.at(-1))
     || !once(`Running: native (${expected.version})`) || !once(`Commit: ${expected.commit}`)
     || !once(`Platform: ${expected.platform}-${expected.arch}`) || !once(`Path: ${expected.entrypoint}`)
     || !once(NO_AUTH) || !once(NO_POLICY_AUTH) || (!sourceAcceptance && !once(RECEIPT))) fail();

@@ -222,7 +222,10 @@ int main(int argc,char **argv) {
               "(deny file-read* (literal \"/System/Library/CoreServices/SystemVersion.plist\"))"
               "(deny syscall-unix (syscall-number SYS_gethostuuid))"
               "(deny syscall-mig (kernel-mig-routine host_kernel_version))"
-              "(deny process-exec (literal \"/usr/bin/sw_vers\")))",out);
+              // Programs the vendor executes leave this policy, so the IOKit
+              // denial above does not reach a vendor-run ioreg. 2.1.334 runs
+              // it for cloud device-hooks consent and the OTel host ID.
+              "(deny process-exec (literal \"/usr/bin/sw_vers\") (literal \"/usr/sbin/ioreg\")))",out);
         }
     }
     if (fclose(out) || !policy || length>1024*1024) fail("policy generation");
