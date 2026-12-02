@@ -20,7 +20,7 @@ The local checkout (`~/workspace/codex`, tracking `openai/codex`) was fast-forwa
 | Host identity (hostname, hardware UUID or serial, MAC, machine-id, OS release, terminal version) | No new reader | Existing Seatbelt denials and terminal-variable stripping |
 | Analytics, Statsig, OTel, feedback | New events and fields (dictation use, exec timing, subagent lifecycle, native USD cost, MCP OAuth lock timing, critical-path reasons, Guardian origin), a host-pluggable analytics transport and refreshable OTLP headers | `analytics.enabled=false`, `feedback.enabled=false` and the three `none` exporters; their names and defaults are unchanged, and auth rebinding and OTel reload keep them in force |
 | Remote control | `/rc` and `/remote` screens added (#62121) | `allow_remote_control=false` still covers every entry to the hosted relay; `--no-daemon` keeps the TUI from starting or attaching a daemon |
-| Daemon updates | New managed `features.daemon_updates` (default true) gates daemon update work (#62690) | `--no-daemon`; setting it to false in requirements matches our update policy |
+| Daemon updates | New managed `features.daemon_updates` (default true) gates daemon update work (#62690) | `--no-daemon`: AIM never starts or attaches a daemon, so the daemon updater does not run |
 | Git metadata in model requests (#61488, #61939, #62437) | Repository root, HEAD, remote URLs and dirty state are now kept when the Git lookup is slow, and whole remote URLs are fitted into oversized metadata | Already sent in 0.169 and listed as an accepted channel in the inventory; no new field |
 | Plugin recommendations and installed-plugin sync (#61374, #61387, #62610, #61865) | The existing `GET /backend-api/ps/plugins/suggested/codex` is refetched after tooling changes; a conflicting local receipt can cause one more package download | Existing requests with the account's normal credentials; no new identifier |
 | Account change (#62274, #62496, #62585, #62614) | Can start the existing managed-config bundle fetch again under the new account | Same request the process makes at startup |
@@ -113,7 +113,6 @@ Homebrew-installed MCP servers failed in every AIM-launched Codex session on the
 
 Receipts: `results-d6a58edc.json`, `results-df825569.json` and per-case output in the session scratch `codex-173/smoke/`.
 
-## Install work, if approved
+## Fleet rollout
 
-- Codex: a Linux helper build and bundle (on the home server, through `machines run`), approval of the exact bytes for the fleet, and `features.daemon_updates=false` in managed requirements.
-- Claude: merge the branch's AIM changes, place an approved bundle for each platform in the fleet bundle store (Linux needs its own 2.1.334 bundle and test), and check pooled-account sign-in with background sessions (2.1.323 changed how a background session's sign-in and `/logout` affect other sessions on the machine).
+Amir approved the rollout to every machine on December 2, 2026 ("go"), keeping Claude's new auto-compact point near 400K tokens. The AIM changes reach every machine through main, and accept both the old and new runtimes, so no machine breaks between its AIM update and its runtime switch. The Mac bundles carry the exact vendor and helper bytes tested above; only their policy and approval records name the fleet scope and the merged revision, which gives them new artifact sets beside the M5's test sets. The Linux bundles are built and checked on the home server, the only Linux machine. A machine switches when its release install finds the approved bundle in `~/.local/share/aimgr/runtime-bundles`; running Mac sessions keep the runtime they started on. Results per machine are recorded below as they land.
