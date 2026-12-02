@@ -70,6 +70,13 @@ const policyBytes = file => {
 // inside it. One that would expose the home folder or AIM state, that links an
 // executable into AIM state, or that does not fit the budget stays unreadable,
 // which leaves its links failing cleanly as before.
+//
+// Homebrew's bin has about 1,400 links into its Cellar, so one grant per file
+// is far over budget, and the whole folder stayed unreadable: every MCP server
+// started from it failed with "Operation not permitted". When the per-file
+// grants do not fit, the links into the folder's own prefix are granted by the
+// top-level folders they live in (Cellar, Caskroom, lib, share), never the
+// prefix itself, whose var and etc hold other programs' data and settings.
 function codexPathReads({ pathValue, homes, privateRoots }) {
   const contains = (root, target) => target === root || target.startsWith(root === "/" ? "/" : `${root}/`);
   const folders = new Map();
@@ -101,10 +108,21 @@ function codexPathReads({ pathValue, homes, privateRoots }) {
       if (!contains(folder, target) && !covered(target)) targets.add(target);
     }
     if ([...targets].some(target => privateRoots.some(root => contains(root, target)))) continue;
-    const cost = [...targets].reduce((sum, target) => sum + policyBytes(target), policyBytes(folder));
-    if (spent + cost > PATH_POLICY_BUDGET) continue;
-    spent += cost;
-    for (const file of [folder, ...targets]) grants.add(file);
+    const cost = files => files.reduce((sum, file) => sum + policyBytes(file), 0);
+    let files = [folder, ...targets];
+    if (spent + cost(files) > PATH_POLICY_BUDGET) {
+      const prefix = path.dirname(folder), stores = new Set(), rest = [];
+      for (const target of targets) {
+        const store = prefix !== "/" && contains(prefix, target) && path.join(prefix, path.relative(prefix, target).split(path.sep)[0]);
+        if (store && !homes.some(home => contains(home, store) || contains(store, home))
+          && !privateRoots.some(root => contains(store, root) || contains(root, store))) stores.add(store);
+        else rest.push(target);
+      }
+      files = [folder, ...stores, ...rest];
+    }
+    if (spent + cost(files) > PATH_POLICY_BUDGET) continue;
+    spent += cost(files);
+    for (const file of files) grants.add(file);
   }
   return [...grants];
 }

@@ -254,6 +254,24 @@ test("PATH grants that would overflow the Mac launch policy leave that folder as
   assert.deepEqual(inputs.reads, [small], "a folder never gets read access without its link targets");
 });
 
+test("a crowded Homebrew bin is granted through its install folders, never its whole prefix", t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codex-path-homebrew-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const codexHome = path.join(root, "private"), sharedHome = path.join(root, "shared"), cwd = path.join(root, "project");
+  const prefix = path.join(root, "homebrew"), bin = path.join(prefix, "bin"), elsewhere = path.join(root, "Applications", "Tool.app");
+  for (const dir of [codexHome, sharedHome, cwd, bin, elsewhere, path.join(prefix, "var", "postgresql")]) fs.mkdirSync(dir, { recursive: true });
+  const executable = file => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, ""); fs.chmodSync(file, 0o755); return file; };
+  const deep = "package".repeat(8);
+  for (let i = 0; i < 400; i++) fs.symlinkSync(executable(path.join(prefix, "Cellar", `${deep}-${i}`, "1.0.0", "bin", `tool-${i}`)), path.join(bin, `tool-${i}`));
+  fs.symlinkSync(executable(path.join(prefix, "lib", "node_modules", "npm", "bin", "npx-cli.js")), path.join(bin, "npx"));
+  const app = executable(path.join(elsewhere, "tool"));
+  fs.symlinkSync(app, path.join(bin, "app-tool"));
+  const inputs = resolveCodexLaunchInputs({ prepared: { codexHome, sharedHome }, homeDir: path.join(root, "home"),
+    env: { PATH: bin }, platform: "darwin", parsedArgs: { directories: [], images: [] },
+    effectiveInputs: { cwd, reads: [], writes: [], database_roots: [] }, spawnSyncImpl: () => ({ status: 1 }) });
+  assert.deepEqual(inputs.reads.sort(), [bin, path.join(prefix, "Cellar"), path.join(prefix, "lib"), app].sort());
+});
+
 test("a PATH folder inside another granted one still has its link targets granted", t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codex-path-nested-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
