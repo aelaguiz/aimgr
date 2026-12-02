@@ -221,10 +221,19 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
 
     if (filter_port) fprintf(out,"(allow network-outbound (remote tcp4 \"localhost:%d\"))\n",filter_port);
     if (model_only) {
-        // Model-only runs must never exec child shells/tools outside Seatbelt (TL-313).
-        fputs("(deny process-exec (require-not ",out);
+        // Model-only runs stay inside Seatbelt (never no-sandbox) and allow only the vendor binary plus the
+        // minimal /bin/sh + /usr/bin/printf hook command used by .agents/hooks.json PreToolUse deny-all (TL-313).
+        fputs("(deny process-exec (require-not (require-any ",out);
         rule(out,"literal",vendor);
-        fputs("))\n",out);
+        fputs("(literal \"/bin/sh\")(literal \"/usr/bin/printf\"))))\n"
+              "(with-filter (require-not ",out);
+        rule(out,"process-path",vendor);
+        fputs(")\n(deny file-read-data file-read-xattr (require-not (require-any "
+              "(literal \"/\")(literal \"/dev/null\")"
+              "(subpath \"/System/Library\")(subpath \"/usr/lib\")(subpath \"/bin\")(subpath \"/usr/bin\")"
+              "(subpath \"/private/var/db/dyld\")(subpath \"/private/preboot/Cryptexes/OS\")",out);
+        rule(out,"subpath",scratch);
+        fputs(")))\n(deny file-write* (require-not (literal \"/dev/null\"))))\n",out);
     } else {
         // Drop Seatbelt at ordinary tool exec, as in the Claude launcher.
         fputs("(allow process-exec (require-not ",out);

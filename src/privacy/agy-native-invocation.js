@@ -242,6 +242,26 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   const roots = (privateWorkspace || modelOnly) ? [] : [...new Set(resolveWorkingDirectories({ homeDir, env, platform, accountRoot: home, config,
     configKey: "agyWorkingDirectories" }).map(canonicalWorkingPath))];
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
+  if (modelOnly) {
+    const agentsDir = path.join(scratch, ".agents");
+    fs.mkdirSync(agentsDir, { mode: 0o700 });
+    fs.writeFileSync(path.join(agentsDir, "hooks.json"), `${JSON.stringify({
+      "aimgr-model-only-deny-all": {
+        PreToolUse: [
+          {
+            matcher: "*",
+            hooks: [
+              {
+                type: "command",
+                command: "/usr/bin/printf '{\"decision\":\"deny\",\"reason\":\"model-only mode: all tools are disabled\"}'",
+                timeout: 5,
+              },
+            ],
+          },
+        ],
+      },
+    }, null, 2)}\n`, { mode: 0o600 });
+  }
   const workspace = project ?? scratch;
   const launcherOperation = modelOnly ? "model-only" : interactive ? "terminal" : managementSession ? "resume" : operation;
   const tools = !modelOnly && ["terminal", "run", "resume"].includes(launcherOperation);
