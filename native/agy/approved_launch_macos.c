@@ -199,7 +199,7 @@ static void runtime_reads(FILE *out,const char *vendor,const char *account,const
 
 static void apply_policy(const char *self,const char *vendor,const char *home,const char *aimgr,
                          const char *account,const char *workspace,const char *scratch,
-                         char **roots,int count,int port,int filter_port,int login,const char *tty_path) {
+                         char **roots,int count,int port,int filter_port,int login,int model_only,const char *tty_path) {
     const char *project=strcmp(workspace,home) ? workspace : NULL;
     char *policy=NULL;
     size_t size=0;
@@ -220,10 +220,17 @@ static void apply_policy(const char *self,const char *vendor,const char *home,co
     }
 
     if (filter_port) fprintf(out,"(allow network-outbound (remote tcp4 \"localhost:%d\"))\n",filter_port);
-    // Drop Seatbelt at ordinary tool exec, as in the Claude launcher.
-    fputs("(allow process-exec (require-not ",out);
-    rule(out,"literal",vendor);
-    fputs(") (with no-sandbox))\n",out);
+    if (model_only) {
+        // Model-only runs must never exec child shells/tools outside Seatbelt (TL-313).
+        fputs("(deny process-exec (require-not ",out);
+        rule(out,"literal",vendor);
+        fputs("))\n",out);
+    } else {
+        // Drop Seatbelt at ordinary tool exec, as in the Claude launcher.
+        fputs("(allow process-exec (require-not ",out);
+        rule(out,"literal",vendor);
+        fputs(") (with no-sandbox))\n",out);
+    }
     fputs("(deny process-exec ",out);
     rule(out,"subpath",RUNTIME);
     rule(out,"subpath",account);
@@ -308,10 +315,10 @@ int main(int argc,char **argv) {
     int terminal=sharing || !strcmp(argv[2],"terminal");
     int resume=!strcmp(argv[2],"resume");
     int acp=resume || !strcmp(argv[2],"logout");
-    int run=!strcmp(argv[2],"run"),credits=!strcmp(argv[2],"credits");
-    int tools=!sharing && (terminal || run || resume);
+    int run=!strcmp(argv[2],"run"),model_only=!strcmp(argv[2],"model-only"),credits=!strcmp(argv[2],"credits");
+    int tools=!sharing && !model_only && (terminal || run || resume);
     int diagnostic=credits || !strcmp(argv[2],"usage");
-    if (!login && !terminal && !acp && !run && !diagnostic) fail("operation");
+    if (!login && !terminal && !acp && !run && !model_only && !diagnostic) fail("operation");
     int count=number(argv[7],MAX_ROOTS),separator=8+count;
     if (separator>=argc || strcmp(argv[separator],"--")) fail("working roots");
     char **args=argv+separator+1;
@@ -321,8 +328,8 @@ int main(int argc,char **argv) {
         if (sharing && (*args || count || strcmp(argv[4],argv[5]))) fail("account sharing requires private workspace");
         terminal_arguments(args);
     }
-    if (diagnostic && (count || strcmp(argv[4],argv[5]))) fail("quota command requires private scratch workspace");
-    int slash_disabled=terminal ? 0 : admit_arguments(!run,args);
+    if ((diagnostic || model_only) && (count || strcmp(argv[4],argv[5]))) fail("operation requires private scratch workspace");
+    int slash_disabled=terminal ? 0 : admit_arguments(!(run || model_only),args);
 
     char image[PATH_MAX],self[PATH_MAX],vendor[PATH_MAX];
     uint32_t size=sizeof(image);
@@ -361,13 +368,13 @@ int main(int argc,char **argv) {
     install_environment(account,scratch,proxy,filter,tools);
     close_inherited_descriptors();
     if (!login && !terminal) write_only_terminal_outputs();
-    if (run || diagnostic) {
+    if (run || model_only || diagnostic) {
         int input=open("/dev/null",O_RDONLY);
         if (input<0 || (input!=STDIN_FILENO && dup2(input,STDIN_FILENO)<0)) fail("headless input closure");
         if (input!=STDIN_FILENO) close(input);
     }
     if (chdir(workspace)) fail("workspace entry");
-    apply_policy(self,vendor,home,aimgr,account,workspace,scratch,argv+8,count,port,filter_port,login,tty_path);
+    apply_policy(self,vendor,home,aimgr,account,workspace,scratch,argv+8,count,port,filter_port,login,model_only,tty_path);
 
     char sharing_log[PATH_MAX+32],sharing_settings[PATH_MAX+128];
     snprintf(sharing_log,sizeof(sharing_log),"--log-file=%s/privacy.log",scratch);
@@ -388,6 +395,12 @@ int main(int argc,char **argv) {
         native_args[native_count++]=TOOL_PERMISSIONS;
         native_args[native_count++]=TOOL_SANDBOX;
         if (run && !slash_disabled) native_args[native_count]="--disable-slash-commands";
+    } else if (model_only && !slash_disabled) {
+        size_t native_count=(size_t)(argc-separator);
+        native_args=calloc(native_count+2,sizeof(*native_args));
+        if (!native_args) fail("native arguments allocation");
+        memcpy(native_args,argv+separator,native_count*sizeof(*native_args));
+        native_args[native_count]="--disable-slash-commands";
     }
     execv(vendor,native_args);
     fail("approved vendor exec");

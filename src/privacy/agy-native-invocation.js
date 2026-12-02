@@ -243,7 +243,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     configKey: "agyWorkingDirectories" }).map(canonicalWorkingPath))];
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
   const workspace = project ?? scratch;
-  const launcherOperation = interactive ? "terminal" : managementSession ? "resume" : operation;
+  const launcherOperation = modelOnly ? "model-only" : interactive ? "terminal" : managementSession ? "resume" : operation;
   const tools = !modelOnly && ["terminal", "run", "resume"].includes(launcherOperation);
   let envFd, closeWatcher, child, route;
   let signedOut = false;
