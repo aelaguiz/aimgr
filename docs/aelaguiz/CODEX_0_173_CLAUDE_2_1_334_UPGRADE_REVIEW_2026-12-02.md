@@ -105,11 +105,11 @@ Tests ran through the branch's `aim` with `AIMGR_CODEX_ARTIFACT_SET` pinned, on 
 | `exec` model turn | Pass | |
 | Read a file, run a shell command, write a file | Pass | |
 | HTTP MCP tool (`aimgr-m5` `aim_machine_info`) | Completed | Completed |
-| Local (stdio) MCP servers | All seven fail: "Operation not permitted" | Same seven fail the same way |
+| Local (stdio) MCP servers from Homebrew (a node test server, mobile-mcp, herdr) | Fail: "Operation not permitted"; answer after `608644e` | Same, before and after |
 | `exec resume` of the tools thread recalls the file marker | Pass | |
 | Interactive TUI in a Herdr pane: launch, reply, `/quit` | Pass | |
 
-Local MCP servers (db, fly, freecad, herdr, mobile-mcp, ps-admin-production, ps-admin-staging) fail in AIM-launched Codex on the M5 today, with the installed `aim` and runtime too, so the upgrade neither causes nor fixes it: [#69](https://github.com/aelaguiz/aimgr/issues/69). Also unchanged between versions: the `reject-gpt54.py` hooks and the i-have-adhd plugin hook show as needing review and do not run in AIM-launched sessions, because their saved approval is keyed to `~/.codex/config.toml` while sessions load the account home's settings view; and both versions warn that four `[features]` keys are ignored and `multi_agent` is deprecated. 0.173's interactive start opens on the new agent command center after Escape.
+Homebrew-installed MCP servers failed in every AIM-launched Codex session on the Mac, on 0.169 as well, because the vendor could not read `/opt/homebrew/bin` or the Cellar files its links point to. `608644e` on main fixes it for both versions ([#69](https://github.com/aelaguiz/aimgr/issues/69)); the inventory's PATH entry records the new grants. In the same runs, ps-admin-staging and ps-admin-production lacked their token variables in the test shell, and fly's OAuth token had expired; neither is a launch problem. Also unchanged between versions: the i-have-adhd plugin's hook shows as changed and needing review, since the plugin updated after it was approved (the legacy `reject-gpt54.py` hooks were removed from all ten machines on December 2 at Amir's word); and both versions warn that four `[features]` keys are ignored and `multi_agent` is deprecated. 0.173's interactive start opens on the new agent command center after Escape.
 
 Receipts: `results-d6a58edc.json`, `results-df825569.json` and per-case output in the session scratch `codex-173/smoke/`.
 
