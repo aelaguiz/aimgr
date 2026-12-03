@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Codex sessions print "settings reload failed: Lock file is already being held" when many run on one machine — #71](https://github.com/aelaguiz/aimgr/issues/71).** Every session reloads on any file change in `~/.codex`; ignoring unrelated files ends the noise.
+
 - **[Codex on the Mac panics when started outside its -C folder if a provider auth table has no cwd — #70](https://github.com/aelaguiz/aimgr/issues/70).** The shared settings fix covers today's `refuseless` provider; a durable launcher or AIM fix keeps a later provider from bringing the panic back.
 
 - **[Give Antigravity the same full access as Claude and Codex](https://github.com/aelaguiz/aimgr/issues/66).** Terminal commands and local MCP servers use the caller's environment and access while Google's executable uses its account's privacy policy.
