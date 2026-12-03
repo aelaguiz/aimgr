@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Codex on the Mac panics when started outside its -C folder if a provider auth table has no cwd — #70](https://github.com/aelaguiz/aimgr/issues/70).** The shared settings fix covers today's `refuseless` provider; a durable launcher or AIM fix keeps a later provider from bringing the panic back.
+
 - **[Give Antigravity the same full access as Claude and Codex](https://github.com/aelaguiz/aimgr/issues/66).** Terminal commands and local MCP servers use the caller's environment and access while Google's executable uses its account's privacy policy.
 
 - **[Measure Antigravity weekly usage per account](https://github.com/aelaguiz/aimgr/issues/63).** A private rolling history supplies a Gemini usage rate to local and fleet JSON status after two hours of same-plan, same-window readings.
