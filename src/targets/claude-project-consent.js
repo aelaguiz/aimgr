@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { writeJsonFileIfChanged } from "../io/json-store.js";
+import { claudeNativeProjectRoot } from "../privacy/claude-session-headers.js";
 
 const MAX_APP_STATE_BYTES = 2 * 1024 * 1024;
 
@@ -40,10 +41,30 @@ function* sourceAppStatePaths(userHomeDir, selectedConfigDir) {
   }
 }
 
-// Only the user's positive decisions for this exact directory cross label
-// boundaries. Never copy project tools, account identity, sessions, or history.
+function collectProjectPaths(cwd) {
+  const candidates = [cwd, claudeNativeProjectRoot(cwd)].filter(Boolean);
+  const paths = new Set();
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    paths.add(resolved);
+    paths.add(resolved.normalize("NFC"));
+    try {
+      const real = fs.realpathSync(resolved);
+      paths.add(real);
+      paths.add(real.normalize("NFC"));
+    } catch {
+      // Keep resolved path when realpath is unavailable.
+    }
+  }
+  return [...paths];
+}
+
+// Only the user's positive decisions for this exact directory (and its git
+// project root, where Claude Code keys projects[...] for subdirectories) cross
+// label boundaries. Never copy project tools, account identity, sessions, or
+// history.
 export function inheritClaudeProjectConsent({ userHomeDir, configDir, cwd }) {
-  const projectPaths = [...new Set([path.resolve(cwd), fs.realpathSync(cwd)])];
+  const projectPaths = collectProjectPaths(cwd);
   const selectedPath = path.join(configDir, ".claude.json");
   const selected = readAppState(selectedPath, { required: true });
   let trusted = false;

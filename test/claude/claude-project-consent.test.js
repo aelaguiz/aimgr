@@ -86,3 +86,40 @@ test("existing project approvals do not read other account homes", (t) => {
   assert.deepEqual(inheritClaudeProjectConsent({ userHomeDir: home, configDir: selected, cwd }),
     { wrote: false, trusted: true, externalImportsApproved: true });
 });
+
+test("subdirectory launch inherits and repairs external-include consent on the git project root (B-606)", () => {
+  const home = mkTempHome();
+  const repo = path.join(fs.realpathSync(home), "psbrain");
+  const seatDir = path.join(repo, "pods", "feature", "watcher");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.mkdirSync(seatDir, { recursive: true });
+  const source = accountConfig(home, "source");
+  const selected = accountConfig(home, "selected");
+  writeJson(path.join(source, ".claude.json"), {
+    projects: {
+      [repo]: {
+        hasTrustDialogAccepted: true,
+        hasClaudeMdExternalIncludesApproved: true,
+        hasClaudeMdExternalIncludesWarningShown: true,
+      },
+    },
+  });
+  writeJson(path.join(selected, ".claude.json"), {
+    oauthAccount: { accountUuid: "selected-account" },
+    projects: {
+      [repo]: {
+        hasTrustDialogAccepted: true,
+        hasClaudeMdExternalIncludesApproved: false,
+        hasClaudeMdExternalIncludesWarningShown: true,
+      },
+    },
+  });
+
+  const result = inheritClaudeProjectConsent({ userHomeDir: home, configDir: selected, cwd: seatDir });
+  assert.deepEqual(result, { wrote: true, trusted: true, externalImportsApproved: true });
+  const target = JSON.parse(fs.readFileSync(path.join(selected, ".claude.json"), "utf8"));
+  assert.equal(target.projects[repo].hasClaudeMdExternalIncludesApproved, true);
+  assert.equal(target.projects[repo].hasClaudeMdExternalIncludesWarningShown, true);
+  assert.equal(target.projects[seatDir].hasClaudeMdExternalIncludesApproved, true);
+  assert.equal(target.projects[seatDir].hasClaudeMdExternalIncludesWarningShown, true);
+});
