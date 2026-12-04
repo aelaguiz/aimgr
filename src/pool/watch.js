@@ -1,7 +1,8 @@
 import { DEFAULT_CODEX_WATCH_ROTATE_BELOW_WEEKLY_REMAINING_PCT, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
+import { clampPercent } from "../core/numbers.js";
 import { resolveCodexWatchThresholdPct } from "../core/watch-options.js";
 import { activateCodexPoolSelection, buildCodexWatchNonfatalWarnings, buildCodexWatchTargetBlockers, getWeeklyRemainingPctFromUsageSnapshot, readCodexCliTargetStatus } from "../targets/codex-cli.js";
-import { isUsageSnapshotHardRateLimited } from "./account-status.js";
+import { isUsageSnapshotExhausted, isUsageSnapshotHardRateLimited } from "./account-status.js";
 import { buildHermesAssignmentsByHome, rebalanceHermesPool } from "./hermes-rebalance.js";
 import { buildHermesHomeBlockers, buildWarningsFromHermesHomeStatus, discoverHermesHomes, readHermesHomeStatus } from "./token-usage.js";
 import { collectCodexPoolStatus, getCodexPoolLabels } from "./ranking.js";
@@ -134,7 +135,10 @@ export async function watchCodexPoolSelectionOnce(
 
   const activeUsage = usageByLabel[currentLabelBefore] ?? null;
   const weeklyRemainingPctBefore = getWeeklyRemainingPctFromUsageSnapshot(activeUsage);
-  if (weeklyRemainingPctBefore === null) {
+  const poolStatus = collectCodexPoolStatus({ state, homeDir, usageByLabel, now: Date.parse(observedAt) });
+  const activeOnCredits = poolStatus.creditLabels.includes(currentLabelBefore);
+  const activeExhausted = isUsageSnapshotExhausted(activeUsage);
+  if (weeklyRemainingPctBefore === null && !activeExhausted) {
     const blockers = [
       buildUsageUnavailableBlocker({
         reason: "active_target_usage_unavailable",
@@ -158,7 +162,8 @@ export async function watchCodexPoolSelectionOnce(
     return { status: "blocked", receipt, wrote: false };
   }
 
-  if (weeklyRemainingPctBefore >= effectiveThresholdPct) {
+  if (activeOnCredits ? poolStatus.eligibleLabels.length === 0
+    : !activeExhausted && weeklyRemainingPctBefore >= effectiveThresholdPct) {
     const receipt = {
       action: "codex_watch",
       status: "noop",
@@ -287,7 +292,10 @@ export async function watchHermesPoolSelectionOnce(
       ineligibleHomeIds.push(home.homeId);
     }
     const activeUsage = usageByLabel[currentLabel] ?? null;
-    const weeklyRemainingPctBefore = getWeeklyRemainingPctFromUsageSnapshot(activeUsage);
+    // Hermes retains its existing allowance-based primary window trigger.
+    const weeklyRemainingPctBefore = activeUsage?.ok === true && activeUsage.windows?.length > 0
+      ? clampPercent(100 - Number(activeUsage.windows[0]?.usedPercent ?? 0))
+      : null;
     if (weeklyRemainingPctBefore === null) {
       const canRotateAwayFromHardFailure =
         eligibleLabels.size > 0

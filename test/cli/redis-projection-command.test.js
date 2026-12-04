@@ -406,11 +406,11 @@ test("redis-configured automatic codex use selects the lowest current weekly usa
       "openai-codex": {
         qa: {
           ok: true,
-          windows: [{ kind: "primary", usedPercent: 0 }, { kind: "secondary", usedPercent: 92 }],
+          windows: [{ label: "5h", usedPercent: 92 }, { label: "Week", usedPercent: 0 }],
         },
         pro2: {
           ok: true,
-          windows: [{ kind: "primary", usedPercent: 2 }, { kind: "secondary", usedPercent: 1 }],
+          windows: [{ label: "Week", usedPercent: 2 }, { label: "5h", usedPercent: 1 }],
         },
       },
     }),
@@ -479,15 +479,16 @@ test("codex watch reads native rotation from its environment without publishing 
     last_refresh: new Date().toISOString(),
   });
 
-  const out = await runCli(["codex", "watch", "--once", "--home", home], {
+  const { stdout: out, exitCode } = await runCliWithExitCode(["codex", "watch", "--once", "--home", home], {
     env: {},
     connectRedisStoreImpl: () => connectRedisStore({ client, keyPrefix: PREFIX }),
     probeUsageSnapshotsByProviderImpl: async () => ({
       "openai-codex": {
-        boss: { ok: true, windows: [{ usedPercent: 1 }] },
+        boss: { ok: true, windows: [{ label: "Week", usedPercent: 1 }] },
       },
     }),
   });
+  assert.equal(exitCode, 0);
   const result = JSON.parse(out);
   assert.equal(result.ok, true);
   assert.equal(Object.hasOwn(result, "reconciliation"), false);
@@ -533,16 +534,19 @@ test("two Redis-configured AIM homes keep separate authorizations when one rotat
     last_refresh: new Date().toISOString(),
   });
 
-  const watchOut = await runCli(["codex", "watch", "--once", "--home", homeA], {
+  const watch = await runCliWithExitCode(["codex", "watch", "--once", "--home", homeA], {
     env: {},
     connectRedisStoreImpl: () => connectRedisStore({ client, keyPrefix: PREFIX }),
     probeUsageSnapshotsByProviderImpl: async () => ({
       "openai-codex": {
-        boss: { ok: true, windows: [{ usedPercent: 1 }] },
+        boss: { ok: true, windows: [{ label: "Week", usedPercent: 1 }] },
       },
     }),
   });
-  assert.equal(Object.hasOwn(JSON.parse(watchOut), "reconciliation"), false);
+  const watchResult = JSON.parse(watch.stdout);
+  assert.equal(watch.exitCode, 0);
+  assert.equal(watchResult.ok, true);
+  assert.equal(Object.hasOwn(watchResult, "reconciliation"), false);
 
   await runCli(["codex", "use", "boss", "--home", homeB], {
     env: {},
@@ -567,7 +571,7 @@ test("redis-configured pi use and hermes auth write read shared Redis credential
     connectRedisStoreImpl: () => connectRedisStore({ client, keyPrefix: PREFIX }),
     probeUsageSnapshotsByProviderImpl: async () => ({
       "openai-codex": {
-        boss: { ok: true, windows: [{ usedPercent: 1 }] },
+        boss: { ok: true, windows: [{ label: "Week", usedPercent: 1 }] },
       },
     }),
   });

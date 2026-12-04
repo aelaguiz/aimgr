@@ -20,7 +20,7 @@ function entry(provider, planKey, usedPercent, resetInHours, sessionResetInHours
 test("plan weights measure weekly capacity in weeks of the provider's biggest plan", () => {
   assert.deepEqual(PLAN_WEEK_WEIGHTS, {
     claude: { max_20x: 1, team: 0.46 },
-    codex: { promax: 1, pro: 0.46 },
+    codex: { promax: 1, pro: 0.46, team: 0.09 },
   });
 });
 

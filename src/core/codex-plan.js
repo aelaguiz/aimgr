@@ -6,6 +6,6 @@ const CODEX_PLANS = new Set([
 ]);
 
 export function normalizeCodexPlan(value) {
-  const match = typeof value === "string" ? value.trim().toLowerCase().match(/^([a-z0-9_]+)(?: \(\$[0-9.]+\))?$/) : null;
-  return match && CODEX_PLANS.has(match[1]) ? match[1] : null;
+  const plan = typeof value === "string" ? value.trim().toLowerCase() : null;
+  return CODEX_PLANS.has(plan) ? plan : null;
 }

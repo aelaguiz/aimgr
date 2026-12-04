@@ -2,14 +2,17 @@ import { normalizeBrowserBindingMode, normalizeInteractiveOAuthMode } from "../b
 import { BROWSER_MODE_AGENT_BROWSER, BROWSER_MODE_AIM_PROFILE, BROWSER_MODE_CHROME_PROFILE, OPENAI_CODEX_PROVIDER, REAUTH_MODE_BROWSER_MANAGED, REAUTH_MODE_MANUAL_CALLBACK, REAUTH_MODE_NATIVE_CLAUDE } from "../core/constants.js";
 import { normalizeLabel } from "../core/normalize.js";
 import { formatDurationRough, parseExpiresAtToMs } from "../core/time.js";
+import { findCodexSessionWindow, findCodexWeekWindow } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_GRANT_STATE_TEXT, AGY_STATUS_STALE_MS } from "./agy-view.js";
 
-// Measured from fleet transcripts: Claude 2026-11-24, Codex 2026-11-25.
+// Measured from fleet transcripts: Claude 2026-11-24, Codex promax/pro 2026-11-25,
+// Codex team 2026-12-04 (M5 rollout 01a24281: 66,001 weighted tok/% across 7% week
+// vs 1,701 Dec 3-4 fleet promax sessions at 735,383 weighted tok/% -> 0.090).
 // psbrain: pods/executive/cfo/work/2026-11-25-aim-pool-capacity-view/
 export const PLAN_WEEK_WEIGHTS = Object.freeze({
   claude: Object.freeze({ max_20x: 1, team: 0.46 }),
-  codex: Object.freeze({ promax: 1, pro: 0.46 }),
+  codex: Object.freeze({ promax: 1, pro: 0.46, team: 0.09 }),
 });
 
 const HOUR_MS = 3_600_000;
@@ -50,10 +53,14 @@ export function formatStatusAccountExpiryCell(expiresIn) {
   return raw;
 }
 
-export function readStatusAccountUsedPercent(usage, index) {
-  if (!usage || usage.ok !== true) return null;
+function statusWindow(usage, selector) {
+  if (usage?.ok !== true) return null;
   const windows = Array.isArray(usage.windows) ? usage.windows : [];
-  const usedPercent = Number(windows[index]?.usedPercent);
+  return typeof selector === "function" ? selector(windows) : windows[selector];
+}
+
+export function readStatusAccountUsedPercent(usage, selector) {
+  const usedPercent = Number(statusWindow(usage, selector)?.usedPercent);
   return Number.isFinite(usedPercent) ? usedPercent : null;
 }
 
@@ -78,10 +85,9 @@ export function formatStatusDeltaMsCell(deltaMs) {
   return `${deltaHours.toFixed(1)}h`;
 }
 
-export function readStatusAccountResetDeltaMs(usage, index, now = Date.now()) {
-  if (!usage || usage.ok !== true) return null;
-  const windows = Array.isArray(usage.windows) ? usage.windows : [];
-  const resetAt = windows[index]?.resetAt;
+export function readStatusAccountResetDeltaMs(usage, selector, now = Date.now()) {
+  const resetAt = statusWindow(usage, selector)?.resetAt;
+  if (resetAt == null) return null;
   const ms = typeof resetAt === "number" ? resetAt : Number(resetAt);
   if (!Number.isFinite(ms)) return null;
   return ms - now;
@@ -110,12 +116,12 @@ export function averageStatusNumbers(values, weights) {
   return totalWeight > 0 ? total / totalWeight : null;
 }
 
-export function buildStatusPoolAccountTableRow(accounts, entries, summary, now, { codex = false } = {}) {
+export function buildStatusPoolAccountTableRow(accounts, entries, summary, now) {
   const averageExpiryDeltaMs = averageStatusNumbers(
     accounts.map((account) => readStatusAccountExpiryDeltaMs(account?.credentials, now)),
   );
   const sessionUsedPercent = averageStatusNumbers(
-    entries.map((entry) => entry.session?.usedPercent),
+    entries.map((entry) => entry.countsTowardPool === false ? null : entry.session?.usedPercent),
     entries.map((entry) => entry.weight),
   );
 
@@ -126,7 +132,8 @@ export function buildStatusPoolAccountTableRow(accounts, entries, summary, now, 
     "--",
     "--",
     Number.isFinite(averageExpiryDeltaMs) ? formatDurationRough(averageExpiryDeltaMs) : "--",
-    ...(codex ? [] : [Number.isFinite(sessionUsedPercent) ? `${Math.round(sessionUsedPercent)}%` : "--", "--"]),
+    Number.isFinite(sessionUsedPercent) ? `${Math.round(sessionUsedPercent)}%` : "--",
+    "--",
     summary.measured > 0 ? `${Math.round(100 * summary.used / summary.capacity)}%` : "--",
     formatStatusDeltaMsCell(summary.halfBackMs),
     "--",
@@ -149,7 +156,8 @@ export function summarizePoolCapacity(entries, now) {
   const unknownPlans = new Set();
   const resets = [];
 
-  for (const { weight, planKey, knownPlan, week, session, observedAtMs } of entries) {
+  for (const { weight, planKey, knownPlan, week, session, observedAtMs, countsTowardPool } of entries) {
+    if (countsTowardPool === false) continue;
     if (!knownPlan && planKey) unknownPlans.add(planKey);
     if (!Number.isFinite(week?.usedPercent)) continue;
     measured += 1;
@@ -253,7 +261,7 @@ export function buildStatusPool(entries, accountRows, now, { unit, weightNote, c
 }
 
 export function formatPoolCapacityLines(summary, {
-  unit = summary.unit, weightNote, excluded, unknownPlans = summary.unknownPlans, now,
+  unit = summary.unit, weightNote, excluded, excludedAccountCount = 0, unknownPlans = summary.unknownPlans, now,
 }) {
   if (summary.measured === 0) return ["Pool: no weekly usage readings"];
   const units = (count) => count.toFixed(1);
@@ -281,7 +289,7 @@ export function formatPoolCapacityLines(summary, {
   if (summary.stale > 0) {
     lines.push(`Readings: ${summary.stale} of ${summary.measured} are over an hour old (oldest ${formatStatusDeltaMsCell(summary.oldestAgeMs)}), so the pool is at least this used; aim cluster status reads every machine.`);
   }
-  const unmeasured = summary.accounts - summary.measured;
+  const unmeasured = summary.accounts - summary.measured - excludedAccountCount;
   const notCounted = [
     unmeasured > 0 && `${unmeasured} ${unmeasured === 1 ? "account" : "accounts"} without a reading`,
     excluded,
@@ -308,7 +316,8 @@ export function buildStatusAccountFlags(account) {
   if (account?.usage?.ok === true) {
     const windows = Array.isArray(account.usage.windows) ? account.usage.windows : [];
     if (account?.provider === OPENAI_CODEX_PROVIDER) {
-      if (Number(windows[0]?.usedPercent) >= 100) {
+      if (Number(findCodexSessionWindow(windows)?.usedPercent) >= 100) flags.push("5h_full");
+      if (Number(findCodexWeekWindow(windows)?.usedPercent) >= 100) {
         flags.push("week_full");
       }
     } else {
@@ -322,6 +331,54 @@ export function buildStatusAccountFlags(account) {
   }
 
   return flags.length > 0 ? flags.join(",") : "-";
+}
+
+export function formatCodexStatus(status) {
+  return status === "credits" ? "on credits" : status;
+}
+
+export function isCodexSignedIn(status) {
+  return status === "ready" || status === "credits" || status === "limited";
+}
+
+// Keep the timestamp of hidden observations too. A later visible balance
+// cannot establish a rate across a reading whose login did not show it.
+export function readCodexCreditBalance(usage, observedAtMs = usage?.observedAtMs ?? usage?.usageObservedAtMs) {
+  if (!Number.isFinite(observedAtMs) || observedAtMs <= 0) return null;
+  const balance = usage?.credits?.balanceVisible === true ? usage.credits.balance : null;
+  return { observedAtMs, balance: Number.isFinite(balance) ? balance : null };
+}
+
+export function previousCodexCreditBalance(current, candidates) {
+  if (!current) return null;
+  return candidates.reduce((best, reading) => (
+    Number.isFinite(reading?.observedAtMs) && reading.observedAtMs > 0
+      && reading.observedAtMs < current.observedAtMs
+      && (!best || reading.observedAtMs > best.observedAtMs)
+      ? { observedAtMs: reading.observedAtMs, balance: Number.isFinite(reading.balance) ? reading.balance : null }
+      : best
+  ), null);
+}
+
+export function withCodexCreditSpend(account) {
+  const { usage, money, previousCreditBalance } = account;
+  const latest = readCodexCreditBalance(usage);
+  const previous = previousCodexCreditBalance(latest, [previousCreditBalance]);
+  if (money?.kind !== "workspace_credits" || !Number.isFinite(latest?.balance)
+      || !Number.isFinite(previous?.balance) || latest.balance >= previous.balance) return money;
+  const hours = (latest.observedAtMs - previous.observedAtMs) / HOUR_MS;
+  const spendPerDay = (previous.balance - latest.balance) * 24 / hours;
+  return Number.isFinite(spendPerDay) ? {
+    ...money, credits: { ...money.credits, spendPerDay, spendObservedHours: hours },
+  } : money;
+}
+
+export function formatCodexCreditsLine({ usage, money }) {
+  const line = money?.credits?.line ?? (usage?.ok || usage?.observedAtMs > 0 ? "credits not reported" : null);
+  const { spendPerDay, spendObservedHours } = money?.credits ?? {};
+  return line && Number.isFinite(spendPerDay) && Number.isFinite(spendObservedHours)
+    ? `${line} · $${spendPerDay.toFixed(2)}/day over ${Number(spendObservedHours.toFixed(1))}h`
+    : line;
 }
 
 export function formatStatusTable(rows) {
@@ -485,10 +542,10 @@ export function resolveCurrentConfiguredCodexLabel(view) {
 
 export function renderCurrentCodexUsageText(view, { now = view?.nowMs ?? Date.now() } = {}) {
   const label = resolveCurrentConfiguredCodexLabel(view) || "none";
-  const account = Array.isArray(view.accounts) ? view.accounts.find((entry) => entry?.label === label) ?? null : null;
+  const account = Array.isArray(view.accounts) ? view.accounts.find((entry) => entry?.label === label && entry.provider === OPENAI_CODEX_PROVIDER) ?? null : null;
   return (
     `label=${label}` +
-    `  wk_used=${formatStatusAccountUsedCell(account?.usage, 0)}` +
-    `  wk_in=${formatStatusAccountResetCell(account?.usage, 0, now)}\n`
+    `  wk_used=${formatStatusAccountUsedCell(account?.usage, findCodexWeekWindow)}` +
+    `  wk_in=${formatStatusAccountResetCell(account?.usage, findCodexWeekWindow, now)}\n`
   );
 }

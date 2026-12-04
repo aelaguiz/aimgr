@@ -105,6 +105,34 @@ test("Redis history appends readings ten minutes apart, trims at 25 hours, and s
   assert.equal(await client.get(key), null);
 });
 
+test("Codex Team starts a new weekly history and an account on credits contributes no pace or reset", async () => {
+  const client = new FakeRedisClient({ nowMs: NOW });
+  const store = await connectRedisStore({ client, keyPrefix: "aimgr:pace-test" });
+  const label = "cratejoy";
+  const oldKey = store.keys.poolUsage({ pool: "codex", label });
+  const weekKey = store.keys.poolUsage({ pool: "codex-team-week", label });
+  const oldHistory = [reading(4, 90, NOW + HOUR), reading(3, 20, NOW + 2 * HOUR)];
+  await client.set(oldKey, JSON.stringify(oldHistory));
+  const team = { label, plan: "team", weight: 1, ...reading(2, 20) };
+  const pool = { left: 0.8, accountRows: [team] };
+  await recordStatusPoolPace(store, { codex: pool }, NOW);
+  assert.equal(pool.pace, null);
+  assert.deepEqual(JSON.parse(await client.get(weekKey)), [reading(2, 20)]);
+  assert.deepEqual(JSON.parse(await client.get(oldKey)), oldHistory);
+
+  Object.assign(team, { ...reading(0, 100), countsTowardPool: false });
+  await recordStatusPoolPace(store, { codex: pool }, NOW);
+  assert.equal(pool.pace, null);
+  assert.deepEqual(JSON.parse(await client.get(weekKey)), [reading(2, 20)]);
+  assert.deepEqual(JSON.parse(await client.get(oldKey)), oldHistory);
+
+  pool.accountRows.push({ label: "pro", weight: 1, weekUsedPercent: 0 });
+  const pace = computePoolPace(pool, new Map([
+    [label, [100, NOW - 24 * HOUR]], ["pro", [50, NOW - 12 * HOUR]],
+  ]), NOW);
+  assert.deepEqual(pace, { used: 0.5, hours: 12, perDay: 1, lastsUntilMs: NOW + 0.8 * DAY });
+});
+
 test("Redis calculates fractional usage from the latest retained baseline and valid weekly pairs", async () => {
   const client = new FakeRedisClient({ nowMs: NOW });
   const store = await connectRedisStore({ client, keyPrefix: "aimgr:pace-math" });

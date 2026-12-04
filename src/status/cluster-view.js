@@ -1,24 +1,32 @@
 import { weeklyWindow } from "./agy-pace.js";
-import { OPENAI_CODEX_PROVIDER } from "../core/constants.js";
+import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
+import { normalizeCodexPlan } from "../core/codex-plan.js";
+import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, resolveAccountMoney } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_STATUS_STALE_MS, parseAgyStatusReport } from "./agy-view.js";
 import { buildClaudeStatusAccountTable, describeClaudeOperatorState, formatClaudePlan, usageColumns } from "./claude-redis-view.js";
 import { buildStatusAccountTable } from "./render.js";
+import { projectUsage } from "./redis-view.js";
 import {
-  PLAN_WEEK_WEIGHTS,
   agyUsageColumns,
   buildStatusAccountFlags,
   formatAgyAvailability,
+  formatCodexCreditsLine,
+  formatCodexStatus,
   formatPoolCapacityLines,
   formatStatusAccountResetCell,
   formatStatusAccountUsedCell,
   formatStatusDeltaMsCell,
   formatStatusTable,
+  isCodexSignedIn,
+  previousCodexCreditBalance,
+  readCodexCreditBalance,
   summarizePoolCapacity,
+  withCodexCreditSpend,
 } from "./table.js";
 
 // One table per provider for the whole cluster: a row per account, its usage
-// (an account-wide fact, read from the freshest machine that has it signed in),
+// (an account-wide fact, read from the freshest observation on any machine),
 // and one "machines" cell naming only the exceptions, so the table stays one
 // screen wide however many machines join. A short grid above the tables gives
 // each machine's own login counts and remaining weekly capacity.
@@ -39,8 +47,8 @@ function claudeCell(status) {
   return "?";
 }
 
-function codexCell(status) {
-  if (status === "ready") return "✓";
+function codexCell({ account, status }) {
+  if (isCodexSignedIn(status) || account.credentials?.status === "ok") return "✓";
   if (status === "blocked") return "-";
   if (status === "reauth") return "!";
   return "?";
@@ -195,53 +203,81 @@ function codexRows(machines) {
       account,
       status: typeof account?.operator?.status === "string" ? account.operator.status : "unknown",
     }));
-    const ready = entries.filter((entry) => entry.status === "ready");
-    const best = freshest(ready, (account) => account?.usage) ?? entries[0];
-    const status = ready.length > 0 ? "ready"
+    const signedIn = entries.filter((entry) => isCodexSignedIn(entry.status));
+    const readings = entries.filter(({ account }) => hasCodexUsageObservation(account.usage));
+    const best = freshest(readings, (account) => account.usage) ?? signedIn[0] ?? entries[0];
+    const usage = projectUsage({
+      ...best.account.usage,
+      observedAtMs: observedAt(best.account.usage, best.account),
+    }, OPENAI_CODEX_PROVIDER);
+    const account = {
+      label,
+      provider: OPENAI_CODEX_PROVIDER,
+      plan: normalizeCodexPlan(best.account.plan),
+      usage,
+    };
+    const latest = readCodexCreditBalance(usage);
+    const previousCreditBalance = previousCodexCreditBalance(latest, readings.flatMap(({ account }) => [
+      readCodexCreditBalance(account.usage, observedAt(account.usage, account)),
+      account.previousCreditBalance,
+    ]));
+    const money = resolveAccountMoney(account, usage);
+    account.money = withCodexCreditSpend({ usage, money, previousCreditBalance });
+    const state = money.state;
+    const readyStatus = state === "credits" || state === "limited" ? state : "ready";
+    const status = signedIn.length > 0 ? readyStatus
       : entries.some((entry) => entry.status === "reauth") ? "reauth"
         : entries.find((entry) => entry.status !== "blocked")?.status ?? "blocked";
+    account.operator = { status };
     const cells = Object.fromEntries(machines.map((machine) => [
       machine.name,
-      machine.error ? NO_ANSWER : byMachine.has(machine.name) ? codexCell(entries.find((entry) => entry.machine === machine.name).status) : "-",
+      machine.error ? NO_ANSWER : byMachine.has(machine.name) ? codexCell(entries.find((entry) => entry.machine === machine.name)) : "-",
     ]));
-    return { label, status, on: ready.length, account: best.account, cells };
-  }).filter((row) => row.status !== "blocked");
+    const operators = Object.fromEntries(entries.map(({ machine, account, status }) => [
+      machine, { status, eligible: account.operator?.eligible === true, lock: account.lock?.status ?? "unknown" },
+    ]));
+    return { label, status, on: Object.values(cells).filter((cell) => cell === "✓").length, account, cells, operators };
+  });
 }
 
-function renderCodex(machines, { rows, entries }, answered, nowMs) {
-  const pool = summarizePoolCapacity(entries, nowMs);
+function renderCodex(machines, { rows, pool, poolOptions }, answered, nowMs) {
   const table = [
-    ["account", "st", "on", "plan", "wk_used", "wk_in", "flags", "machines"],
+    ["account", "st", "on", "plan", "5h_used", "5h_in", "wk_used", "wk_in", "flags", "machines"],
     ...rows.map((row) => [
       row.label,
-      row.status,
+      formatCodexStatus(row.status),
       `${row.on}/${answered}`,
-      row.status === "ready" ? row.account?.plan || "--" : "--",
-      row.status === "ready" ? formatStatusAccountUsedCell(row.account?.usage, 0) : "--",
-      row.status === "ready" ? formatStatusAccountResetCell(row.account?.usage, 0, nowMs) : "--",
-      row.status === "ready" ? buildStatusAccountFlags(row.account) : "-",
+      row.account.plan || "--",
+      formatStatusAccountUsedCell(row.account.usage, findCodexSessionWindow),
+      formatStatusAccountResetCell(row.account.usage, findCodexSessionWindow, nowMs),
+      formatStatusAccountUsedCell(row.account.usage, findCodexWeekWindow),
+      formatStatusAccountResetCell(row.account.usage, findCodexWeekWindow, nowMs),
+      [buildStatusAccountFlags(row.account),
+        ...(!isCodexSignedIn(row.status) && row.account.money.state === "credits" ? ["last reading on credits"] : []),
+        ...(!isCodexSignedIn(row.status) && row.account.money.state === "limited" ? ["last reading at a limit"] : []),
+        ...(!row.account.money.credits && (row.account.usage.ok || row.account.usage.observedAtMs > 0)
+          ? ["credits not reported"] : []),
+      ].join(" "),
       machinesCell(row, machines),
     ]),
   ];
   if (rows.length > 0) {
     const week = pool.measured > 0 ? `${Math.round(100 * pool.used / pool.capacity)}%` : "--";
-    table.push(["pool", "--", "--", "--", week, formatStatusDeltaMsCell(pool.halfBackMs), "--", ""]);
+    table.push(["pool", "--", "--", "--", "--", "--", week, formatStatusDeltaMsCell(pool.halfBackMs), "--", ""]);
   }
-  const ready = rows.filter((row) => row.status === "ready");
-  const credits = ready.map((row) => row.account.usage?.resetCreditsAvailable)
+  const resetCredits = rows.filter((row) => row.on > 0).map((row) => row.account.usage.resetCreditsAvailable)
     .filter((count) => Number.isInteger(count) && count >= 0);
-  const withCredits = credits.filter((count) => count > 0).length;
+  const withResetCredits = resetCredits.filter((count) => count > 0).length;
+  const { ready, limited, credits } = pool.counts;
   return [
-    `CODEX: ${rows.length} accounts · ${ready.length} ready · ${rows.length - ready.length} not signed in anywhere`,
+    `CODEX: ${rows.length} accounts · ${ready} ready · ${credits} on credits · ${limited} at a limit · ${rows.filter((row) => row.on === 0).length} not signed in anywhere`,
     coverageLine(rows, answered),
     ...formatStatusTable(table),
-    ...formatPoolCapacityLines(pool, {
-      unit: "Pro Max weeks",
-      weightNote: entries.some((entry) => entry.planKey === "pro") ? "a pro account counts 0.46" : "",
-    }),
-    ...(credits.length > 0 ? [
-      `Reset credits unused: ${credits.reduce((sum, count) => sum + count, 0)} on ${withCredits} ${withCredits === 1 ? "account" : "accounts"}`,
+    ...formatPoolCapacityLines(pool, poolOptions),
+    ...(resetCredits.length > 0 ? [
+      `Reset credits unused: ${resetCredits.reduce((sum, count) => sum + count, 0)} on ${withResetCredits} ${withResetCredits === 1 ? "account" : "accounts"}`,
     ] : []),
+    ...rows.flatMap(({ account }) => account.money.credits ? [`${account.label}: ${formatCodexCreditsLine(account)}`] : []),
   ];
 }
 
@@ -295,18 +331,26 @@ function agyMachineConnection({ name, agy }, byMachine) {
 // the one to show or act on (see buildStatusPool). `readings` marks it.
 export function buildClusterPools(machines, { nowMs = Date.now() } = {}) {
   const claudeAccounts = claudeRows(machines, nowMs).map((row) => row.account);
-  const codexAccounts = codexRows(machines).map((row) => (
-    row.status === "ready" ? row.account : { ...row.account, plan: null, usage: null }
-  ));
+  const codex = codexRows(machines);
+  const claudePool = buildClaudeStatusAccountTable({ accounts: claudeAccounts, checkedAtMs: nowMs }).pool;
+  claudePool.accountRows.forEach((row, index) => {
+    row.money = resolveAccountMoney({ provider: ANTHROPIC_PROVIDER }, claudeAccounts[index].usage);
+  });
+  const codexPool = buildStatusAccountTable(codex.map(({ account }) => account), nowMs, { codex: true }).pool;
+  codexPool.accountRows.forEach((row, index) => {
+    row.usage = codex[index].account.usage;
+    row.machines = codex[index].operators;
+  });
   const everyMachine = (pool) => ({ ...pool, readings: "every machine" });
   const reportingAgy = parseAgyMachines(machines).filter((machine) => !machine.error && machine.agy);
   return {
-    claude: everyMachine(buildClaudeStatusAccountTable({ accounts: claudeAccounts, checkedAtMs: nowMs }).pool),
-    codex: everyMachine(buildStatusAccountTable(codexAccounts, nowMs, { codex: true }).pool),
+    claude: everyMachine(claudePool),
+    codex: everyMachine(codexPool),
     agy: everyMachine({
       accountRows: agyRows(reportingAgy).map(({ label, byMachine, observation }) => ({
         label,
         observation,
+        money: resolveAccountMoney(null, null),
         machines: Object.fromEntries(reportingAgy.map((machine) => (
           [machine.name, agyMachineConnection(machine, byMachine)]
         ))),
@@ -371,23 +415,11 @@ export function renderClusterStatusText(reports, { nowMs = Date.now() } = {}) {
   const claudeUnavailable = answered.filter((machine) => !machine.claude);
   const reportingAgy = answered.filter((machine) => machine.agy);
   const claude = claudeRows(claudeMachines, nowMs);
-  const codex = codexRows(machines);
+  const codex = codexRows(machines).filter(({ account, status }) =>
+    status !== "blocked" || account.money.credits || account.money.state === "limited");
   const columns = usageColumns(claude.map((row) => row.account), nowMs);
-  const codexEntries = codex.map(({ status, account }) => {
-    const usage = status === "ready" ? account.usage : null;
-    const planKey = status === "ready" ? account.plan?.split(" ")[0] : null;
-    const knownPlan = Object.hasOwn(PLAN_WEEK_WEIGHTS.codex, planKey);
-    return {
-      weight: knownPlan ? PLAN_WEEK_WEIGHTS.codex[planKey] : 1,
-      planKey,
-      knownPlan,
-      week: usage?.ok === true ? usage.windows?.[0] ?? null : null,
-      session: null,
-      observedAtMs: observedAt(usage, account),
-    };
-  });
   const claudePool = { rows: claude, entries: columns.entries };
-  const codexPool = { rows: codex, entries: codexEntries };
+  const codexPool = { rows: codex, ...buildStatusAccountTable(codex.map(({ account }) => account), nowMs, { codex: true }) };
   const lines = [
     `AIM CLUSTER: ${answered.length} of ${machines.length} machines answered`
       + (failed.length ? ` · ${failed.map((machine) => `${machine.name}: ${machine.error}`).join(" · ")}` : ""),

@@ -10,6 +10,7 @@ import { resolveHermesHomePath, resolveHermesProfilesRoot, resolveHermesStateDbP
 import { resolveSqlite3Command } from "../io/process.js";
 import { resolveOpenclawSessionsStorePath } from "../openclaw/stores.js";
 import { clampPercent } from "../core/numbers.js";
+import { findCodexWeekWindow } from "./money.js";
 import { getCodexUsagePercents } from "./usage.js";
 import { getHermesFleetDemandState } from "../state/accounts.js";
 import { normalizeDemandWeight, parseTimestampLikeToMs, roundDemandWeight } from "../state/demand.js";
@@ -19,10 +20,12 @@ import { doesHermesPoolMatchCodexCredential, doesHermesReadbackMatchCodexCredent
 export function buildLabelCapacityInfo(snapshot) {
   const { primaryUsedPct, secondaryUsedPct } = getCodexUsagePercents(snapshot);
   const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
+  const week = snapshot?.ok === true && (!snapshot.provider || snapshot.provider === OPENAI_CODEX_PROVIDER)
+    ? findCodexWeekWindow(windows) : null;
   const secondaryRemainingPct = windows.length > 1 ? clampPercent(100 - secondaryUsedPct) : clampPercent(100 - primaryUsedPct);
   const primaryRemainingPct = clampPercent(100 - primaryUsedPct);
-  const planningUsedPct = windows.length > 1 ? secondaryUsedPct : primaryUsedPct;
-  const planningRemainingPct = windows.length > 1 ? secondaryRemainingPct : primaryRemainingPct;
+  const planningUsedPct = week ? clampPercent(week.usedPercent) : windows.length > 1 ? secondaryUsedPct : primaryUsedPct;
+  const planningRemainingPct = clampPercent(100 - planningUsedPct);
   const bottleneckUsedPct = Math.max(primaryUsedPct, windows.length > 1 ? secondaryUsedPct : primaryUsedPct);
   return {
     primaryUsedPct,

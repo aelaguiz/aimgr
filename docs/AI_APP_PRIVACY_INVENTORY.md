@@ -242,6 +242,13 @@ Native ordinary requests carry `session-id` and `thread-id` headers; request `cl
 
 AIM `resume-fresh` copies retained history into fresh thread/session identifiers and rewrites known turn/item/call/response/window/goal/lineage identifiers. Source copier drops reasoning items by default but retains compaction blobs to retain memory; the retained server-minted opaque compaction contents are a plausible content-level linkage channel, not a demonstrated decrypted identifier. The old September audit includes superseded initial refusal behavior; current code explicitly accepts parent threads that previously spawned children and retains compaction by default. Same-account resume preserves continuity. Explicit manual same-thread cross-account resume remains available with a warning and directly exposes the same thread IDs across accounts; it must not become an automatic fallback. [AIM current copier](https://github.com/aelaguiz/aimgr/blob/7c4eccb9a00ad62a3119f35ec9531091aed97f9e/src/targets/codex-thread-copy.js), [historical intent and correction](https://github.com/aelaguiz/aimgr/blob/7c4eccb9a00ad62a3119f35ec9531091aed97f9e/docs/CODEX_CR_INTENT_VS_BUILT_2026-09-18.md).
 
+`resume-fresh --archive-source` sends the source thread ID only under the
+`creator_account_id` recorded in its rollout, using that account's local grant
+and private Codex home. It does not use the new account or the last active
+account as a fallback. If the rollout has no creator or the creator has no
+usable local grant, AIM skips the archive. Local tests check the account and
+thread ID passed to native launch admission.
+
 #### Attestation supplied by an external app-server client
 
 Official 0.166 can ask a connected client advertising `requestAttestation` for `attestation/generate`, with a 100 ms timeout. The client supplies an opaque token; app-server wraps it with version/status and core can forward it as `x-oai-attestation` on supported provider requests, including ChatGPT auth. This is a just-in-time request pathway, separate from remote-control device-key enrollment. The inspected Rust code does not establish a native hardware fingerprint generator: the external client's token contents, provenance and effective lifetime remain unverified here. Neither a fresh `CODEX_HOME` nor telemetry opt-out explains that external token. [App-server producer](https://github.com/openai/codex/blob/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856/codex-rs/app-server/src/attestation.rs), [request forwarding](https://github.com/openai/codex/blob/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856/codex-rs/core/src/client.rs).

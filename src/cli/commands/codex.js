@@ -16,13 +16,13 @@ import { resolveBlobPolicy } from "../../targets/codex-thread-copy.js";
 import { loadCodexRuntime } from "../../coordination/codex-runtime.js";
 import { ensureCodexAccountMetadata } from "../../coordination/codex-metadata.js";
 import { loginCodexManually } from "../../credentials/codex-manual-login.js";
-import { saveLocalCodexLogin, logoutLocalCodexCredential } from "../../credentials/codex-local.js";
+import { maintainLocalCodexCredential, saveLocalCodexLogin, logoutLocalCodexCredential } from "../../credentials/codex-local.js";
 import { createManualCallbackStdioProtocol, readNonEmptyLineFromStdin, parseManualCallbackStdioInput, writeJsonLine } from "../manual-callback-stdio.js";
 import { OPENAI_CODEX_PROVIDER } from "../../core/constants.js";
 import { readCodexEnvironment } from "../../privacy/codex-environment.js";
 import { codexArguments } from "../../privacy/codex-arguments.js";
 import { resolveCodexModelArgs } from "../../core/codex-models.js";
-import { codexSharedHome } from "../../privacy/codex-account-state.js";
+import { codexSharedHome, prepareCodexAccountState } from "../../privacy/codex-account-state.js";
 import { assertCodexMaintenanceClear } from "../../privacy/codex-maintenance.js";
 import { inspectCodexPrivacyStatus, formatCodexPrivacyStatus } from "../../privacy/codex-status.js";
 import {
@@ -37,7 +37,7 @@ import {
 } from "../../targets/codex-thread-copy.js";
 import { isCodexSessionId, listSpawnedSubagentIds, readMostRecentThreadIdForCwd } from "../../targets/codex-rollout.js";
 
-async function activateCodexForContext(context) {
+async function activateCodexForContext(context, { reuseCurrentLabel = false } = {}) {
   const { positional, homeDir, env, probeUsageSnapshotsByProviderImpl, activateCodexPoolSelectionImpl, connectRedisStoreImpl } = context;
   const lockPath = path.join(resolveAimgrStateDir({ homeDir }), "codex-selection.lock");
   fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
@@ -62,9 +62,10 @@ async function activateCodexForContext(context) {
             homeDir,
             env,
             probeUsageSnapshotsByProviderImpl,
-            // A new scheduled thread may reuse the eligible current account.
-            // Manual use/run retain their explicit account-rotation behavior.
+            // A routine may keep its current account. A new run prefers an
+            // alternate in the selected tier but can use the lone current one.
             avoidCurrentLabel: subcmd !== "__routine-use",
+            reuseCurrentLabel,
             selectLeastUsed: true,
           });
       writeRedisLocalStateFromView({ homeDir, state: runtime.state, localState: runtime.localState });
@@ -128,7 +129,11 @@ async function handleRedisCodexRun(context) {
     afterDoubleDash: context.opts.afterDoubleDash,
     homeDir: context.homeDir,
   });
-  const result = await activateCodexForContext(context);
+  const parsed = codexArguments(args);
+  const threadAction = parsed.execSubcommand ?? parsed.command;
+  const result = await activateCodexForContext(context, {
+    reuseCurrentLabel: !["resume", "fork"].includes(threadAction),
+  });
   if (result.activated.status === "blocked") {
     stdout.write(`${JSON.stringify(sanitizeForStatus({ ok: false, ...result }), null, 2)}\n`);
     setExitCode(1);
@@ -141,7 +146,6 @@ async function handleRedisCodexRun(context) {
   if (stdout.isTTY) {
     stdout.write(`[aim] Codex account: ${label}${previousLabel ? ` (previous: ${previousLabel})` : ""}\n`);
   }
-  const parsed = codexArguments(args);
   const resuming = parsed.command === "resume" || (["exec", "e"].includes(parsed.command) && parsed.execSubcommand === "resume");
   const resumedThread = parsed.positionals[parsed.command === "resume" ? 0 : 1];
   if (resuming && !parsed.inspection) {
@@ -318,7 +322,8 @@ async function handleRedisCodexResumeFresh(context) {
     randomBytesImpl,
     nowMs = Date.now(),
   } = context;
-  const codexHome = codexSharedHome({ homeDir, env, environment: (context.readCodexEnvironmentImpl ?? readCodexEnvironment)() });
+  const environment = (context.readCodexEnvironmentImpl ?? readCodexEnvironment)();
+  const codexHome = codexSharedHome({ homeDir, env, environment });
   const lastRequested = Boolean(opts.codexResumeFreshLast);
   const dryRun = Boolean(opts.codexResumeFreshDryRun);
   const archiveSource = Boolean(opts.codexResumeFreshArchiveSource);
@@ -488,14 +493,30 @@ async function handleRedisCodexResumeFresh(context) {
     args,
   }));
   if (archiveSource) {
-    try {
-      const archived = await runCodexInteractiveImpl({ homeDir, cwd: process.cwd(),
-        env: freshLaunchEnv, prepared: activation.activated.prepared, args: ["archive", plan.sourceId] });
-      if (archived?.code !== 0 && stdout.isTTY) {
-        stdout.write(`[aim] could not archive source thread ${plan.sourceId}\n`);
+    // Shared history and the selected account do not establish who owns this
+    // thread. Only use the creator recorded by native Codex in the source.
+    const accountId = plan.meta.raw.creator_account_id;
+    const warning = `[aim] could not archive source thread ${plan.sourceId}`;
+    if (typeof accountId !== "string" || !accountId.trim()) {
+      context.stderr.write(`${warning} because its rollout does not record the creating account.\n`);
+    } else {
+      try {
+        const source = { homeDir, env: { CODEX_HOME: codexHome }, environment, accountId };
+        const local = await maintainLocalCodexCredential(source, { fetchJsonWithTimeoutImpl: context.fetchJsonWithTimeoutImpl, signal: context.signal });
+        if (local.status !== "ready") {
+          context.stderr.write(`${warning} because its creating account needs a healthy local login.\n`);
+        } else {
+          const prepared = prepareCodexAccountState(source);
+          const archiveEnv = codexLaunchEnv(context, prepared);
+          delete archiveEnv.CODEX_THREAD_ID;
+          const archived = await runCodexInteractiveImpl({
+            homeDir, cwd: process.cwd(), env: archiveEnv, prepared, args: ["archive", plan.sourceId],
+          });
+          if (archived?.code !== 0) context.stderr.write(`${warning}\n`);
+        }
+      } catch {
+        context.stderr.write(`${warning}\n`);
       }
-    } catch {
-      if (stdout.isTTY) stdout.write(`[aim] could not archive source thread ${plan.sourceId}\n`);
     }
   }
   if (launched?.code !== 0) setExitCode(Number.isInteger(launched?.code) ? launched.code : 1);

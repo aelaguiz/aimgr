@@ -47,11 +47,19 @@ test("Codex cache projects the legacy 168h window as Week", () => {
           windows: [{ label: "168h", usedPercent: 42 }],
         },
       },
+      {
+        label: "old-codex",
+        provider: OPENAI_CODEX_PROVIDER,
+        operator: { status: "ready", eligible: true },
+        usage: { ok: true, windows: [{ name: "Week", usedPercent: 100 }] },
+      },
     ],
   });
 
   assert.equal(view.accounts[0].usage.windows[0].label, "Week");
   assert.equal(view.accounts[1].usage.windows[0].label, "168h");
+  assert.deepEqual(view.accounts[2].operator, { status: "limited", eligible: false });
+  assert.equal(view.accounts[2].usage.windows[0].label, "Week");
 });
 
 async function seedRedis(client, home, { plan = "pro" } = {}) {
@@ -174,9 +182,10 @@ test("status JSON and text share pool capacity, counts, account details, and pac
     label: "claude", status: "limited", plan: "max/max_20x", weight: 1,
     weekUsedPercent: 50, weekResetAt, sessionUsedPercent: null, sessionResetAt: null,
     fableUsedPercent: 100, fableResetAt, freeAtMs: fableResetAt, observedAtMs: nowMs, resetCredits: null,
+    money: { kind: "none", state: "limited", credits: null },
   }]);
   assert.match(claudeText, /claude\s+LIMITED.*free in 12\.0h/);
-  assert.deepEqual(codex.counts, { ready: 1, limited: 0, needsLogin: 0 });
+  assert.deepEqual(codex.counts, { ready: 1, limited: 0, needsLogin: 0, credits: 0, blocked: 0 });
   assert.match(codexText, /CODEX ACCOUNTS \(1\)[\s\S]*\nboss\s+ready.*\s4\s+openai-codex/);
   assert.equal(codex.fable, null);
   assert.equal(codex.resetCredits, 4);
@@ -291,7 +300,7 @@ test("Redis status view uses diagnostic cache when Redis is unavailable", async 
         boss: {
           provider: OPENAI_CODEX_PROVIDER,
           ok: true,
-          plan: "promax ($12.50)",
+          plan: "promax",
           resetCreditsAvailable: 4,
           windows: [{ label: "5h", usedPercent: 10 }],
         },
@@ -332,6 +341,109 @@ test("Redis status view uses diagnostic cache when Redis is unavailable", async 
   });
   assert.equal(oldCached.view.redis.status, "cache");
   assert.equal(oldCached.view.redis.cacheAgeMs, 24 * 60 * 60_000 - 10_000);
+});
+
+test("status carries real Codex credit readings through both caches and keeps them after local logout", async (t) => {
+  const home = mkTempHome(), client = new FakeRedisClient();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const keyPrefix = "aimgr:status-test";
+  writeAimgrConfig({ homeDir: home, config: { redis: { url: "redis://fake:6379", keyPrefix } } });
+  await seedRedis(client, home, { plan: "team" });
+  const hour = 3_600_000, start = Date.now() - 5 * hour;
+  let nowMs = start;
+  let balance = 15;
+  let memberStop = false;
+  let requests = 0;
+  const args = ["status", "--home", home];
+  const connect = () => connectRedisStore({ client, keyPrefix });
+  const deps = {
+    nowImpl: () => nowMs,
+    readCodexEnvironmentImpl: readCodexTestEnvironment,
+    connectRedisStoreImpl: connect,
+    probeUsageSnapshotsByProviderImpl: async () => {
+      requests++;
+      return { [OPENAI_CODEX_PROVIDER]: { boss: {
+        ok: true, plan: "team", limitReached: true, allowed: false, rateLimitReachedType: "plan_limit",
+        credits: { hasCredits: true, balanceVisible: balance !== null, balance },
+        spendControl: { reached: memberStop, individualLimit: 50 },
+        windows: [
+          { label: "5h", usedPercent: 100, resetAt: start + 5 * hour },
+          { label: "Week", usedPercent: 56, resetAt: start + 48 * hour },
+        ],
+      } } };
+    },
+  };
+  const json = async (options = {}) => JSON.parse(await runCli([...args, "--json"], { ...deps, ...options }));
+  const text = (options = {}) => runCli(args, { ...deps, ...options });
+  const offline = { connectRedisStoreImpl: async () => { throw new Error("fixture outage"); } };
+  const initial = await json();
+  assert.deepEqual(initial.accounts[0].operator, { status: "credits", eligible: true });
+  assert.equal(initial.accounts[0].money.credits.spendPerDay, undefined);
+  assert.equal(initial.accounts[0].plan, "team");
+  assert.equal(initial.pools.codex.capacity, 0);
+  assert.equal(initial.pools.codex.pace, null);
+  const cached = await json();
+  assert.equal(requests, 1);
+  assert.deepEqual(cached.accounts[0].money, initial.accounts[0].money);
+  assert.deepEqual(cached.pools.codex.accountRows[0].money, initial.accounts[0].money);
+
+  nowMs += 3 * hour;
+  balance = 12;
+  const falling = await json();
+  assert.equal(falling.accounts[0].money.credits.spendPerDay, 24);
+  assert.equal(falling.pools.codex.accountRows[0].weekUsedPercent, 56);
+  assert.equal(falling.pools.codex.accountRows[0].sessionUsedPercent, 100);
+  assert.equal(falling.pools.codex.pace, null, "nothing on credits enters the weekly pace");
+  assert.match(await text(), /boss: \$12\.00 in workspace credits · \$24\.00\/day over 3h/);
+  const fallback = await json(offline);
+  assert.equal(fallback.redis.status, "cache");
+  assert.deepEqual(fallback.accounts[0].money, falling.accounts[0].money);
+  for (const field of ["credits", "spendControl", "limitReached", "allowed", "rateLimitReachedType"]) {
+    assert.deepEqual(fallback.accounts[0].usage[field], falling.accounts[0].usage[field], field);
+  }
+  assert.match(await text(offline), /boss\s+on credits\s+team.*100%.*56%.*5h_full/);
+
+  const store = await connect();
+  const held = await acquireRedisCredentialLease(store, { provider: OPENAI_CODEX_PROVIDER, label: "boss" });
+  try {
+    const locked = await json();
+    assert.deepEqual(locked.accounts[0].operator, { status: "blocked", eligible: false });
+    assert.equal(locked.accounts[0].money.kind, "workspace_credits");
+    assert.equal(locked.accounts[0].lock.status, "held");
+    assert.match(await text(), /boss\s+blocked\s+team\s+held/);
+  } finally {
+    await held.release();
+  }
+
+  nowMs += 30 * 60_000;
+  balance = 20;
+  assert.equal((await json()).accounts[0].money.credits.spendPerDay, undefined, "a top-up isn't spend");
+  nowMs += 30 * 60_000;
+  balance = null;
+  const hidden = await json();
+  assert.equal(hidden.accounts[0].money.credits.balanceVisible, false);
+  assert.match(await text(), /boss: Workspace credits on, balance not visible to this login/);
+  assert.doesNotMatch(await text(), /\/day/);
+  nowMs += 30 * 60_000;
+  balance = 10;
+  assert.equal((await json()).accounts[0].money.credits.spendPerDay, undefined, "don't skip a newer hidden reading for an older visible one");
+
+  nowMs += 6 * 60_000;
+  memberStop = true;
+  const limited = await json();
+  assert.deepEqual(limited.accounts[0].operator, { status: "limited", eligible: false });
+  assert.deepEqual(limited.pools.codex.counts, { ready: 0, limited: 1, credits: 0, needsLogin: 0, blocked: 0 });
+  assert.equal(limited.accounts[0].money.credits.spendControlReached, true);
+  assert.equal((await json(offline)).accounts[0].operator.status, "limited");
+  assert.match(await text(), /0 on credits · 1 at a limit/);
+
+  logoutLocalCodexCredential({ homeDir: home, accountId: "acct_boss", environment: CODEX_TEST_ENVIRONMENT });
+  nowMs += 6 * 60_000;
+  const signedOut = await json();
+  assert.equal(signedOut.redis.status, "live");
+  assert.deepEqual(signedOut.accounts[0].operator, { status: "blocked", eligible: false });
+  assert.equal(signedOut.accounts[0].usage.observedAtMs, limited.accounts[0].usage.observedAtMs);
+  assert.deepEqual(signedOut.accounts[0].money, limited.accounts[0].money);
 });
 
 test("live and offline status report the same local reauthorization requirement", async t => {

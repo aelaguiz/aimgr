@@ -55,10 +55,11 @@ return {string.format('%.17g', used), start}
 `;
 
 export function computePoolPace(pool, perAccount, nowMs) {
+  const allowanceRows = pool.accountRows.filter((row) => row.countsTowardPool !== false);
   let used = 0;
   let perDay = 0;
   let earliestStart = nowMs;
-  for (const account of pool.accountRows) {
+  for (const account of allowanceRows) {
     const [usedPercent, startMs] = perAccount.get(account.label) ?? [0];
     const accountUsed = account.weight * usedPercent / 100;
     used += accountUsed;
@@ -73,7 +74,7 @@ export function computePoolPace(pool, perAccount, nowMs) {
   let lastsUntilMs = null;
   if (perDay > 0) {
     const horizon = nowMs + 7 * DAY_MS;
-    const resets = pool.accountRows
+    const resets = allowanceRows
       .filter((row) => row.weekResetAt > nowMs && row.weekResetAt <= horizon && row.weekUsedPercent > 0)
       .map((row) => ({ at: row.weekResetAt, used: row.weight * row.weekUsedPercent / 100 }))
       .sort((a, b) => a.at - b.at);
@@ -96,14 +97,15 @@ export function computePoolPace(pool, perAccount, nowMs) {
 
 export async function recordStatusPoolPace(store, pools, nowMs) {
   const results = await Promise.all(Object.entries(pools).map(async ([name, pool]) => {
-    const perAccount = await Promise.all(pool.accountRows.map(async ({
-      label, observedAtMs, weekUsedPercent, weekResetAt,
+    const perAccount = await Promise.all(pool.accountRows.filter((row) => row.countsTowardPool !== false).map(async ({
+      label, plan, observedAtMs, weekUsedPercent, weekResetAt,
     }) => {
       const sample = observedAtMs !== null && weekUsedPercent !== null
         ? { observedAtMs, weekUsedPercent, weekResetAt }
         : null;
       const [usedPercent, startMs] = await store.client.eval(RECORD_WEEKLY_USAGE, {
-        keys: [store.keys.poolUsage({ pool: name, label })],
+        // Old Team samples measured its first (5-hour) window, not the week.
+        keys: [store.keys.poolUsage({ pool: name === "codex" && plan === "team" ? "codex-team-week" : name, label })],
         arguments: [JSON.stringify(sample), String(nowMs - HISTORY_MS), String(SAMPLE_SPACING_MS), String(nowMs - DAY_MS)],
       });
       return [label, [Number(usedPercent), startMs]];

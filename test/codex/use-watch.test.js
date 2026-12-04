@@ -11,7 +11,7 @@ import { registerCliRedisFixture, runCli, runCliWithExitCode } from "../helpers/
 
 const KEY_PREFIX = "aimgr:codex-command-test";
 
-function codexRecord(label, accountId, nowMs, { expiresAtMs = nowMs + 4 * 60 * 60_000 } = {}) {
+function codexRecord(label, accountId, nowMs, { expiresAtMs = nowMs + 4 * 60 * 60_000, poolEnabled = true } = {}) {
   const token = makeFakeJwt({
     exp: Math.floor(expiresAtMs / 1000),
     "https://api.openai.com/auth": {
@@ -30,7 +30,7 @@ function codexRecord(label, accountId, nowMs, { expiresAtMs = nowMs + 4 * 60 * 6
       accountId,
       expiresAt: new Date(expiresAtMs).toISOString(),
     },
-    policy: { pool: { enabled: true }, reauth: { mode: "manual-callback" } },
+    policy: { pool: { enabled: poolEnabled }, reauth: { mode: "manual-callback" } },
     health: { status: "ready", reason: null },
   };
 }
@@ -53,6 +53,7 @@ async function setup(labels = ["boss", "writer"], { recordOptionsByLabel = {} } 
     )),
   }, { updatedBy: "test", observedAt: new Date(nowMs).toISOString() });
   for (const [index, label] of labels.entries()) {
+    if (recordOptionsByLabel[label]?.localLogin === false) continue;
     const record = codexRecord(label, `acct_${index + 1}`, nowMs, recordOptionsByLabel[label]);
     localCodexFixture(home, record.identity.accountId, record.credential);
   }
@@ -73,6 +74,17 @@ function usage(label, usedPercent, weeklyUsedPercent = Math.min(99, usedPercent 
       { label: "Week", usedPercent, resetAt: Date.now() + 6 * 24 * 60 * 60_000 },
       { label: "Legacy", usedPercent: weeklyUsedPercent, resetAt: Date.now() + 24 * 60 * 60_000 },
     ],
+  };
+}
+
+function teamUsage(fiveHour, week, fields = {}) {
+  return {
+    provider: "openai-codex",
+    ok: true,
+    plan: "team",
+    windows: [{ label: "5h", usedPercent: fiveHour }, { label: "Week", usedPercent: week }],
+    credits: { hasCredits: true, unlimited: false, overageLimitReached: false, balance: null },
+    ...fields,
   };
 }
 
@@ -282,22 +294,28 @@ test("manual resume picker and passthrough warn without matching prompt text", a
   }
 });
 
-test("Codex resume does not launch when no different eligible account exists", async () => {
+test("Codex resume paths do not launch when no different eligible account exists", async () => {
   const { home, connectRedisStoreImpl } = await setup(["boss"]);
   await runCli(["codex", "use", "boss", "--home", home], { connectRedisStoreImpl, env: {} });
   const before = fs.readFileSync(activeCodexAuthFile(home), "utf8");
-  const result = await runCliWithExitCode(["codex", "resume", "same-thread", "--home", home], {
-    connectRedisStoreImpl,
-    env: {},
-    probeUsageSnapshotsByProviderImpl: async () => ({
-      "openai-codex": { boss: usage("boss", 20) },
-      anthropic: {},
-    }),
-    runCodexInteractiveImpl: async () => assert.fail("must not launch on the same account"),
-  });
-  assert.equal(result.exitCode, 1);
-  assert.equal(JSON.parse(result.stdout).activated.receipt.blockers[0].reason, "no_alternate_pool_account");
-  assert.equal(fs.readFileSync(activeCodexAuthFile(home), "utf8"), before);
+  for (const args of [
+    ["resume", "same-thread", "--home", home],
+    ["run", "resume", "same-thread", "--home", home],
+    ["run", "--home", home, "--", "exec", "resume", "same-thread"],
+  ]) {
+    const result = await runCliWithExitCode(["codex", ...args], {
+      connectRedisStoreImpl,
+      env: {},
+      probeUsageSnapshotsByProviderImpl: async () => ({
+        "openai-codex": { boss: usage("boss", 20) },
+        anthropic: {},
+      }),
+      runCodexInteractiveImpl: async () => assert.fail("must not launch on the same account"),
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(JSON.parse(result.stdout).activated.receipt.blockers[0].reason, "no_alternate_pool_account");
+    assert.equal(fs.readFileSync(activeCodexAuthFile(home), "utf8"), before);
+  }
 });
 
 test("automatic Codex use rotates on every call while reusing fresh credential-bound usage", async () => {
@@ -523,4 +541,139 @@ test("scheduled Codex selection does not admit an exhausted sole current account
   assert.equal(parsed.ok, false);
   assert.equal(parsed.activated.status, "blocked");
   assert.equal(parsed.activated.prepared, undefined);
+});
+
+test("Codex run uses the lone current allowance before any workspace credits", async () => {
+  const { home, connectRedisStoreImpl } = await setup();
+  await runCli(["codex", "use", "boss", "--home", home], { connectRedisStoreImpl });
+  const lockPath = path.join(home, ".aimgr", "codex-selection.lock.lock");
+  const deps = {
+    connectRedisStoreImpl,
+    probeUsageSnapshotsByProviderImpl: async () => {
+      assert.equal(fs.statSync(lockPath).isDirectory(), true);
+      return { "openai-codex": { boss: usage("boss", 94, 20), writer: teamUsage(100, 1) } };
+    },
+  };
+  let launchedAccount;
+  const result = await runCliWithExitCode(["codex", "run", "--home", home], {
+    ...deps,
+    runCodexInteractiveImpl: async ({ prepared }) => {
+      launchedAccount = prepared.accountId;
+      return { code: 0 };
+    },
+  });
+  assert.equal(result.exitCode, 0);
+  assert.equal(launchedAccount, "acct_1");
+  assert.equal(fs.existsSync(lockPath), false);
+
+  const use = await runCliWithExitCode(["codex", "use", "--home", home], deps);
+  assert.equal(use.exitCode, 1);
+  assert.deepEqual(JSON.parse(use.stdout).activated.receipt.blockers, [{ reason: "no_alternate_pool_account" }]);
+});
+
+test("Codex use falls back to credits without bypassing local sign-in or pool settings", async () => {
+  const { home, connectRedisStoreImpl } = await setup(["boss", "writer", "signed-out", "disabled"], {
+    recordOptionsByLabel: {
+      "signed-out": { localLogin: false },
+      disabled: { poolEnabled: false },
+    },
+  });
+  await runCli(["codex", "use", "boss", "--home", home], { connectRedisStoreImpl });
+  const result = JSON.parse(await runCli(["codex", "use", "--home", home], {
+    connectRedisStoreImpl,
+    probeUsageSnapshotsByProviderImpl: async () => ({
+      "openai-codex": {
+        boss: usage("boss", 100, 100),
+        writer: teamUsage(95, 70),
+        "signed-out": teamUsage(100, 1),
+        disabled: teamUsage(100, 2),
+      },
+    }),
+  }));
+  assert.equal(result.activated.receipt.label, "writer");
+  assert.deepEqual(result.activated.receipt.reasons, ["workspace_credits"]);
+  assert.equal(result.activated.prepared.accountId, "acct_2");
+});
+
+test("Codex routine and a new run can keep their sole current account on credits", async () => {
+  const { home, connectRedisStoreImpl } = await setup(["boss"]);
+  await runCli(["codex", "use", "boss", "--home", home], { connectRedisStoreImpl });
+  const deps = {
+    connectRedisStoreImpl,
+    probeUsageSnapshotsByProviderImpl: async () => ({ "openai-codex": { boss: teamUsage(100, 10) } }),
+  };
+  const routine = JSON.parse(await runCli(["codex", "__routine-use", "--home", home], deps));
+  assert.equal(routine.activated.prepared.accountId, "acct_1");
+  assert.deepEqual(routine.activated.receipt.reasons, ["workspace_credits"]);
+  let launchedAccount;
+  const result = await runCliWithExitCode(["codex", "run", "--home", home], {
+    ...deps,
+    runCodexInteractiveImpl: async ({ prepared }) => {
+      launchedAccount = prepared.accountId;
+      return { code: 0 };
+    },
+  });
+  assert.equal(result.exitCode, 0);
+  assert.equal(launchedAccount, "acct_1");
+});
+
+test("Codex least-used selection compares named weeks across plans", async () => {
+  const { home, connectRedisStoreImpl } = await setup(["boss", "writer", "short-only"]);
+  const result = JSON.parse(await runCli(["codex", "use", "--home", home], {
+    connectRedisStoreImpl,
+    probeUsageSnapshotsByProviderImpl: async () => ({
+      "openai-codex": {
+        boss: teamUsage(1, 50),
+        writer: usage("writer", 20),
+        "short-only": { ok: true, windows: [{ label: "5h", usedPercent: 0 }] },
+      },
+    }),
+  }));
+  assert.equal(result.activated.receipt.label, "writer");
+});
+
+test("Codex watch keeps an active credit account only until allowance has room", async (t) => {
+  for (const { alternate, after, triggered } of [
+    { alternate: teamUsage(100, 1), after: "boss", triggered: false },
+    { alternate: usage("writer", 50), after: "writer", triggered: true },
+  ]) {
+    await t.test(after, async () => {
+      const { home, connectRedisStoreImpl } = await setup();
+      await runCli(["codex", "use", "boss", "--home", home], { connectRedisStoreImpl });
+      const result = JSON.parse(await runCli(["codex", "watch", "--once", "--home", home], {
+        connectRedisStoreImpl,
+        probeUsageSnapshotsByProviderImpl: async () => ({
+          "openai-codex": { boss: teamUsage(100, 40), writer: alternate },
+        }),
+      }));
+      assert.equal(result.watched.status, triggered ? "activated" : "noop");
+      assert.equal(result.watched.receipt.currentLabelAfter, after);
+      assert.equal(result.watched.receipt.weeklyRemainingPctBefore, 60);
+      assert.equal(result.watched.receipt.triggeredSelection, triggered);
+    });
+  }
+});
+
+test("Codex watch and routine do not retain stopped credits without windows as missing telemetry", async (t) => {
+  for (const command of ["watch", "__routine-use"]) {
+    await t.test(command, async () => {
+      const { home, connectRedisStoreImpl } = await setup(["boss"]);
+      await runCli(["codex", "use", "boss", "--home", home], { connectRedisStoreImpl });
+      const result = await runCliWithExitCode(
+        ["codex", command, ...(command === "watch" ? ["--once"] : []), "--home", home],
+        {
+          connectRedisStoreImpl,
+          probeUsageSnapshotsByProviderImpl: async () => ({
+            "openai-codex": { boss: teamUsage(100, 40, { windows: [], spendControl: { reached: true } }) },
+          }),
+        },
+      );
+      const selected = JSON.parse(result.stdout);
+      const receipt = (selected.watched ?? selected.activated).receipt;
+      assert.equal(result.exitCode, 1);
+      assert.equal(receipt.status, "blocked");
+      assert.deepEqual(receipt.selectionReceipt?.blockers ?? receipt.blockers, [{ reason: "no_eligible_pool_account" }]);
+      if (selected.watched) assert.equal(receipt.currentLabelAfter, null);
+    });
+  }
 });
