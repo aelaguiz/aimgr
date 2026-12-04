@@ -106,7 +106,9 @@ export function findRolloutPathById({ codexHome, threadId, fsImpl = fs } = {}) {
   const wanted = String(threadId ?? "").trim().toLowerCase();
   if (!isCodexSessionId(wanted)) return null;
   for (const root of codexRolloutRoots({ codexHome })) {
-    for (const dayDir of listDayDirectories(root.dir, { fsImpl })) {
+    const days = listDayDirectories(root.dir, { fsImpl });
+    if (root.archived) days.unshift(root.dir);
+    for (const dayDir of days) {
       const match = listRolloutFilesInDay(dayDir, { fsImpl })
         .filter((file) => file.threadId === wanted)
         .sort((a, b) => b.fileName.localeCompare(a.fileName))[0];

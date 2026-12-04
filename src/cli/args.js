@@ -35,7 +35,7 @@ export function claudeRunPresetArgs(value) {
   return null;
 }
 
-export function isClaudePodMember(value) {
+export function isPodMember(value) {
   return typeof value === "string" && /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/i.test(value);
 }
 
@@ -142,6 +142,7 @@ export function parseArgs(argv) {
     claudeAutoSelect: expandedClaudeRun.autoSelect,
     claudeAutoSelectPreset: expandedClaudeRun.autoSelectPreset,
     claudeMember: undefined,
+    codexMember: undefined,
     claudeResumeAccountLabel: undefined,
     claudeResumeSwitchAccountPreset: undefined,
     claudeResumeCwd: undefined,
@@ -329,11 +330,12 @@ export function parseArgs(argv) {
       opts.routineManual = true;
       continue;
     }
-    if (arg === "--member" && positional[0] === "claude" && ["run", "resume"].includes(positional[1])) {
+    if (arg === "--member" && ["claude", "codex"].includes(positional[0]) && ["run", "resume"].includes(positional[1])) {
       const value = argv[i + 1];
-      if (!isClaudePodMember(value)) throw new Error("--member requires <pod>/<member>.");
-      if (opts.claudeMember) throw new Error("Pass --member only once.");
-      opts.claudeMember = value;
+      if (!isPodMember(value)) throw new Error("--member requires <pod>/<member>.");
+      const option = positional[0] === "claude" ? "claudeMember" : "codexMember";
+      if (opts[option]) throw new Error("Pass --member only once.");
+      opts[option] = value;
       i += 1;
       continue;
     }
