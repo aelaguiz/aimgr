@@ -19,21 +19,39 @@ import { prepareClaudeCliLaunch, runClaudeCli } from '../../targets/claude-runne
 
 // Native owns PKCE, exchange and storage. This bridge only carries its URL and
 // its own manual code#state input; it never implements an OAuth exchange.
+// From Claude 2.1.334 the manual URL is claude.ai/oauth/authorize?<packed value>,
+// with no named parameters: native keeps state and checks the pasted code#state.
+const NATIVE_CALLBACK_HOSTS = ['console.anthropic.com','platform.claude.com'];
+function isPackedNativeAuthorize(url) {
+  return url.origin === 'https://claude.ai' && url.pathname === '/oauth/authorize' && /^\?[A-Za-z0-9_-]{20,256}$/.test(url.search);
+}
+
 export function validateClaudeManualCallback(input, advertised) {
   const authorize = new URL(advertised);
-  const state = authorize.searchParams.get('state');
-  if (!state) throw new Error('Claude authorization URL has no state.');
+  const packed = isPackedNativeAuthorize(authorize);
+  let state = packed ? null : authorize.searchParams.get('state');
+  if (!packed && !state) throw new Error('Claude authorization URL has no state.');
   let code;
   if (typeof input?.url === 'string' && !input.code) {
-    const callback = new URL(input.url), redirect = new URL(authorize.searchParams.get('redirect_uri'));
-    if (callback.origin !== redirect.origin || callback.pathname !== redirect.pathname || callback.searchParams.get('state') !== state || callback.searchParams.has('error')) throw new Error('Claude callback does not match its native login.');
+    const callback = new URL(input.url);
+    let expected;
+    if (packed) {
+      expected = callback.protocol === 'https:' && NATIVE_CALLBACK_HOSTS.includes(callback.hostname) && callback.pathname === '/oauth/code/callback';
+      state = callback.searchParams.get('state');
+    } else {
+      const redirect = new URL(authorize.searchParams.get('redirect_uri'));
+      expected = callback.origin === redirect.origin && callback.pathname === redirect.pathname;
+    }
+    if (!expected || !state || callback.searchParams.get('state') !== state || callback.searchParams.has('error')) throw new Error('Claude callback does not match its native login.');
     code = callback.searchParams.get('code');
   } else if (typeof input?.code === 'string' && !input.url) {
     const parts = input.code.split('#');
-    if (parts.length !== 2 || parts[1] !== state) throw new Error('Claude callback does not match its native login.');
+    if (packed) state = parts[1];
+    if (parts.length !== 2 || !state || parts[1] !== state) throw new Error('Claude callback does not match its native login.');
     code = parts[0];
   }
-  if (typeof code !== 'string' || !code || code.length > 8192 || /[\r\n\0#]/.test(code)) throw new Error('Claude callback is invalid.');
+  if (typeof code !== 'string' || !code || code.length > 8192 || /[\r\n\0#]/.test(code)
+    || state.length > 8192 || /[\r\n\0#]/.test(state)) throw new Error('Claude callback is invalid.');
   return `${code}#${state}`;
 }
 
@@ -42,7 +60,9 @@ export function validateClaudeManualCallback(input, advertised) {
 export function extractNativeClaudeManualUrl(text) {
   for (const match of text.matchAll(/https:\/\/[^\s\x07\x1b<>"']+(?=[\s\x07\x1b<>"'])/g)) {
     let url, redirect;
-    try { url = new URL(match[0]); redirect = new URL(url.searchParams.get('redirect_uri')); } catch { continue; }
+    try { url = new URL(match[0]); } catch { continue; }
+    if (isPackedNativeAuthorize(url)) return url.href;
+    try { redirect = new URL(url.searchParams.get('redirect_uri')); } catch { continue; }
     const nativeAuthorize = url.origin === 'https://claude.com' && url.pathname === '/cai/oauth/authorize'
       || ['https://claude.ai','https://console.anthropic.com','https://platform.claude.com'].includes(url.origin) && url.pathname === '/oauth/authorize';
     if (!nativeAuthorize || !url.searchParams.get('state')

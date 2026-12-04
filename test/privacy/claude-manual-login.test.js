@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { handleLocalClaudeAuth } from '../../src/cli/commands/claude-local-auth.js';
+import { handleLocalClaudeAuth, extractNativeClaudeManualUrl } from '../../src/cli/commands/claude-local-auth.js';
 import { connectRedisStore } from '../../src/coordination/redis-store.js';
 import { ensureClaudeAccountMetadata } from '../../src/coordination/claude-metadata.js';
 import { readLocalClaudeCredential } from '../../src/credentials/claude-local.js';
@@ -13,9 +13,11 @@ import { FakeRedisClient } from '../helpers/fake-redis.js';
 
 const identity = {accountUuid:'synthetic-account',organizationUuid:'synthetic-org',emailAddress:'synthetic@example.invalid',organizationName:'Synthetic'};
 const environment = {binding:'a'.repeat(64)};
-const authorize = 'https://claude.com/cai/oauth/authorize?state=synthetic-state&client_id=fixture&code_challenge=fixture&code_challenge_method=S256&redirect_uri='+encodeURIComponent('https://platform.claude.com/oauth/code/callback');
+const fullAuthorize = 'https://claude.com/cai/oauth/authorize?state=synthetic-state&client_id=fixture&code_challenge=fixture&code_challenge_method=S256&redirect_uri='+encodeURIComponent('https://platform.claude.com/oauth/code/callback');
+// Claude 2.1.334's manual link: one packed value, no named parameters.
+const packedAuthorize = 'https://claude.ai/oauth/authorize?'+'A1b2_C3d-'.repeat(5);
 const callback = 'https://platform.claude.com/oauth/code/callback?code=synthetic-code&state=synthetic-state';
-const nativeScript = `
+const nativeScriptFor = authorize => `
 const fs=require('node:fs'), path=require('node:path');
 const {spawnSync}=require('node:child_process');
 const config=process.argv[1];
@@ -31,8 +33,9 @@ process.stderr.write('NATIVE PRIVATE DIAGNOSTIC\\n');
 process.stdout.write(${JSON.stringify(authorize+'\n')});
 `;
 
+for (const [linkName, authorize] of [['full link', fullAuthorize], ['packed link', packedAuthorize]])
 for (const mode of ['human-url','human-code','json-url','json-code','wrong-state','closed-input']) {
- test(`Claude manual login ${mode}: native stdin bridge, browser suppression, storage and cleanup`,{timeout:15000},async t=>{
+ test(`Claude manual login ${mode} (${linkName}): native stdin bridge, browser suppression, storage and cleanup`,{timeout:15000},async t=>{
   const homeDir=fs.mkdtempSync(path.join(os.tmpdir(),'aim-manual-'));t.after(()=>fs.rmSync(homeDir,{recursive:true,force:true}));
   writeAimgrConfig({homeDir,config:{redis:{url:'redis://fake:6379',keyPrefix:'fixture:'}}});
   const client=new FakeRedisClient(),store=await connectRedisStore({client,keyPrefix:'fixture:'});
@@ -58,7 +61,7 @@ for (const mode of ['human-url','human-code','json-url','json-code','wrong-state
     staging=launch.homeDir;
     assert.match(launch.env.BROWSER,/claude-login-no-browser\.mjs$/);
     assert.equal(launch.env.DISPLAY,undefined);
-    child=launch.spawnImpl(process.execPath,['-e',nativeScript,launch.configDir],{env:launch.env,signal:launch.signal,stdio:['inherit','inherit','inherit']});
+    child=launch.spawnImpl(process.execPath,['-e',nativeScriptFor(authorize),launch.configDir],{env:launch.env,signal:launch.signal,stdio:['inherit','inherit','inherit']});
     return await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',(status,signal)=>resolve({status,signal}));});
    }});
   assert.equal(responded,true);assert.equal(fs.existsSync(staging),false);assert.doesNotMatch(output,/NATIVE PRIVATE|synthetic-access|synthetic-refresh/);
@@ -74,3 +77,13 @@ for (const mode of ['human-url','human-code','json-url','json-code','wrong-state
   }
  });
 }
+
+test('native manual URL: the packed claude.ai link is taken only in its exact form', () => {
+ assert.equal(extractNativeClaudeManualUrl(`Open:\n${packedAuthorize}\n`), packedAuthorize);
+ assert.equal(extractNativeClaudeManualUrl(`${fullAuthorize}\n`), fullAuthorize);
+ for (const lookalike of ['https://claude.ai.example.invalid/oauth/authorize?'+'A1b2_C3d-'.repeat(5),
+   'https://claude.ai/oauth/authorize?scope=x&state=y', 'https://claude.ai/login?'+'A1b2_C3d-'.repeat(5),
+   'http://claude.ai/oauth/authorize?'+'A1b2_C3d-'.repeat(5)])
+  assert.equal(extractNativeClaudeManualUrl(`${lookalike}\n`), null, lookalike);
+ assert.equal(extractNativeClaudeManualUrl(packedAuthorize), null, 'a link still arriving waits for its delimiter');
+});
