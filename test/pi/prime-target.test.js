@@ -1101,6 +1101,40 @@ test("Prime auto selection never inherits Pi's current-label hysteresis", async 
   assert.equal(auth["openai-codex"].binding, "beta");
 });
 
+test("Prime and Pi Codex auto reach workspace credits only after allowance", async () => {
+  const home = mkTempHome();
+  const statePath = path.join(home, ".aimgr", "secrets.json");
+  const state = fixtureState();
+  const access = makeFakeJwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_team" } });
+  state.accounts.team = { provider: "openai-codex", reauth: {}, pool: { enabled: true } };
+  state.credentials["openai-codex"].team = {
+    access, refresh: "TEAM_REFRESH", idToken: access, accountId: "acct_team",
+    expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+  };
+  writeJson(statePath, state);
+  const redis = await attachRedisFixtureFromLegacyState({ homeDir: home, statePath });
+  for (const target of ["prime", "pi"]) {
+    for (const proWeekUsed of [80, 100]) {
+      const output = JSON.parse(await runCli([
+        target, "use", "--codex", "auto", "--home", home,
+      ], {
+        connectRedisStoreImpl: redis.connectRedisStoreImpl,
+        probeUsageSnapshotsByProviderImpl: async () => ({
+          "openai-codex": {
+            pro3: { ok: true, windows: [{ label: "Week", usedPercent: proWeekUsed }] },
+            team: {
+              ok: true,
+              windows: [{ label: "5h", usedPercent: 100 }, { label: "Week", usedPercent: 10 }],
+              credits: { hasCredits: true, balance: null },
+            },
+          },
+        }),
+      }));
+      assert.equal(output.receipt.providers[0].binding, proWeekUsed === 80 ? "pro3" : "team");
+    }
+  }
+});
+
 
 for (const targetCase of [
   {

@@ -164,8 +164,8 @@ code: the same `pools`, built from every machine's freshest reading of each acco
 is in `readings` (`"this machine"` or `"every machine"`), and `stale` and `oldestAgeMs` count readings over
 an hour old. One machine's status stays the right read for what can launch on that machine now.
 
-Codex accounts blocked on every responding machine are hidden, and the Codex pool uses the displayed
-ready accounts with usage readings. Each row shows its usage, how many machines have it signed in (`on`), and
+Codex accounts blocked on every responding machine stay out of the pool. The table hides them unless
+there is a credit or limit reading to show. Each row shows its usage, how many machines have it signed in (`on`), and
 one `machines` cell naming only the exceptions: `all`, `all but mini-4, mini-5`, or the few machines
 with a login. A `!` after a name means it needs signing in again, `?` unknown. Usage columns no
 account has a reading for are left out. A grid above the tables counts each machine's own Claude
@@ -179,6 +179,12 @@ Status keeps 25 hours of weekly readings per account in Redis, spaced at least
 JSON `pace` report each account's use over the time AI Manager has watched it,
 up to 24 hours, as a daily rate summed across the pool, and whether the pool
 will last the next seven days.
+
+In Codex status, **on credits** means the account has hit a plan limit and OpenAI
+is letting it continue on paid workspace credits. The row shows the remaining
+balance when the signed-in account can see it. A workspace or member spending
+limit stops the fallback. Workspace credits are separate from both Pro Max weeks
+left and the forecast for when plan allowance runs out.
 
 Account notes are shared through Redis and appear in status and account-use
 output, including when an account is hidden from the main status tables. Notes
@@ -587,8 +593,13 @@ If no eligible alternative exists, it fails with `no_alternate_pool_account` and
 preserves the current account. `aim codex use <label>` selects that exact label,
 including when it is already active.
 
-For the normal interactive path, use `aim codex run`, which rotates and then
-launches `codex -p yolo` as one command. `aim codex run -- <codex args...>` passes
+AI Manager's automatic Codex picks use plan allowance first and spend workspace
+credits only when no account has allowance room. The watch moves new launches
+off credits as soon as an allowance account has room.
+
+For the normal interactive path, use `aim codex run`, which picks an account and
+launches `codex -p yolo` as one command. It can keep the current account when
+it's the only usable one. `aim codex run -- <codex args...>` passes
 explicit arguments through, and `aim codex run resume [<session-id>]` or
 `aim codex resume [<session-id>]` rotates before resuming a session.
 
@@ -668,7 +679,10 @@ pre-compaction memory. The copy is verified before launch: any retired
 identifier left outside literal conversation content deletes the copy and aborts
 without launching. Only sources that are themselves subagent threads or
 paginated fork segments are refused. Copies stream, so multi-GB threads work
-(default cap 4 GiB, `--max-copy-mb`). The source thread is never modified.
+(default cap 4 GiB, `--max-copy-mb`). The copy leaves the source untouched.
+`--archive-source` archives it through its creating account after the new session
+exits. If the source has no recorded creator or that account has no usable local
+login, the source is left alone.
 
 `aim prime run codex|claude|grok` selects the account and model, then starts a new
 Prime session directly. Use `aim prime resume <path-or-id>` when you want an

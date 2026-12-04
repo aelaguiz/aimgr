@@ -4,11 +4,12 @@ import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js"
 import { isObject, normalizeLabel } from "../core/normalize.js";
 import { ensureDirectoryMode, writeJsonFileIfChanged } from "../io/json-store.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
+import { getCodexUsageRejectionStatus, projectCodexUsageMoney } from "../pool/money.js";
 
 export const AIMGR_REDIS_CACHE_KIND = "aimgr.redis-cache.v2";
 export const AIMGR_REDIS_STATUS_CACHE_KIND = "aimgr.redis-status-fallback.v1";
 export const AIMGR_REDIS_CACHE_VERSION = 2;
-export const AIMGR_PROVIDER_USAGE_CACHE_VERSION = 1;
+export const AIMGR_PROVIDER_USAGE_CACHE_VERSION = 2;
 export const AIMGR_REDIS_CACHE_MAX_BYTES = 2 * 1024 * 1024;
 export const AIMGR_REDIS_CACHE_LOCK_STALE_MS = 30_000;
 
@@ -60,10 +61,12 @@ function normalizeUsageWindowLabel(provider, label) {
 }
 
 function normalizeCachedUsage(provider, value) {
+  const codex = provider === OPENAI_CODEX_PROVIDER;
   const windows = Array.isArray(value?.windows)
     ? value.windows.slice(0, MAX_USAGE_WINDOWS).map((window) => {
         if (!isObject(window)) return null;
-        const rawLabel = typeof window.label === "string" ? window.label.trim() : "";
+        const windowLabel = window.label ?? (codex ? window.name : undefined);
+        const rawLabel = typeof windowLabel === "string" ? windowLabel.trim() : "";
         const label = normalizeUsageWindowLabel(provider, rawLabel);
         const usedPercent = Number(window.usedPercent);
         if (!WINDOW_LABEL_PATTERN.test(label) || !Number.isFinite(usedPercent)) return null;
@@ -81,10 +84,14 @@ function normalizeCachedUsage(provider, value) {
       }).filter(Boolean)
     : [];
   const resetCreditsAvailable = value?.resetCreditsAvailable;
+  const rejection = codex ? getCodexUsageRejectionStatus(value) : null;
   return {
     provider,
-    ok: windows.length > 0,
+    ok: codex ? value?.ok === true : windows.length > 0,
     windows,
+    ...(codex ? projectCodexUsageMoney(value) : {}),
+    ...(rejection !== null ? { status: rejection } : {}),
+    ...(codex && value?.tokenExpired === true ? { tokenExpired: true } : {}),
     ...(Number.isInteger(resetCreditsAvailable) && resetCreditsAvailable >= 0
       ? { resetCreditsAvailable }
       : {}),
@@ -258,6 +265,17 @@ export function writeCachedProviderUsage({
   }
   const read = readRedisCacheEnvelope({ homeDir, cachePath });
   assertWritableCacheState(read);
+  const next = normalizeProviderEntries(normalizedProvider, entries);
+  if (normalizedProvider === OPENAI_CODEX_PROVIDER) {
+    const existing = read.envelope.providerUsage.providers[normalizedProvider];
+    for (const [label, entry] of Object.entries(next)) {
+      const prior = existing?.[label];
+      // Another probe can finish while this caller is still collecting usage.
+      // Do not write an older credit reading over that newer observation.
+      if (prior?.identityBinding === entry.identityBinding
+          && prior.usageObservedAtMs > (entry.usageObservedAtMs ?? 0)) next[label] = prior;
+    }
+  }
   return writeEnvelope({
     homeDir,
     cachePath,
@@ -271,7 +289,7 @@ export function writeCachedProviderUsage({
         version: AIMGR_PROVIDER_USAGE_CACHE_VERSION,
         providers: {
           ...read.envelope.providerUsage.providers,
-          [normalizedProvider]: normalizeProviderEntries(normalizedProvider, entries),
+          [normalizedProvider]: next,
         },
       },
     },

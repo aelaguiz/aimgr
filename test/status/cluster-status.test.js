@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { AIM_FLEET, CLAUDE_STATUS_SEPARATOR, parseRemoteStatus } from "../../src/cli/commands/cluster.js";
 import { renderStatusText } from "../../src/status/render.js";
-import { renderClusterStatusText } from "../../src/status/cluster-view.js";
+import { buildClusterPools, renderClusterStatusText } from "../../src/status/cluster-view.js";
 import { withAgyConnection } from "../../src/credentials/agy-local.js";
 import { AGY_STATUS_STALE_MS, readLocalAgyStatus } from "../../src/status/agy-view.js";
 import { runCli, runCliWithExitCode } from "../helpers/cli-runner.js";
@@ -38,7 +38,7 @@ function notSignedIn(label) {
 function codex(label, status) {
   return {
     label, provider: "openai-codex", operator: { status }, plan: status === "ready" ? "pro" : null,
-    usage: status === "ready" ? { ok: true, windows: [{ usedPercent: 30, resetAt: NOW + DAY }] } : { ok: false },
+    usage: status === "ready" ? { ok: true, windows: [{ label: "Week", usedPercent: 30, resetAt: NOW + DAY }] } : { ok: false },
   };
 }
 
@@ -111,9 +111,9 @@ test("the fleet includes Minis 3 to 5", () => {
 test("cluster Codex weighs each displayed ready account once and hides accounts blocked everywhere", () => {
   const ready = (label, used, days, observedAt, resetCreditsAvailable) => ({
     ...codex(label, "ready"),
-    plan: label === "first" ? "pro ($2.00)" : "promax",
+    plan: label === "first" ? "pro" : "promax",
     usageObservedAtMs: observedAt,
-    usage: { ok: true, windows: [{ usedPercent: used, resetAt: NOW + days * DAY }], resetCreditsAvailable },
+    usage: { ok: true, windows: [{ label: "Week", usedPercent: used, resetAt: NOW + days * DAY }], resetCreditsAvailable },
   });
   const machines = [
     { name: "m5", view: { accounts: [
@@ -130,7 +130,7 @@ test("cluster Codex weighs each displayed ready account once and hides accounts 
   ];
   const text = renderClusterStatusText(machines, { nowMs: NOW });
   assert.doesNotMatch(text, /^blocked\s/m);
-  assert.match(text, /CODEX: 5 accounts · 3 ready · 2 not signed in anywhere/);
+  assert.match(text, /CODEX: 5 accounts · 3 ready · 0 on credits · 0 at a limit · 2 not signed in anywhere/);
   assert.equal(row(text, "first").wk_used, "10%");
   assert.equal(row(text, "second").wk_used, "70%");
   assert.equal(row(text, "unknown").st, "unknown");
@@ -149,7 +149,7 @@ test("cluster Codex uses the freshest usage timestamp in the reading", () => {
     name,
     view: { accounts: [{
       ...codex("shared", "ready"),
-      usage: { ok: true, observedAtMs, windows: [{ usedPercent, resetAt: NOW + DAY }] },
+      usage: { ok: true, observedAtMs, windows: [{ label: "Week", usedPercent, resetAt: NOW + DAY }] },
     }] },
   });
   const text = renderClusterStatusText([
@@ -160,6 +160,74 @@ test("cluster Codex uses the freshest usage timestamp in the reading", () => {
   assert.match(text, /Readings: 1 of 1 are over an hour old \(oldest 2\.0h\)/);
 });
 
+test("cluster uses the newest Codex money and windows, independently of each machine's local grant and lock", () => {
+  const hour = 3_600_000;
+  const teamReading = (observedAtMs, balance, week, extra = {}) => ({
+    ok: true, observedAtMs, limitReached: true, allowed: false,
+    credits: { hasCredits: true, balanceVisible: balance !== null, balance },
+    windows: [
+      { label: "5h", usedPercent: 100, resetAt: NOW + hour },
+      { label: "Week", usedPercent: week, resetAt: NOW + 2 * DAY },
+    ],
+    ...extra,
+  });
+  const team = (usage, status, eligible, lock = "free") => ({
+    label: "cratejoy", provider: "openai-codex", plan: "team", usage,
+    operator: { status, eligible }, lock: { status: lock },
+  });
+  const signedIn = team(teamReading(NOW - 4 * hour, 16, 32), "credits", true);
+  const signedOut = team(teamReading(NOW - 2 * hour, 12, 57), "blocked", false);
+  const locked = team(teamReading(NOW - 3 * hour, 14, 40), "blocked", false, "held");
+  locked.credentials = { status: "ok" };
+  const knownBlocked = { ...codex("signed-out", "blocked"), usage: {
+    ok: true, observedAtMs: NOW, windows: [{ label: "Week", usedPercent: 20 }],
+  } };
+  const reports = [
+    { name: "signed-in", view: { accounts: [signedIn, codex("pro", "ready"), knownBlocked] } },
+    { name: "signed-out", view: { accounts: [signedOut] } },
+    { name: "locked", view: { accounts: [locked] } },
+  ];
+  const pool = () => buildClusterPools(reports, { nowMs: NOW }).codex;
+  const text = () => renderClusterStatusText(reports, { nowMs: NOW });
+  const selected = () => pool().accountRows.find(({ label }) => label === "cratejoy");
+  assert.equal(pool().capacity, 0.46, "credits and blocked-only accounts don't count toward weeks");
+  assert.equal(pool().counts.credits, 1);
+  assert.equal(pool().counts.blocked, 1);
+  assert.equal(selected().status, "credits");
+  assert.equal(selected().usage.observedAtMs, NOW - 2 * hour);
+  assert.equal(selected().weekUsedPercent, 57);
+  assert.equal(selected().sessionUsedPercent, 100);
+  assert.equal(selected().money.credits.balance, 12);
+  assert.equal(selected().money.credits.spendPerDay, 48);
+  assert.deepEqual(selected().machines, {
+    "signed-in": { status: "credits", eligible: true, lock: "free" },
+    "signed-out": { status: "blocked", eligible: false, lock: "free" },
+    locked: { status: "blocked", eligible: false, lock: "held" },
+  });
+  assert.equal(row(text(), "cratejoy").st, "on credits");
+  assert.equal(row(text(), "cratejoy").on, "2/3");
+  assert.equal(row(text(), "cratejoy").wk_used, "57%");
+  assert.equal(row(text(), "cratejoy")["5h_used"], "100%");
+  assert.equal(row(text(), "cratejoy").flags, "5h_full");
+  assert.match(text(), /cratejoy: \$12\.00 in workspace credits · \$48\.00\/day over 1h/);
+  assert.doesNotMatch(text(), /^signed-out\s+blocked/m);
+
+  signedOut.usage = teamReading(NOW - 2 * hour, null, 58);
+  assert.equal(selected().money.credits.balanceVisible, false);
+  assert.equal(selected().money.credits.spendPerDay, undefined);
+  assert.match(text(), /cratejoy: Workspace credits on, balance not visible to this login/);
+  assert.doesNotMatch(text(), /\/day/);
+
+  signedOut.usage = { ok: false, status: 429, observedAtMs: NOW - hour, allowed: false, rateLimitReachedType: "workspace_limit" };
+  assert.equal(selected().usage.status, 429);
+  assert.equal(selected().usage.rateLimitReachedType, "workspace_limit");
+  assert.equal(selected().status, "limited");
+  assert.equal(selected().money.kind, "none");
+  assert.equal(pool().counts.limited, 1);
+  assert.equal(pool().counts.credits, 0);
+  assert.match(text(), /CODEX: 2 accounts · 1 ready · 0 on credits · 1 at a limit · 0 not signed in anywhere/);
+});
+
 test("cluster Codex shows no pool row when every account is blocked", () => {
   const text = renderClusterStatusText([
     { name: "m5", view: { accounts: [codex("blocked", "blocked")] }, claude: { accounts: [] } },
@@ -168,6 +236,23 @@ test("cluster Codex shows no pool row when every account is blocked", () => {
   assert.match(codexText, /CODEX: 0 accounts/);
   assert.doesNotMatch(codexText, /^blocked\s|^pool\s/m);
   assert.match(codexText, /Pool: no weekly usage readings\n$/);
+});
+
+test("cluster text shows a workspace credit reading even when every local login is blocked", () => {
+  const account = {
+    ...codex("cratejoy", "blocked"),
+    usage: {
+      ok: true, observedAtMs: NOW, limitReached: true,
+      credits: { hasCredits: true, balanceVisible: false },
+    },
+    operator: { status: "blocked", eligible: false },
+  };
+  const reports = [{ name: "m5", view: { accounts: [account] } }];
+  const text = renderClusterStatusText(reports, { nowMs: NOW });
+  assert.match(text, /cratejoy\s+blocked\s+0\/1.*last reading on credits/);
+  assert.match(text, /cratejoy: Workspace credits on, balance not visible to this login/);
+  assert.match(text, /0 on credits · 0 at a limit · 1 not signed in anywhere/);
+  assert.match(text, /Pool: no weekly usage readings/);
 });
 
 test("cluster status combines every machine into one row per account with one machines cell", async () => {
@@ -474,6 +559,7 @@ test("cluster status --json gives one pool from every machine's freshest reading
     readings: "every machine",
     accountRows: [{
       label: "workspace",
+      money: { kind: "none", state: "unavailable", credits: null },
       observation: { observedAtMs: NOW, buckets: [{ id: "gemini-weekly", remainingFraction: 0.8 }] },
       machines: {
         m5: { status: "ready", availability: "ready" },

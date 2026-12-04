@@ -17,6 +17,7 @@ import {
   releaseRedisCacheLock,
   writeCachedProviderUsage,
 } from "../status/redis-cache.js";
+import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, projectCodexUsageMoney } from "./money.js";
 
 export async function fetchXaiUsageSnapshot({
   accessToken,
@@ -85,10 +86,10 @@ export async function fetchCodexUsageSnapshot({
 
   if (!res.ok) {
     let error;
-    let rateLimitMetadata = {};
+    let moneyFields = projectCodexUsageMoney(null);
     try {
       const data = await res.json();
-      rateLimitMetadata = extractCodexRateLimitMetadata(data);
+      moneyFields = extractCodexUsageMoney(data);
       const rawError = data?.error?.message ?? data?.message ?? data?.detail;
       if (typeof rawError === "string" && rawError.trim()) {
         error = rawError.trim();
@@ -102,12 +103,11 @@ export async function fetchCodexUsageSnapshot({
       status: res.status,
       tokenExpired: res.status === 401 || res.status === 403,
       ...(error ? { error } : {}),
-      ...rateLimitMetadata,
+      ...moneyFields,
     };
   }
 
   const data = await res.json();
-  const rateLimitMetadata = extractCodexRateLimitMetadata(data);
   const resetCreditsAvailableRaw = data?.rate_limit_reset_credits?.available_count;
   const resetCreditsAvailable = Number.isInteger(resetCreditsAvailableRaw) && resetCreditsAvailableRaw >= 0
     ? resetCreditsAvailableRaw
@@ -135,56 +135,43 @@ export async function fetchCodexUsageSnapshot({
     });
   }
 
-  let plan = data?.plan_type;
-  const balanceRaw = data?.credits?.balance;
-  if (balanceRaw !== undefined && balanceRaw !== null) {
-    const balance = typeof balanceRaw === "number" ? balanceRaw : parseFloat(balanceRaw) || 0;
-    plan = plan ? `${plan} ($${balance.toFixed(2)})` : `$${balance.toFixed(2)}`;
-  }
-
   return {
     provider: OPENAI_CODEX_PROVIDER,
     ok: true,
     windows,
-    plan,
+    plan: normalizeCodexPlan(data?.plan_type),
     ...(resetCreditsAvailable !== null ? { resetCreditsAvailable } : {}),
-    ...rateLimitMetadata,
+    ...extractCodexUsageMoney(data),
   };
 }
 
-export function extractCodexRateLimitMetadata(data) {
-  const metadata = {};
-  const rateLimit = isObject(data?.rate_limit) ? data.rate_limit : {};
-  const allowed =
-    typeof data?.allowed === "boolean"
-      ? data.allowed
-      : typeof rateLimit.allowed === "boolean"
-        ? rateLimit.allowed
-        : undefined;
-  const limitReached =
-    typeof data?.limit_reached === "boolean"
-      ? data.limit_reached
-      : typeof rateLimit.limit_reached === "boolean"
-        ? rateLimit.limit_reached
-        : undefined;
-  const rateLimitReachedTypeRaw =
-    typeof data?.rate_limit_reached_type === "string"
-      ? data.rate_limit_reached_type
-      : typeof rateLimit.rate_limit_reached_type === "string"
-        ? rateLimit.rate_limit_reached_type
-        : "";
-  const rateLimitReachedType = rateLimitReachedTypeRaw.trim();
+function extractCodexUsageMoney(data) {
+  return projectCodexUsageMoney({
+    ...extractCodexRateLimitMetadata(data),
+    credits: isObject(data?.credits) ? {
+      hasCredits: data.credits.has_credits,
+      unlimited: data.credits.unlimited,
+      overageLimitReached: data.credits.overage_limit_reached,
+      balance: data.credits.balance,
+      balanceVisible: data.credits.balance_visible,
+    } : null,
+    spendControl: isObject(data?.spend_control) ? {
+      reached: data.spend_control.reached,
+      individualLimit: data.spend_control.individual_limit,
+    } : null,
+  });
+}
 
-  if (allowed !== undefined) {
-    metadata.allowed = allowed;
-  }
-  if (limitReached !== undefined) {
-    metadata.limitReached = limitReached;
-  }
-  if (rateLimitReachedType) {
-    metadata.rateLimitReachedType = rateLimitReachedType;
-  }
-  return metadata;
+export function extractCodexRateLimitMetadata(data) {
+  const rateLimit = data?.rate_limit;
+  const topLevelType = data?.rate_limit_reached_type;
+  return {
+    allowed: typeof rateLimit?.allowed === "boolean" ? rateLimit.allowed : data?.allowed,
+    limitReached: rateLimit?.limit_reached === true || data?.limit_reached === true,
+    rateLimitReachedType: typeof topLevelType === "string" && topLevelType.trim()
+      ? topLevelType
+      : rateLimit?.rate_limit_reached_type,
+  };
 }
 
 const CLAUDE_LIMIT_KINDS = new Set(["session", "weekly_all", "weekly_scoped"]);
@@ -415,9 +402,15 @@ export function getCodexUsagePercents(snapshot) {
     return { primaryUsedPct: 100, secondaryUsedPct: 100 };
   }
   const windows = Array.isArray(snapshot.windows) ? snapshot.windows : [];
+  const codex = !snapshot.provider || snapshot.provider === OPENAI_CODEX_PROVIDER;
+  const week = codex ? findCodexWeekWindow(windows) : null;
+  const session = codex ? findCodexSessionWindow(windows) : null;
+  // Keep primary as the short window when there is one, regardless of WHAM order.
+  const primary = session ?? (week && windows.length > 1 ? windows.find((window) => window !== week) : windows[0]);
+  const secondary = week ?? (session ? windows.find((window) => window !== primary) : windows[1]);
   return {
-    primaryUsedPct: clampPercent(windows[0]?.usedPercent ?? 0),
-    secondaryUsedPct: clampPercent(windows[1]?.usedPercent ?? 0),
+    primaryUsedPct: clampPercent(primary?.usedPercent ?? 0),
+    secondaryUsedPct: clampPercent(secondary === primary ? 0 : secondary?.usedPercent ?? 0),
   };
 }
 
@@ -483,10 +476,6 @@ export async function probeUsageSnapshotsByProvider(state, { fetchJsonWithTimeou
   return usageByProvider;
 }
 
-function hasUsableUsage(value) {
-  return value?.ok === true && Array.isArray(value.windows) && value.windows.length > 0;
-}
-
 function codexUsageUnavailable() {
   return {
     provider: OPENAI_CODEX_PROVIDER,
@@ -530,7 +519,7 @@ export async function collectCodexUsageSnapshots({
       continue;
     }
     const cachedEntry = cached[label];
-    const cacheMatches = cachedEntry?.identityBinding === identityBinding && hasUsableUsage(cachedEntry.usage);
+    const cacheMatches = cachedEntry?.identityBinding === identityBinding && hasCodexUsageObservation(cachedEntry.usage);
     const lastAttemptAtMs = Number(cachedEntry?.lastAttemptAtMs);
     const attemptAgeMs = Number.isFinite(lastAttemptAtMs) ? nowMs - lastAttemptAtMs : null;
     const usageObservedAtMs = Number(cachedEntry?.usageObservedAtMs);
@@ -573,9 +562,13 @@ export async function collectCodexUsageSnapshots({
 
   for (const [label, { identityBinding, cachedEntry, cacheMatches }] of credentialFacts) {
     const live = liveCodex[label] ?? codexUsageUnavailable();
-    if (hasUsableUsage(live)) {
+    // Do not let a cached credit reading override a fresh provider stop.
+    if (hasCodexUsageObservation(live)) {
+      const plan = normalizeCodexPlan(live.plan) ?? (cacheMatches ? normalizeCodexPlan(cachedEntry.subscriptionType) : null);
       resolvedCodex[label] = {
         ...live,
+        ...projectCodexUsageMoney(live),
+        plan,
         source: "live",
         stale: false,
         observedAtMs: nowMs,
@@ -583,7 +576,7 @@ export async function collectCodexUsageSnapshots({
       };
       nextCacheEntries[label] = {
         identityBinding,
-        subscriptionType: normalizeCodexPlan(live.plan),
+        subscriptionType: plan,
         usageObservedAtMs: nowMs,
         lastAttemptAtMs: nowMs,
         usage: live,

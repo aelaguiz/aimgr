@@ -8,7 +8,8 @@ import { CODEX_LOCAL_AUTHORITY, readLocalCodexCredential } from "../credentials/
 import { prepareCodexAccountState } from "../privacy/codex-account-state.js";
 import { readCodexEnvironment } from "../privacy/codex-environment.js";
 import { appendOpenaiCodexHistory, collectCodexPoolStatusWithExhaustionHistory, recordOpenaiCodexBlockedSelectionHistory } from "../pool/history.js";
-import { pickLeastUsedCodexPoolLabel, pickNextBestLocalCliPoolLabel, rankPoolCandidates } from "../pool/ranking.js";
+import { findCodexWeekWindow } from "../pool/money.js";
+import { pickCodexWorkspaceCreditLabel, pickLeastUsedCodexPoolLabel, pickNextBestLocalCliPoolLabel, rankPoolCandidates } from "../pool/ranking.js";
 import { collectCodexUsageSnapshots, probeUsageSnapshotsByProvider } from "../pool/usage.js";
 import { discoverStatusConfiguredOpenclawCodexAgents, getCodexTargetState, getOpenclawAssignments, getOpenclawTargetState } from "../state/accounts.js";
 import { ensureStateShape } from "../state/schema.js";
@@ -149,10 +150,8 @@ export function buildWarningsFromCodexTargetStatus(status) {
 }
 
 export function getWeeklyRemainingPctFromUsageSnapshot(snapshot) {
-  if (!snapshot || snapshot.ok !== true) return null;
-  const windows = Array.isArray(snapshot.windows) ? snapshot.windows : [];
-  if (windows.length === 0) return null;
-  return clampPercent(100 - Number(windows[0]?.usedPercent ?? 0));
+  const week = snapshot?.ok === true ? findCodexWeekWindow(snapshot.windows) : null;
+  return week ? clampPercent(100 - Number(week.usedPercent ?? 0)) : null;
 }
 
 export function buildCodexWatchNonfatalWarnings(status) {
@@ -309,6 +308,7 @@ export async function activateCodexPoolSelection({
   usageByProvider: usageByProviderOverride,
   probeUsageSnapshotsByProviderImpl = probeUsageSnapshotsByProvider,
   avoidCurrentLabel = false,
+  reuseCurrentLabel = false,
   selectLeastUsed = false,
 }) {
   ensureStateShape(state);
@@ -336,10 +336,13 @@ export async function activateCodexPoolSelection({
   });
   const currentTarget = readCodexCliTargetStatus({ state, homeDir, env });
   const currentLabel = currentTarget.inferredLabel ?? currentTarget.activeLabel ?? null;
-  const selectionEligibleLabels =
+  const usingWorkspaceCredits = poolStatus.eligibleLabels.length === 0 && poolStatus.creditLabels.length > 0;
+  const tierLabels = usingWorkspaceCredits ? poolStatus.creditLabels : poolStatus.eligibleLabels;
+  const preferredLabels =
     avoidCurrentLabel && currentLabel
-      ? poolStatus.eligibleLabels.filter((label) => label !== currentLabel)
-      : poolStatus.eligibleLabels;
+      ? tierLabels.filter((label) => label !== currentLabel)
+      : tierLabels;
+  const selectionEligibleLabels = reuseCurrentLabel && preferredLabels.length === 0 ? tierLabels : preferredLabels;
 
   if (poolStatus.labels.length === 0) {
     throw new Error(
@@ -365,7 +368,7 @@ export async function activateCodexPoolSelection({
     return { status: "blocked", receipt, wrote: false };
   }
 
-  if (poolStatus.eligibleLabels.length === 0) {
+  if (tierLabels.length === 0) {
     const currentAccount = currentLabel ? poolStatus.byLabel[currentLabel] : null;
     const currentCredential = currentLabel ? getCodexCredential(state, currentLabel) : null;
     const currentAuthMatches = Boolean(
@@ -437,17 +440,17 @@ export async function activateCodexPoolSelection({
   }
 
   let selection;
-  if (selectLeastUsed) {
+  if (selectLeastUsed || usingWorkspaceCredits) {
     const recentRotationLabels = (Array.isArray(state.pool?.openaiCodex?.history)
       ? state.pool.openaiCodex.history
       : [])
       .filter((entry) => entry?.kind === "selection" && (entry?.status === "activated" || entry?.status === "noop"))
       .map((entry) => entry.label)
       .filter((label) => typeof label === "string" && label.trim());
-    selection = pickLeastUsedCodexPoolLabel({
+    const pick = usingWorkspaceCredits ? pickCodexWorkspaceCreditLabel : pickLeastUsedCodexPoolLabel;
+    selection = pick({
       labels: selectionEligibleLabels,
       usage: usageByLabel,
-      avoidLabel: avoidCurrentLabel ? currentLabel : null,
       recentLabels: recentRotationLabels,
     });
   } else {
@@ -465,7 +468,7 @@ export async function activateCodexPoolSelection({
     });
     selection = pickNextBestLocalCliPoolLabel({
       rankedCandidates,
-      avoidLabel: avoidCurrentLabel ? currentLabel : null,
+      codexUsage: usageByLabel,
     });
   }
   if (!selection) {
@@ -504,7 +507,7 @@ export async function activateCodexPoolSelection({
       status,
       label: selection.label,
       accountId: activated.accountId,
-      hadSpareEligibleCapacity: poolStatus.eligibleLabels.length > 1,
+      hadSpareEligibleCapacity: tierLabels.length > 1,
       reason: selection.keptCurrent ? "kept_current" : "next_best",
     },
   ]);

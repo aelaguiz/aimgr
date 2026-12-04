@@ -92,7 +92,9 @@ test("status reports Antigravity grant state, launch readiness and shared labels
   ]);
   assert.deepEqual(pools.agy, {
     readings: "this machine",
-    accountRows: agy.connections.map((connection) => ({ ...connection, observation: null })),
+    accountRows: agy.connections.map((connection) => ({
+      ...connection, observation: null, money: { kind: "none", state: "unavailable", credits: null },
+    })),
   });
   assert.match(text, /ANTIGRAVITY \(4\).*quota unavailable/);
   assert.match(text, /connected\s+local grant present/);
@@ -132,7 +134,7 @@ test("plain status shows coordination provenance and canonical account facts", (
     accounts: [{
       label: "boss",
       provider: "openai-codex",
-      plan: "pro ($1.50)",
+      plan: "pro",
       operator: { status: "ready" },
       credentials: { expiresAt: new Date(nowMs + 8 * 86_400_000).toISOString(), expiresIn: "8d" },
       lock: { status: "free", source: "redis" },
@@ -141,8 +143,8 @@ test("plain status shows coordination provenance and canonical account facts", (
         source: "cache",
         resetCreditsAvailable: 3,
         windows: [
-          { usedPercent: 12, resetAt: nowMs + 2 * 3_600_000 },
-          { usedPercent: 34, resetAt: nowMs + 5 * 86_400_000 },
+          { label: "5h", usedPercent: 34, resetAt: nowMs + 3_600_000 },
+          { label: "Week", usedPercent: 12, resetAt: nowMs + 2 * 3_600_000 },
         ],
       },
     }],
@@ -176,8 +178,8 @@ test("plain status shows coordination provenance and canonical account facts", (
 
   assert.match(text, /^COORDINATION redis=live\n\nCODEX ACCOUNTS \(1\)/);
   assert.match(text, /resets\s+provider/);
-  assert.match(text, /boss\s+ready\s+pro \(\$1\.50\)\s+free\s+--\s+8d\s+12%\s+2\.0h\s+3\s+openai-codex\s+cache/);
-  assert.match(text, /\npool\s+--\s+--\s+--\s+--\s+8d\s+12%\s+2\.0h.*\nPool: 0\.5 Pro Max weeks \(a pro account counts 0\.46\) · 0\.1 used \(12%\) · 0\.4 left \(88%\)/);
+  assert.match(text, /boss\s+ready\s+pro\s+free\s+--\s+8d\s+34%\s+1\.0h\s+12%\s+2\.0h\s+3\s+openai-codex\s+cache/);
+  assert.match(text, /\npool\s+--\s+--\s+--\s+--\s+8d\s+34%\s+--\s+12%\s+2\.0h.*\nPool: 0\.5 Pro Max weeks \(a pro account counts 0\.46\) · 0\.1 used \(12%\) · 0\.4 left \(88%\)/);
   assert.match(text, /\npool\s+--\s+--\s+23%\s+--\s+45%\s+6\.0d\s+67%\s+--.*\nPool: 1\.0 Max 20x weeks · 0\.5 used \(45%\) · 0\.6 left \(55%\)/);
   assert.match(text, /CLAUDE: 0 ready · 0 limited · 1 in use · 0 needs you · 0 unknown/);
   assert.match(text, /pro7\s+IN USE\s+max\/max_20x\s+23%\s+3\.0h\s+45%\s+6\.0d\s+67%\s+6\.0d\s+--\s+--\s+2m\s+unknown\s+--\s+session active/);
@@ -196,7 +198,7 @@ test("pool capacity reports weighted weekly resets for visible accounts with rea
     operator: { status },
     credentials: {},
     lock: { status: "free" },
-    usage: { ok: true, source: "cache", windows: [{ usedPercent, resetAt: nowMs + resetInMs }] },
+    usage: { ok: true, source: "cache", windows: [{ label: "Week", usedPercent, resetAt: nowMs + resetInMs }] },
   });
   const claude = (label, windows) => ({
     label,
@@ -213,8 +215,8 @@ test("pool capacity reports weighted weekly resets for visible accounts with rea
     nowMs,
     redis: { status: "live" },
     accounts: [
-      codex("full", "ready", 100, 3 * hour),
-      codex("half", "reauth", 50, 23 * hour),
+      codex("full", "limited", 100, 3 * hour),
+      codex("half", "ready", 50, 23 * hour),
       codex("later", "ready", 60, 30 * hour),
       codex("blocked", "blocked", 90, 1 * hour),
     ],

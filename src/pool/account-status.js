@@ -6,7 +6,7 @@ import { isObject, normalizeLabel, normalizeProviderId } from "../core/normalize
 import { buildClaudeCredentialSummaryFromBundle, hasCompleteClaudeNativeBundle } from "../credentials/claude-bundle.js";
 import { getAnthropicCredentialView } from "../credentials/anthropic.js";
 import { resolveAnthropicBlockedReasonForStatus } from "../credentials/claude-native.js";
-import { getCodexUsagePercents } from "./usage.js";
+import { hasCodexUsageStop, isCodexPlanLimitReached } from "./money.js";
 
 export function derivePoolAccountStatus({ account, label, credentials, browserFacts, now }) {
   const snapshotNow = Number.isFinite(Number(now)) ? Number(now) : Date.now();
@@ -170,21 +170,14 @@ export function derivePoolAccountStatus({ account, label, credentials, browserFa
   };
 }
 
-export function isUsageSnapshotExhausted(snapshot) {
-  if (!snapshot) return false;
-  if (isUsageSnapshotHardRateLimited(snapshot)) return true;
-  if (snapshot.ok !== true) return false;
-  const { primaryUsedPct, secondaryUsedPct } = getCodexUsagePercents(snapshot);
-  return primaryUsedPct >= 95 || secondaryUsedPct >= 95;
+export function isUsageSnapshotExhausted(snapshot, provider = snapshot?.provider) {
+  // Claude's legacy pool only considers its two shared windows, not scoped model limits.
+  const usage = provider === ANTHROPIC_PROVIDER && Array.isArray(snapshot?.windows)
+    ? { ...snapshot, windows: snapshot.windows.slice(0, 2) }
+    : snapshot;
+  return isUsageSnapshotHardRateLimited(usage) || isCodexPlanLimitReached(usage);
 }
 
 export function isUsageSnapshotHardRateLimited(snapshot) {
-  if (!snapshot) return false;
-  if (snapshot.ok !== true) {
-    return snapshot.status === 429 || snapshot.status === 409 || /rate limit|usage limit|too many requests|exhaust/i.test(String(snapshot.error ?? ""));
-  }
-  if (snapshot.allowed === false || snapshot.limitReached === true) return true;
-  if (typeof snapshot.rateLimitReachedType === "string" && snapshot.rateLimitReachedType.trim()) return true;
-  const { primaryUsedPct, secondaryUsedPct } = getCodexUsagePercents(snapshot);
-  return primaryUsedPct >= 100 || secondaryUsedPct >= 100;
+  return hasCodexUsageStop(snapshot);
 }

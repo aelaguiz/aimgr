@@ -30,6 +30,7 @@ import {
   selectLeastUsedUnlockedClaudeAccount,
 } from "../../src/status/claude-redis-view.js";
 import {
+  AIMGR_PROVIDER_USAGE_CACHE_VERSION,
   AIMGR_REDIS_CACHE_MAX_BYTES,
   AIMGR_REDIS_STATUS_CACHE_KIND,
   readRedisCacheEnvelope,
@@ -485,7 +486,7 @@ test("Claude status ignores legacy credential leases, avoids web fallback, and r
 
   const cache = readRedisCacheEnvelope({ homeDir, cachePath });
   assert.equal(cache.envelope.statusView.generatedAt, "safe");
-  assert.equal(cache.envelope.providerUsage.version, 1);
+  assert.equal(cache.envelope.providerUsage.version, AIMGR_PROVIDER_USAGE_CACHE_VERSION);
   assert.ok(cache.envelope.providerUsage.providers.anthropic.ready);
   assert.equal(fs.statSync(cachePath).mode & 0o777, 0o600);
   const serializedCache = fs.readFileSync(cachePath, "utf8");

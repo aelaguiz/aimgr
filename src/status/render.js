@@ -1,6 +1,7 @@
 import { isObject } from "../core/normalize.js";
 import { renderAccountNotes } from "./account-notes.js";
 import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
+import { findCodexSessionWindow, findCodexWeekWindow, resolveAccountMoney } from "../pool/money.js";
 import { buildClaudeStatusAccountTable, renderClaudeStatusAccountTable } from "./claude-redis-view.js";
 import { formatClaudeEgress, formatClaudeProxyHealth, hasNoLocalClaudeRoute } from "./claude-egress.js";
 import {
@@ -9,12 +10,15 @@ import {
   buildStatusAccountFlags,
   buildStatusPool,
   buildStatusPoolAccountTableRow,
+  formatCodexCreditsLine,
+  formatCodexStatus,
   formatInteractiveLoginSummary,
   formatPoolCapacityLines,
   formatStatusAccountExpiryCell,
   formatStatusAccountResetCell,
   formatStatusAccountUsedCell,
   formatStatusTable,
+  isCodexSignedIn,
   readStatusAccountResetCredits,
   renderCurrentCodexUsageText,
   renderLocalAgyStatusLines,
@@ -22,8 +26,9 @@ import {
 
 export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
   const weights = codex ? PLAN_WEEK_WEIGHTS.codex : PLAN_WEEK_WEIGHTS.claude;
-  const entries = accounts.map((account) => {
-    const planKey = codex ? account.plan?.split(" ")[0] : account.plan?.split("/").at(-1);
+  const money = accounts.map((account) => account.money ?? resolveAccountMoney(account, account.usage));
+  const entries = accounts.map((account, index) => {
+    const planKey = codex ? account.plan : account.plan?.split("/").at(-1);
     const knownPlan = Object.hasOwn(weights, planKey);
     const usage = account.usage;
     const windows = usage?.ok === true ? usage.windows : null;
@@ -31,38 +36,52 @@ export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
       weight: knownPlan ? weights[planKey] : 1,
       planKey: planKey === "--" ? null : planKey,
       knownPlan,
-      week: windows?.[codex ? 0 : 1] ?? null,
-      session: codex ? null : windows?.[0] ?? null,
+      week: codex ? findCodexWeekWindow(windows) : windows?.[1] ?? null,
+      session: codex ? findCodexSessionWindow(windows) : windows?.[0] ?? null,
       observedAtMs: usage?.observedAtMs ?? usage?.usageObservedAtMs,
+      ...(codex ? { countsTowardPool: isCodexSignedIn(account.operator?.status) && money[index].kind !== "workspace_credits" } : {}),
     };
   });
-  const accountRows = accounts.map((account, index) => buildPoolAccountRow(entries[index], {
-    label: account.label,
-    status: account.operator?.status || "unknown",
-    plan: account.plan || "--",
-    resetCredits: codex ? readStatusAccountResetCredits(account.usage) : null,
+  const accountRows = accounts.map((account, index) => ({
+    ...buildPoolAccountRow(entries[index], {
+      label: account.label,
+      status: account.operator?.status || "unknown",
+      plan: account.plan || "--",
+      resetCredits: codex && isCodexSignedIn(account.operator?.status) ? readStatusAccountResetCredits(account.usage) : null,
+    }),
+    money: structuredClone(money[index]),
+    ...(entries[index].countsTowardPool === false ? { countsTowardPool: false } : {}),
   }));
-  const ready = accountRows.filter((row) => row.status === "ready").length;
+  const count = (status) => accountRows.filter((row) => row.status === status).length;
   const smallerPlan = codex ? "pro" : "team";
   const pool = buildStatusPool(entries, accountRows, now, {
     unit: codex ? "Pro Max weeks" : "Max 20x weeks",
     weightNote: entries.some((entry) => entry.planKey === smallerPlan)
       ? `a ${smallerPlan} account counts ${weights[smallerPlan]}` : "",
     counts: {
-      ready,
-      limited: codex ? accounts.length - ready : accountRows.filter((row) => row.status === "limited").length,
-      needsLogin: accountRows.filter((row) => row.status === "reauth").length,
+      ready: count("ready"),
+      limited: count("limited"),
+      needsLogin: count("reauth"),
+      ...(codex ? { credits: count("credits"), blocked: count("blocked") } : {}),
     },
     fable: codex ? null : { usedPercent: null, atLimit: 0 },
     resetCredits: codex ? accountRows.reduce((total, row) => total + (row.resetCredits ?? 0), 0) : null,
   });
+  if (codex) {
+    pool.poolOptions.excludedAccountCount = accountRows.filter((row) => row.money.kind === "workspace_credits").length;
+    if (pool.poolOptions.excludedAccountCount > 0) {
+      const count = pool.poolOptions.excludedAccountCount;
+      pool.poolOptions.excluded = `${count} ${count === 1 ? "account" : "accounts"} on workspace credits`;
+    }
+  }
   return { ...pool, accounts, entries };
 }
 
 export function buildStatusAccountTables(view, { claudeUsageStatus, includeBlocked = false } = {}) {
   const now = view?.nowMs ?? Date.now();
   const accounts = Array.isArray(view?.accounts) ? view.accounts : [];
-  const visibleAccounts = accounts.filter((account) => includeBlocked || account?.operator?.status !== "blocked");
+  const visibleAccounts = accounts.filter((account) => includeBlocked || account?.operator?.status !== "blocked"
+    || (account.provider === OPENAI_CODEX_PROVIDER && account.credentials?.status === "ok" && account.lock?.status === "held"));
   const codex = buildStatusAccountTable(
     visibleAccounts.filter((account) => account?.provider === OPENAI_CODEX_PROVIDER), now, { codex: true },
   );
@@ -81,27 +100,31 @@ export function buildStatusAccountTables(view, { claudeUsageStatus, includeBlock
 
 function pushStatusAccountTable(lines, { heading, table, now, codex = false, includeBlocked = false }) {
   const { accounts, entries, pool, poolOptions } = table;
-  lines.push(`${heading} (${accounts.length})`);
-  const windowHeaders = codex ? ["wk_used", "wk_in"] : ["5h_used", "5h_in", "wk_used", "wk_in"];
+  const { ready, limited, credits, needsLogin } = pool.counts;
+  lines.push(`${heading} (${accounts.length})` + (codex
+    ? ` · ${ready} ready · ${credits} on credits · ${limited} at a limit · ${needsLogin} need sign-in again` : ""));
+  const windowHeaders = ["5h_used", "5h_in", "wk_used", "wk_in"];
+  const session = codex ? findCodexSessionWindow : 0;
+  const week = codex ? findCodexWeekWindow : 1;
   const accountRows = [
     ["label", "st", "plan", "lock", "login", "exp", ...windowHeaders, "resets", "provider", "usage_src", "flags"],
     ...accounts.map((account, index) => [
       pool.accountRows[index].label,
-      pool.accountRows[index].status,
+      codex ? formatCodexStatus(pool.accountRows[index].status) : pool.accountRows[index].status,
       pool.accountRows[index].plan,
       account.lock?.status || "unknown",
       formatInteractiveLoginSummary(account.login) || "--",
       formatStatusAccountExpiryCell(account.credentials?.expiresIn),
-      formatStatusAccountUsedCell(account.usage, 0),
-      formatStatusAccountResetCell(account.usage, 0, now),
-      ...(codex ? [] : [
-        formatStatusAccountUsedCell(account.usage, 1),
-        formatStatusAccountResetCell(account.usage, 1, now),
-      ]),
+      formatStatusAccountUsedCell(account.usage, session),
+      formatStatusAccountResetCell(account.usage, session, now),
+      formatStatusAccountUsedCell(account.usage, week),
+      formatStatusAccountResetCell(account.usage, week, now),
       String(pool.accountRows[index].resetCredits ?? "--"),
       account.provider || "unknown",
       account.usage?.source || "unavailable",
       [buildStatusAccountFlags(account),
+        ...(codex && !pool.accountRows[index].money.credits && (account.usage?.ok || account.usage?.observedAtMs > 0)
+          ? ["credits not reported"] : []),
         ...(includeBlocked && account.operator?.status === "blocked" && account.credentials?.status
           ? [`auth=${account.credentials.status}`] : []),
         ...(account.provider === ANTHROPIC_PROVIDER ? [`proxy=${formatClaudeEgress(account.egress)}`] : []),
@@ -110,9 +133,16 @@ function pushStatusAccountTable(lines, { heading, table, now, codex = false, inc
       ].filter(Boolean).join(" "),
     ]),
   ];
-  if (accounts.length > 0) accountRows.push(buildStatusPoolAccountTableRow(accounts, entries, pool, now, { codex }));
+  if (accounts.length > 0) accountRows.push(buildStatusPoolAccountTableRow(accounts, entries, pool, now));
   lines.push(...formatStatusTable(accountRows));
   lines.push(...formatPoolCapacityLines(pool, poolOptions));
+  if (codex) {
+    for (const [index, account] of accounts.entries()) {
+      const money = pool.accountRows[index].money;
+      const line = money.credits && formatCodexCreditsLine({ ...account, money });
+      if (line) lines.push(`${account.label}: ${line}`);
+    }
+  }
 }
 
 export function renderStatusText(view, {

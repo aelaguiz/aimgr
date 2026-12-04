@@ -24,6 +24,7 @@ import { buildClaudeCredentialSummaryFromBundle } from "../credentials/claude-bu
 import { getAnthropicCredentialView } from "../credentials/anthropic.js";
 import { decodeJwtPayload } from "../credentials/jwt.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
+import { getCodexUsageRejectionStatus, projectCodexUsageMoney, resolveAccountMoney } from "../pool/money.js";
 import { collectCodexUsageSnapshots, probeUsageSnapshotsByProvider } from "../pool/usage.js";
 import { loadLocalState } from "../state/local-state.js";
 import { readClaudeCliTargetStatus } from "../targets/claude-status.js";
@@ -38,6 +39,7 @@ import { claudeBindingRequiresProxy, readClaudeOfflineBinding } from "../network
 import { CLAUDE_ROUTE_ERROR_CODES } from "../network/claude-egress-policy.js";
 import { recordStatusPoolPace } from "./pool-pace.js";
 import { buildStatusAccountTables } from "./render.js";
+import { isCodexSignedIn, previousCodexCreditBalance, readCodexCreditBalance, withCodexCreditSpend } from "./table.js";
 import {
   AIMGR_REDIS_STATUS_CACHE_KIND,
   acquireRedisCacheLock,
@@ -75,14 +77,14 @@ function safeTimestamp(value) {
   return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
 }
 
-function projectUsage(value, provider) {
+export function projectUsage(value, provider) {
   const windows = Array.isArray(value?.windows)
     ? value.windows.slice(0, 16).map((window) => {
-        const rawLabel = safeText(window?.label);
+        const rawLabel = safeText(window?.label ?? window?.name);
         const label = provider === OPENAI_CODEX_PROVIDER && rawLabel === "168h" ? "Week" : rawLabel;
         const usedPercent = Number(window?.usedPercent);
         if (!label || !Number.isFinite(usedPercent)) return null;
-        const resetAt = Number(window?.resetAt);
+        const resetAt = window?.resetAt == null ? Number.NaN : Number(window.resetAt);
         return {
           label,
           usedPercent: Math.max(0, Math.min(100, usedPercent)),
@@ -96,13 +98,15 @@ function projectUsage(value, provider) {
   const ageMs = Number(value?.ageMs);
   const observedAtMs = Number(value?.observedAtMs ?? value?.usageObservedAtMs);
   const resetCreditsAvailable = value?.resetCreditsAvailable;
+  const codex = provider === OPENAI_CODEX_PROVIDER;
   return {
-    provider: safeToken(value?.provider) ?? null,
-    ok: value?.ok === true && windows.length > 0,
-    status: safeToken(value?.status) ?? "unavailable",
+    provider: safeToken(value?.provider) ?? provider,
+    ok: value?.ok === true && (codex || windows.length > 0),
+    status: (codex ? getCodexUsageRejectionStatus(value) : null) ?? safeToken(value?.status) ?? "unavailable",
     windows,
     source: safeToken(value?.source) ?? "unavailable",
     stale: value?.stale === true,
+    ...(codex ? projectCodexUsageMoney(value) : {}),
     ...(Number.isInteger(resetCreditsAvailable) && resetCreditsAvailable >= 0
       ? { resetCreditsAvailable }
       : {}),
@@ -116,7 +120,7 @@ function projectStatusAccount(value) {
   const provider = safeToken(value?.provider);
   if (!label || !provider) return null;
   const expiresAt = safeTimestamp(value?.credentials?.expiresAt);
-  return {
+  const account = {
     label,
     provider,
     ...(provider === OPENAI_CODEX_PROVIDER && /^[a-f0-9]{64}$/.test(value?.localAccountKey ?? "") ? { localAccountKey: value.localAccountKey } : {}),
@@ -138,6 +142,20 @@ function projectStatusAccount(value) {
       source: safeToken(value?.lock?.source) ?? "unavailable",
     },
   };
+  account.money = resolveAccountMoney(account, account.usage);
+  if (provider === OPENAI_CODEX_PROVIDER) {
+    if (isCodexSignedIn(account.operator.status)) {
+      account.operator = codexOperatorState(account.money, {
+        authorized: true, lockStatus: account.lock.status, eligible: account.operator.eligible,
+      });
+    }
+    if (account.usage.credits?.balanceVisible) {
+      const previous = previousCodexCreditBalance(readCodexCreditBalance(account.usage), [value.previousCreditBalance]);
+      if (previous) account.previousCreditBalance = previous;
+      account.money = withCodexCreditSpend(account);
+    }
+  }
+  return account;
 }
 
 function projectTarget(value, kind) {
@@ -280,10 +298,20 @@ function credentialStatusForCodex(record, nowMs) {
   return { status: ready ? "ok" : "missing", ready: Boolean(ready) };
 }
 
-function buildCodexAccounts({ snapshot, usageByLabel, lockedLabels, lockSource, nowMs }) {
+function codexOperatorState({ state }, { authorized, lockStatus, credentialStatus, eligible = true }) {
+  if (!authorized || lockStatus === "held") {
+    return { status: credentialStatus === "reauth_required" ? "reauth" : "blocked", eligible: false };
+  }
+  return {
+    status: state === "credits" || state === "limited" ? state : "ready",
+    eligible: eligible && state !== "limited",
+  };
+}
+
+function buildCodexAccounts({ snapshot, usageByLabel, lockedLabels, lockSource, nowMs, previousAccounts }) {
   return (snapshot?.credentials ?? []).filter((record) => record.provider === OPENAI_CODEX_PROVIDER).map((record) => {
     const credentials = credentialStatusForCodex(record, nowMs);
-    const usage = usageByLabel?.[record.label] ?? {
+    let usage = usageByLabel?.[record.label] ?? {
       provider: OPENAI_CODEX_PROVIDER,
       ok: false,
       status: "unavailable",
@@ -294,15 +322,20 @@ function buildCodexAccounts({ snapshot, usageByLabel, lockedLabels, lockSource, 
     const lockStatus = lockSource === "redis"
       ? lockedLabels.has(record.label) ? "held" : "free"
       : "unknown";
-    return {
+    const previous = previousAccounts.get(record.label);
+    const priorAccount = record.localAccountKey && previous?.localAccountKey === record.localAccountKey
+      ? projectStatusAccount(previous) : null;
+    const priorObservedAtMs = priorAccount?.usage.observedAtMs;
+    // Usage is an account-wide observation, not proof of a current local login.
+    // Keep it when this machine signs out, bound to the same opaque account.
+    if (!credentials.ready && priorObservedAtMs > (usage.observedAtMs ?? 0)) {
+      usage = { ...priorAccount.usage, source: "cache", stale: true, ageMs: Math.max(0, nowMs - priorObservedAtMs) };
+    }
+    const account = {
       label: record.label,
       provider: OPENAI_CODEX_PROVIDER,
       localAccountKey: record.localAccountKey ?? null,
-      plan: normalizeCodexPlan(usage.plan) ?? codexCredentialPlan(record.credential),
-      operator: {
-        status: credentials.ready && record.policy?.pool?.enabled !== false ? "ready" : credentials.status === "reauth_required" ? "reauth" : "blocked",
-        eligible: credentials.ready && record.policy?.pool?.enabled !== false && lockStatus !== "held",
-      },
+      plan: normalizeCodexPlan(usage.plan) ?? codexCredentialPlan(record.credential) ?? priorAccount?.plan ?? null,
       credentials: {
         status: credentials.status,
         source: "environment-local",
@@ -319,6 +352,20 @@ function buildCodexAccounts({ snapshot, usageByLabel, lockedLabels, lockSource, 
       },
       lock: { status: lockStatus, source: lockSource },
     };
+    account.money = resolveAccountMoney(account, account.usage);
+    account.operator = codexOperatorState(account.money, {
+      authorized: credentials.ready && record.policy?.pool?.enabled !== false,
+      credentialStatus: credentials.status,
+      lockStatus,
+    });
+    if (account.usage.credits?.balanceVisible) {
+      const priorBalance = previousCodexCreditBalance(readCodexCreditBalance(account.usage), [
+        readCodexCreditBalance(priorAccount?.usage), priorAccount?.previousCreditBalance,
+      ]);
+      if (priorBalance) account.previousCreditBalance = priorBalance;
+      account.money = withCodexCreditSpend(account);
+    }
+    return account;
   });
 }
 
@@ -327,7 +374,7 @@ function buildClaudeAccounts(claudeStatus) {
     const proxyProblem = claudeProxyHealthProblem(account);
     const launchable = !CLAUDE_ROUTE_ERROR_CODES.has(account.errorKind)
       && (account.credentialReady === true || account.credentialState === "credential_expired");
-    return {
+    const row = {
       label: account.label,
       provider: ANTHROPIC_PROVIDER,
       plan: formatClaudePlan(account),
@@ -355,6 +402,7 @@ function buildClaudeAccounts(claudeStatus) {
       },
       lock: account.lock,
     };
+    return { ...row, money: resolveAccountMoney(row, row.usage) };
   });
 }
 
@@ -405,6 +453,11 @@ export async function buildRedisStatusView({
   // The whole pool is `aim cluster status --json`.
   const withPools = (view, claudeUsageStatus) => {
     const tables = buildStatusAccountTables(view, { claudeUsageStatus, includeBlocked });
+    const byLabel = new Map(view.accounts.filter((account) => account.provider === ANTHROPIC_PROVIDER)
+      .map((account) => [account.label, account.money]));
+    for (const row of tables.claude.pool.accountRows) {
+      if (byLabel.has(row.label)) row.money = structuredClone(byLabel.get(row.label));
+    }
     const agy = parseAgyStatusReport(view.agy);
     const pools = {
       claude: tables.claude.pool,
@@ -412,7 +465,7 @@ export async function buildRedisStatusView({
       agy: {
         readings: "this machine",
         accountRows: agy?.connections.map(({ observation, ...connection }) => ({
-          ...connection, observation: observation ?? null,
+          ...connection, observation: observation ?? null, money: resolveAccountMoney(connection, null),
         })) ?? [],
       },
     };
@@ -499,6 +552,7 @@ export async function buildRedisStatusView({
       codexLockSource = "unavailable";
     }
 
+    const cachedAccounts = readCachedRedisStatusView({ homeDir, cachePath }).view?.accounts;
     const accounts = [
       ...buildCodexAccounts({
         snapshot,
@@ -506,6 +560,9 @@ export async function buildRedisStatusView({
         lockedLabels: lockedCodexLabels,
         lockSource: codexLockSource,
         nowMs,
+        previousAccounts: new Map((Array.isArray(cachedAccounts) ? cachedAccounts : [])
+          .filter((account) => account?.provider === OPENAI_CODEX_PROVIDER)
+          .map((account) => [account.label, account])),
       }),
       ...buildClaudeAccounts(claudeUsageStatus),
     ].sort((left, right) => left.label.localeCompare(right.label));

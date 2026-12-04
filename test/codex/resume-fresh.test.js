@@ -45,7 +45,7 @@ function usage(usedPercent) {
   };
 }
 
-function rolloutLines({ withSpawnEvent = false, compacted = false, spawnItemType = null } = {}) {
+function rolloutLines({ withSpawnEvent = false, compacted = false, spawnItemType = null, creatorAccountId } = {}) {
   return [
     {
       timestamp: "2026-09-17T10:00:00.000Z",
@@ -60,6 +60,7 @@ function rolloutLines({ withSpawnEvent = false, compacted = false, spawnItemType
         cli_version: "0.154.0-alpha.3",
         source: "cli",
         thread_source: "user",
+        creator_account_id: creatorAccountId,
         model_provider: "openai",
         history_mode: "paginated",
         context_window: { window_id: "01a0b222-95ce-7fa3-96d8-680acb15cb01" },
@@ -248,6 +249,71 @@ test("resume-fresh rotates, copies the thread into a new id, scrubs it, and resu
 
 });
 
+test("resume-fresh archives through the recorded creator, even when a third account was active", async (t) => {
+  const { home, codexHome, sourcePath, connectRedisStoreImpl } = await setup(
+    ["boss", "writer", "coder"], { creatorAccountId: "acct_1" },
+  );
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  await runCli(["codex", "use", "coder", "--home", home], { connectRedisStoreImpl, env: {} });
+  const launches = [];
+  const { exitCode } = await runCliWithExitCode(["codex", "resume-fresh", SOURCE_THREAD, "--archive-source", "--home", home], {
+    connectRedisStoreImpl,
+    probeUsageSnapshotsByProviderImpl: async () => ({
+      "openai-codex": { boss: usage(100), writer: usage(10), coder: usage(20) }, anthropic: {},
+    }),
+    env: { CODEX_THREAD_ID: SOURCE_THREAD },
+    spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "" }),
+    runCodexInteractiveImpl: async (request) => {
+      launches.push(request);
+      return { code: 0, signal: null };
+    },
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(launches.length, 2);
+  const [copy, archive] = launches;
+  assert.equal(copy.prepared.accountId, "acct_2");
+  assert.equal(copy.args.includes(SOURCE_THREAD), false);
+  assert.equal(archive.prepared.accountId, "acct_1");
+  assert.equal(archive.env.CODEX_HOME, archive.prepared.codexHome);
+  assert.equal(archive.env.CODEX_THREAD_ID, undefined);
+  assert.notEqual(archive.env.CODEX_HOME, copy.env.CODEX_HOME);
+  assert.deepEqual(archive.args, ["archive", SOURCE_THREAD]);
+  assert.equal(JSON.parse(fs.readFileSync(activeCodexAuthFile(home), "utf8")).tokens.account_id, "acct_2");
+  const [copiedRollout] = listCopiedRollouts({ codexHome, exclude: sourcePath });
+  const copiedMeta = JSON.parse(fs.readFileSync(copiedRollout, "utf8").split("\n")[0]);
+  assert.equal(copiedMeta.payload.creator_account_id, undefined);
+});
+
+for (const [creatorAccountId, reason] of [
+  [undefined, /does not record the creating account/],
+  ["unavailable-creator", /creating account needs a healthy local login/],
+]) {
+  test(`resume-fresh never guesses the archive account (${creatorAccountId ?? "missing creator"})`, async (t) => {
+    const { home, connectRedisStoreImpl, probeUsageSnapshotsByProviderImpl } = await setup(
+      ["boss", "writer"], { creatorAccountId },
+    );
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    await runCli(["codex", "use", "boss", "--home", home], { connectRedisStoreImpl, env: {} });
+    const launches = [];
+    const warnings = [];
+    const { exitCode } = await runCliWithExitCode(["codex", "resume-fresh", SOURCE_THREAD, "--archive-source", "--home", home], {
+      connectRedisStoreImpl,
+      probeUsageSnapshotsByProviderImpl,
+      env: {},
+      stderr: { write: (line) => warnings.push(line) },
+      spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "" }),
+      runCodexInteractiveImpl: async (request) => {
+        launches.push(request);
+        return { code: 0, signal: null };
+      },
+    });
+    assert.equal(exitCode, 0);
+    assert.deepEqual(launches.map((request) => request.prepared.accountId), ["acct_2"]);
+    assert.equal(launches[0].args.includes(SOURCE_THREAD), false);
+    assert.match(warnings.join(""), reason);
+  });
+}
+
 test("resume-fresh chains: the copy becomes the next source and the account rotates again", async () => {
   const { home, codexHome, sourcePath, connectRedisStoreImpl, probeUsageSnapshotsByProviderImpl } = await setup();
   const launches = [];
@@ -299,7 +365,7 @@ test("resume-fresh --dry-run is side-effect free: no rotation, no copy, no profi
     ? fs.readFileSync(path.join(codexHome, "installation_id"), "utf8")
     : null;
 
-  const out = await runCli(["codex", "resume-fresh", SOURCE_THREAD, "--dry-run", "--home", home], {
+  const out = await runCli(["codex", "resume-fresh", SOURCE_THREAD, "--dry-run", "--archive-source", "--home", home], {
     connectRedisStoreImpl,
     probeUsageSnapshotsByProviderImpl,
     env: {},

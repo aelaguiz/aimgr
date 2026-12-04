@@ -9,7 +9,7 @@ import {
   collectCodexPoolStatusWithExhaustionHistory,
   recordOpenaiCodexBlockedSelectionHistory,
 } from "../pool/history.js";
-import { pickNextBestLocalCliPoolLabel, rankPoolCandidates } from "../pool/ranking.js";
+import { pickCodexWorkspaceCreditLabel, pickNextBestLocalCliPoolLabel, rankPoolCandidates } from "../pool/ranking.js";
 import {
   discoverStatusConfiguredOpenclawCodexAgents,
   getOpenclawAssignments,
@@ -89,7 +89,7 @@ export async function selectNextBestPiCodexLabel({
         + `Run \`aim redis configure --url '${AIMGR_REDIS_PRIMARY_URL}' --primary-host ${AIMGR_REDIS_PRIMARY_HOST}\`, then enroll a Codex label.`,
     );
   }
-  if (poolStatus.eligibleLabels.length === 0) {
+  if (poolStatus.eligibleLabels.length === 0 && poolStatus.creditLabels.length === 0) {
     recordOpenaiCodexBlockedSelectionHistory(state, { observedAt });
     return Object.freeze({ status: "blocked", selection: null, poolStatus });
   }
@@ -100,6 +100,13 @@ export async function selectNextBestPiCodexLabel({
     : (typeof target?.providers?.[OPENAI_CODEX_PROVIDER]?.binding === "string"
       ? target.providers[OPENAI_CODEX_PROVIDER].binding
       : null);
+  const sourceLabel = avoidCurrentLabel ? currentLabel : null;
+  if (poolStatus.eligibleLabels.length === 0) {
+    const options = { labels: poolStatus.creditLabels, usage: usageByLabel, recentLabels: recentRotationLabels };
+    const selection = pickCodexWorkspaceCreditLabel({ ...options, avoidLabel: sourceLabel })
+      ?? pickCodexWorkspaceCreditLabel(options);
+    return Object.freeze({ status: "selected", selection, poolStatus });
+  }
   const rankedCandidates = rankPoolCandidates({
     labels: poolStatus.eligibleLabels,
     usage: usageByLabel,
@@ -110,7 +117,6 @@ export async function selectNextBestPiCodexLabel({
     lastApplyReceipt: getOpenclawTargetState(state).lastApplyReceipt ?? null,
     now: Date.parse(observedAt),
   });
-  const sourceLabel = avoidCurrentLabel ? currentLabel : null;
   const selectableLabels = rankedCandidates
     .filter((candidate) => pickNextBestLocalCliPoolLabel({ rankedCandidates: [candidate] }))
     .map((candidate) => candidate.label);
@@ -121,9 +127,9 @@ export async function selectNextBestPiCodexLabel({
   });
   const withoutSource = rankedCandidates.filter((candidate) => candidate.label !== sourceLabel);
   const preferred = withoutSource.filter((candidate) => !cycleAvoid.has(candidate.label));
-  const selection = pickNextBestLocalCliPoolLabel({ rankedCandidates: preferred })
-    ?? pickNextBestLocalCliPoolLabel({ rankedCandidates: withoutSource })
-    ?? pickNextBestLocalCliPoolLabel({ rankedCandidates });
+  const selection = pickNextBestLocalCliPoolLabel({ rankedCandidates: preferred, codexUsage: usageByLabel })
+    ?? pickNextBestLocalCliPoolLabel({ rankedCandidates: withoutSource, codexUsage: usageByLabel })
+    ?? pickNextBestLocalCliPoolLabel({ rankedCandidates, codexUsage: usageByLabel });
   if (!selection) throw new Error("Failed to select a next-best Pi pool label.");
   return Object.freeze({ status: "selected", selection, poolStatus });
 }

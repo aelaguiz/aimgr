@@ -333,7 +333,7 @@ test("credential-helper advance is default-deny when the current pool is not pol
   assert.doesNotMatch(result.stdout, /BETA_REFRESH_MUST_NOT_ESCAPE/);
 });
 
-test("credential-helper advance reports no eligible account when every approved alternate is exhausted", async () => {
+test("credential-helper advance can use approved credits but never stays on the current account", async () => {
   const betaAccess = makeFakeJwt({
     "https://api.openai.com/auth": { chatgpt_account_id: "acct_beta" },
   });
@@ -358,29 +358,38 @@ test("credential-helper advance reports no eligible account when every approved 
     }],
   });
   const before = await readSnapshot(fixture.store);
-  const result = await runCliWithExitCode(["credential-helper"], {
-    env: { HOME: fixture.homeDir },
-    stdin: Readable.from([JSON.stringify({
-      ...fixture.request,
-      operation: "advance",
-      reason: "usage_limit_reached",
-    })]),
-    connectRedisStoreImpl: fixture.connectRedisStoreImpl,
-    probeUsageSnapshotsByProviderImpl: async () => ({
-      "openai-codex": {
-        beta: {
-          ok: true,
-          windows: [
-            { kind: "primary", usedPercent: 100 },
-            { kind: "secondary", usedPercent: 100 },
-          ],
+  const credits = {
+    ok: true,
+    windows: [{ label: "5h", usedPercent: 100 }, { label: "Week", usedPercent: 75 }],
+    credits: { hasCredits: true, balance: null },
+  };
+  for (const spendStopped of [false, true]) {
+    const result = await runCliWithExitCode(["credential-helper"], {
+      env: { HOME: fixture.homeDir },
+      stdin: Readable.from([JSON.stringify({
+        ...fixture.request,
+        operation: "advance",
+        reason: "usage_limit_reached",
+      })]),
+      connectRedisStoreImpl: fixture.connectRedisStoreImpl,
+      probeUsageSnapshotsByProviderImpl: async () => ({
+        "openai-codex": {
+          alpha: credits,
+          beta: { ...credits, spendControl: { reached: spendStopped } },
         },
-      },
-    }),
-  });
-  assert.equal(result.exitCode, 1);
-  assert.equal(JSON.parse(result.stdout).code, "no_eligible_account");
-  assert.doesNotMatch(result.stdout, /BETA_REFRESH_MUST_NOT_ESCAPE/);
+      }),
+    });
+    const response = JSON.parse(result.stdout);
+    if (spendStopped) {
+      assert.equal(result.exitCode, 1);
+      assert.equal(response.code, "no_eligible_account");
+    } else {
+      assert.equal(result.exitCode, 0);
+      assert.equal(response.binding, "beta");
+      assert.equal(response.accessToken, betaAccess);
+    }
+    assert.doesNotMatch(result.stdout, /BETA_REFRESH_MUST_NOT_ESCAPE/);
+  }
   assert.deepEqual((await readSnapshot(fixture.store)).credentials, before.credentials);
 });
 

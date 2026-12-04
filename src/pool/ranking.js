@@ -3,6 +3,7 @@ import { getAnthropicCredential, getCodexCredential } from "../browser/seed.js";
 import { ANTHROPIC_PROVIDER, LOCAL_CLI_MIN_PRIMARY_REMAINING_PCT, MIN_AGENT_DEMAND_WEIGHT, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { isObject, normalizeLabel, normalizeProviderId } from "../core/normalize.js";
 import { derivePoolAccountStatus, isUsageSnapshotExhausted } from "./account-status.js";
+import { findCodexWeekWindow, resolveAccountMoney } from "./money.js";
 import { buildLabelCapacityInfo } from "./token-usage.js";
 import { clampPercent } from "../core/numbers.js";
 import { buildWeightedRebalanceCandidate, buildWeightedRebalanceSupply, shouldKeepCurrentWeightedAssignment } from "./weighted-planner.js";
@@ -35,6 +36,7 @@ export function collectCodexPoolStatus({ state, homeDir, usageByLabel, now }) {
   const labels = getCodexPoolLabels(state);
   const byLabel = {};
   const eligibleLabels = [];
+  const creditLabels = [];
   const credentialEligibleLabels = [];
 
   for (const label of labels) {
@@ -49,7 +51,7 @@ export function collectCodexPoolStatus({ state, homeDir, usageByLabel, now }) {
     });
     const usage = usageByLabel[label] ?? null;
     const usageOk = usage?.ok === true && Array.isArray(usage.windows) && usage.windows.length > 0;
-    const usageExhausted = usageOk && isUsageSnapshotExhausted(usage);
+    const usageExhausted = isUsageSnapshotExhausted(usage);
     const eligible = status.eligible && usageOk && !usageExhausted;
     if (status.eligible) {
       credentialEligibleLabels.push(label);
@@ -61,14 +63,16 @@ export function collectCodexPoolStatus({ state, homeDir, usageByLabel, now }) {
       usage,
       eligible,
       poolEnabled: getAccountPoolState(state, label)?.enabled !== false,
-      usageReason: !usageOk ? "usage_unavailable" : usageExhausted ? "usage_exhausted" : null,
+      usageReason: usageExhausted ? "usage_exhausted" : !usageOk ? "usage_unavailable" : null,
     };
     if (eligible) {
       eligibleLabels.push(label);
+    } else if (status.eligible && usageExhausted && resolveAccountMoney(account, usage).kind === "workspace_credits") {
+      creditLabels.push(label);
     }
   }
 
-  return { labels, byLabel, eligibleLabels, credentialEligibleLabels };
+  return { labels, byLabel, eligibleLabels, creditLabels, credentialEligibleLabels };
 }
 
 export function collectAnthropicPoolStatus({ state, homeDir, usageByLabel, now }) {
@@ -88,7 +92,7 @@ export function collectAnthropicPoolStatus({ state, homeDir, usageByLabel, now }
     });
     const usage = usageByLabel[label] ?? null;
     const usageOk = usage?.ok === true && Array.isArray(usage.windows) && usage.windows.length > 0;
-    const usageExhausted = usageOk && isUsageSnapshotExhausted(usage);
+    const usageExhausted = usageOk && isUsageSnapshotExhausted(usage, ANTHROPIC_PROVIDER);
     const eligible = status.eligible && usageOk && !usageExhausted;
     byLabel[label] = {
       ...status,
@@ -242,7 +246,14 @@ export function pickNextBestPoolLabel({ rankedCandidates }) {
   return candidates[0] ?? null;
 }
 
-export function pickLeastUsedCodexPoolLabel({ labels, usage, avoidLabel, recentLabels = [] }) {
+function compareWeekUsage(a, b, usage) {
+  const weekA = findCodexWeekWindow(usage?.[a.label]?.windows)?.usedPercent;
+  const weekB = findCodexWeekWindow(usage?.[b.label]?.windows)?.usedPercent;
+  if (weekA == null && weekB == null) return a.primaryUsedPct - b.primaryUsedPct;
+  return (weekA ?? Infinity) - (weekB ?? Infinity);
+}
+
+function pickLeastUsedCodexLabel({ labels, usage, avoidLabel, recentLabels = [], workspaceCredits }) {
   const avoided = typeof avoidLabel === "string" && avoidLabel.trim() ? normalizeLabel(avoidLabel) : null;
   const candidates = [...new Set(
     (Array.isArray(labels) ? labels : []).map((label) => normalizeLabel(label)),
@@ -250,17 +261,16 @@ export function pickLeastUsedCodexPoolLabel({ labels, usage, avoidLabel, recentL
     .filter((label) => label !== avoided)
     .map((label) => {
       const snapshot = usage?.[label] ?? null;
-      if (snapshot?.ok !== true || isUsageSnapshotExhausted(snapshot)) return null;
-      const capacity = buildLabelCapacityInfo(snapshot);
+      if (snapshot?.ok !== true || (!workspaceCredits && isUsageSnapshotExhausted(snapshot))) return null;
       return {
         label,
-        primaryUsedPct: capacity.primaryUsedPct,
+        primaryUsedPct: buildLabelCapacityInfo(snapshot).primaryUsedPct,
       };
     })
     .filter(Boolean)
     .filter((candidate) => Number.isFinite(candidate.primaryUsedPct))
     .sort((a, b) => (
-      a.primaryUsedPct - b.primaryUsedPct
+      compareWeekUsage(a, b, usage)
       || a.label.localeCompare(b.label)
     ));
   // Prefer labels that have not appeared recently. This makes repeated local
@@ -281,14 +291,25 @@ export function pickLeastUsedCodexPoolLabel({ labels, usage, avoidLabel, recentL
   return {
     label: best.label,
     keptCurrent: false,
-    reasons: ["lowest_weekly_used"],
+    reasons: [workspaceCredits ? "workspace_credits" : "lowest_weekly_used"],
   };
+}
+
+export function pickLeastUsedCodexPoolLabel(options) {
+  return pickLeastUsedCodexLabel({ ...options, workspaceCredits: false });
+}
+
+export function pickCodexWorkspaceCreditLabel(options) {
+  // Only pass creditLabels from collectCodexPoolStatus. Their plan windows
+  // are exhausted by definition, so the allowance check does not apply.
+  return pickLeastUsedCodexLabel({ ...options, workspaceCredits: true });
 }
 
 export function pickNextBestLocalCliPoolLabel({
   rankedCandidates,
   minPrimaryRemainingPct = LOCAL_CLI_MIN_PRIMARY_REMAINING_PCT,
   avoidLabel,
+  codexUsage,
 }) {
   const avoided = typeof avoidLabel === "string" && avoidLabel.trim() ? normalizeLabel(avoidLabel) : null;
   const candidates = (Array.isArray(rankedCandidates) ? rankedCandidates : [])
@@ -311,7 +332,7 @@ export function pickNextBestLocalCliPoolLabel({
   const selectionPool = gatedCandidates.length > 0 ? gatedCandidates : selectableCandidates;
 
   selectionPool.sort((a, b) => (
-    a.primaryUsedPct - b.primaryUsedPct
+    compareWeekUsage(a, b, codexUsage)
     || a.label.localeCompare(b.label)
   ));
 

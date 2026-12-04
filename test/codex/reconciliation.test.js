@@ -209,3 +209,35 @@ test("automatic Codex choice keeps a valid local target when telemetry and cache
   assert.deepEqual(result.receipt.reasons, ["kept_current_usage_unavailable"]);
   assert.equal(fs.readFileSync(authPath, "utf8"), before);
 });
+
+test("a fresh workspace credit stop removes a cached credit candidate without deleting local auth", async () => {
+  const homeDir = mkTempHome();
+  const now = Date.now();
+  const state = stateFor({ boss: credential("acct_boss", now + 3_600_000, "boss") }, homeDir);
+  const credits = {
+    provider: "openai-codex",
+    ok: true,
+    windows: [{ label: "5h", usedPercent: 100 }, { label: "Week", usedPercent: 10 }],
+    credits: { hasCredits: true, balance: null },
+  };
+  const select = (time, reading) => activateCodexPoolSelection({
+    state,
+    homeDir,
+    observedAt: new Date(time).toISOString(),
+    probeUsageSnapshotsByProviderImpl: async () => ({ "openai-codex": { boss: reading } }),
+  });
+  const selected = await select(now, credits);
+  assert.deepEqual(selected.receipt.reasons, ["workspace_credits"]);
+  const authPath = selected.receipt.authPath;
+  const before = fs.readFileSync(authPath, "utf8");
+
+  const stopped = await select(now + 6 * 60_000, {
+    ...credits,
+    windows: [],
+    spendControl: { reached: true },
+  });
+  assert.equal(stopped.status, "blocked");
+  assert.deepEqual(stopped.receipt.blockers, [{ reason: "no_eligible_pool_account" }]);
+  assert.equal(state.targets.codexCli.activeLabel, undefined);
+  assert.equal(fs.readFileSync(authPath, "utf8"), before);
+});

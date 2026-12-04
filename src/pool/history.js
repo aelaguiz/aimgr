@@ -1,4 +1,5 @@
 import { getCodexCredential } from "../browser/seed.js";
+import { ANTHROPIC_PROVIDER } from "../core/constants.js";
 import { isObject } from "../core/normalize.js";
 import { isUsageSnapshotExhausted } from "./account-status.js";
 import { collectCodexPoolStatus } from "./ranking.js";
@@ -114,7 +115,7 @@ export function buildAnthropicExhaustionHistoryEntries({ usage, eligibleLabels, 
   const entries = [];
 
   for (const [label, snapshot] of Object.entries(isObject(usage) ? usage : {})) {
-    if (!isUsageSnapshotExhausted(snapshot)) continue;
+    if (!isUsageSnapshotExhausted(snapshot, ANTHROPIC_PROVIDER)) continue;
     entries.push({
       observedAt,
       kind: "exhaustion",
