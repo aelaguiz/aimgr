@@ -19,13 +19,12 @@ import { normalizeEgressPolicy, resolveClaudeEgressProfile } from "../../network
 import { normalizeLabel } from "../../core/normalize.js";
 import { AIMGR_REDIS_PRIMARY_HOST, AIMGR_REDIS_PRIMARY_URL, ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER } from "../../core/constants.js";
 import { readAnthropicBudgetSpend } from "../../pool/budget-spend.js";
-import { resolveBudgetMoney } from "../../pool/money.js";
-import { normalizeApiBudget, normalizeApiKey } from "../../providers/api-budget.js";
-import { resolveAimgrClaudeLabelHomeDir, resolveAimgrRoutineLogsDir, resolveAimgrStateDir, resolveManagedClaudeDir } from "../../io/paths.js";
+import { resolveAimgrClaudeLabelHomeDir, resolveAimgrStateDir, resolveManagedClaudeDir } from "../../io/paths.js";
 import { rankClaudeSwitchAccounts } from "../../pool/claude-switch.js";
 import { accountNoteFor, readNotesForCommand, notesForAccounts, renderAccountNotes, formatAccountNote } from "../../status/account-notes.js";
 import { pickClaudeSession } from "../claude-session-picker.js";
-import { claudeRunPresetArgs, isClaudePodMember } from "../args.js";
+import { claudeRunPresetArgs } from "../args.js";
+import { admitBudgetLaunch } from "../budget-admission.js";
 import { readMachineClaudeSessionCounts, joinLocalClaudeSessions } from "../../targets/claude-machine-lease.js";
 import { prepareClaudeCliLaunch, runClaudeCli } from "../../targets/claude-runner.js";
 import { inheritClaudeProjectConsent } from "../../targets/claude-project-consent.js";
@@ -307,47 +306,11 @@ async function selectClaudeSwitchAccount(context, { preset, sourceLabel }) {
   throw new Error(`No other Claude account is eligible for ${preset}.`);
 }
 
-function logBudgetRefusal(homeDir, { timestamp, label, member, spent, budget, currency }) {
-  const directory = resolveAimgrRoutineLogsDir({ homeDir });
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  fs.appendFileSync(path.join(directory, "budget-refusals.jsonl"),
-    JSON.stringify({ timestamp, label, member, spent, budget, currency }) + "\n",
-    { flag: fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, mode: 0o600 });
-}
-
 async function runBoundClaudeBudgetAccount(context, runtime, record, { launchCwd, sessionFork, herdrName }) {
   const { homeDir, opts, env, setExitCode, resolveExecutableOnPathImpl } = context;
-  const { label, provider } = record;
-  const member = opts.claudeMember;
-  if (!isClaudePodMember(member)) {
-    throw new Error(`Budget account "${label}" starts only through its pod (pass --member <pod>/<member>).`);
-  }
-  const nowMs = context.nowImpl?.() ?? Date.now();
-  let current;
-  let budget;
-  try {
-    await readAnthropicBudgetSpend(runtime.store, record, { fresh: true, fetchImpl: context.fetchImpl, nowMs });
-    current = await readApiCredentialRecord(runtime.store, { provider, label });
-    if (current?.createdAt !== record.createdAt || !current?.budget?.spend) {
-      throw new Error("The API budget account changed while reading spend.");
-    }
-    budget = normalizeApiBudget(current.budget);
-  } catch (error) {
-    throw new Error(`Budget account "${label}" could not read spend. ${error.message}`);
-  }
-  const { money } = resolveBudgetMoney({ budget });
-  const { spent } = money.budget;
-  if (money.state === "budget_spent") {
-    const message = `Budget account "${label}" is spent ($${spent.toFixed(2)} of $${budget.dollars.toFixed(2)} budget).`;
-    try {
-      logBudgetRefusal(homeDir, { timestamp: new Date(nowMs).toISOString(), label, member, spent,
-        budget: budget.dollars, currency: budget.currency });
-    } catch {
-      throw new Error(`${message} Could not write the budget refusal log.`);
-    }
-    throw new Error(message);
-  }
-  const budgetApiKey = normalizeApiKey(current.credential?.apiKey, provider);
+  const { label } = record;
+  const budgetApiKey = await admitBudgetLaunch({ homeDir, store: runtime.store, record, member: opts.claudeMember,
+    readSpend: readAnthropicBudgetSpend, fetchImpl: context.fetchImpl, nowMs: context.nowImpl?.() ?? Date.now() });
   await closeRedisRuntime(runtime);
   runtime.store = null;
 

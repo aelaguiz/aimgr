@@ -26,7 +26,7 @@ import { buildClaudeCredentialSummaryFromBundle } from "../credentials/claude-bu
 import { getAnthropicCredentialView } from "../credentials/anthropic.js";
 import { decodeJwtPayload } from "../credentials/jwt.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
-import { readAnthropicBudgetSpend } from "../pool/budget-spend.js";
+import { readAnthropicBudgetSpend, readOpenAiBudgetSpend } from "../pool/budget-spend.js";
 import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney, resolveAccountMoney, resolveBudgetMoney } from "../pool/money.js";
 import { collectCodexUsageSnapshots, probeUsageSnapshotsByProvider } from "../pool/usage.js";
 import { loadLocalState } from "../state/local-state.js";
@@ -604,9 +604,9 @@ export async function buildRedisStatusView({
     const cachedAccounts = readCachedRedisStatusView({ homeDir, cachePath }).view?.accounts;
     const apiBudgetMetadata = await readApiBudgetMetadata(store).catch(() => null);
     const apiBudgetAccounts = await Promise.all((apiBudgetMetadata ?? []).map(async (record) => {
-      if (record.provider !== ANTHROPIC_API_PROVIDER) return projectApiBudgetAccount(record);
+      const readSpend = record.provider === ANTHROPIC_API_PROVIDER ? readAnthropicBudgetSpend : readOpenAiBudgetSpend;
       try {
-        const spendReading = await readAnthropicBudgetSpend(store, record, { fetchImpl, nowMs });
+        const spendReading = await readSpend(store, record, { fetchImpl, nowMs });
         return projectApiBudgetAccount(record, { spendReading });
       } catch {
         return projectApiBudgetAccount(record, { error: "spend_unavailable" });

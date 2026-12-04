@@ -1,9 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { admitCodexArtifact } from "./codex-artifacts.js";
-import { prepareCodexAccountState, codexStateLink } from "./codex-account-state.js";
+import { CODEX_BUDGET_THREAD_BOUNDARY, codexBudgetHomeLabel, prepareCodexAccountState, prepareCodexBudgetAccountState,
+  codexStateLink } from "./codex-account-state.js";
 import { readCodexEnvironment } from "./codex-environment.js";
 import { readLocalCodexCredential } from "../credentials/codex-local.js";
+import { OPENAI_API_PROVIDER } from "../core/constants.js";
+import { normalizeApiKey } from "../providers/api-budget.js";
 import { codexArguments } from "./codex-arguments.js";
 import { codexSettingsView, superviseCodexSettings } from "../io/codex-settings.js";
 import { codexCanonicalPath, resolveCodexLaunchInputs, codexPrivacyEnvironment } from "./codex-launch-inputs.js";
@@ -78,10 +81,14 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
   let supervisor, scratch, environmentFd, worktree, modelOnlyCodexHome;
   try {
     if (!prepared?.accountId || prepared.environmentId !== environment.binding) throw new Error("Codex needs the selected account's authorization from this environment.");
-    const account = prepareCodexAccountState({ homeDir, accountId: prepared.accountId, label: prepared.label,
-      env: { ...env, CODEX_HOME: prepared.codexHome }, environment });
+    const budget = prepared.budgetCreatedAt !== undefined;
+    const account = budget
+      ? prepareCodexBudgetAccountState({ homeDir, label: prepared.label, createdAt: prepared.budgetCreatedAt,
+        environment, apiKey: normalizeApiKey(env.OPENAI_API_KEY, OPENAI_API_PROVIDER) })
+      : prepareCodexAccountState({ homeDir, accountId: prepared.accountId, label: prepared.label,
+        env: { ...env, CODEX_HOME: prepared.codexHome }, environment });
     if (account.codexHome !== prepared.codexHome || account.accountRoot !== prepared.accountRoot) throw new Error("Codex prepared account state changed before launch.");
-    const local = prepared.keyBacked && prepared.accountId === "api-provider:deepseek" ? { status: "ready", credential: null }
+    const local = budget || (prepared.keyBacked && prepared.accountId === "api-provider:deepseek") ? { status: "ready", credential: null }
       : readLocalCodexCredential({ homeDir, env: { CODEX_HOME: account.sharedHome }, accountId: account.accountId, environment });
     if (local.status !== "ready") throw new Error(`Codex account ${account.label ?? "selected"} needs a healthy local login (${local.status}).`);
     // Only the unlinked environment descriptor is staged here. Native Codex
@@ -96,6 +103,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       modelOnlyCodexHome = fs.mkdtempSync(path.join(account.accountRoot, "model-only-"));
       fs.chmodSync(modelOnlyCodexHome, 0o700);
       for (const name of ["auth.json", "auth.lock", "installation_id"]) {
+        if (budget && name === "auth.lock") continue;
         codexStateLink(path.join(modelOnlyCodexHome, name), path.join(account.accountRoot, name));
       }
       fs.writeFileSync(path.join(modelOnlyCodexHome, "config.toml"), MODEL_ONLY_CODEX_CONFIG, { mode: 0o600 });
@@ -104,6 +112,17 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       effectiveAccount = Object.freeze({ ...account, codexHome: modelOnlyCodexHome });
       effectiveEnv = { ...env, CODEX_HOME: modelOnlyCodexHome };
       launchArgs = modelOnlyCodexArgs(args);
+    }
+    if (budget) {
+      const requested = codexArguments(launchArgs, { cwd: effectiveCwd, ownedAppServer });
+      if (requested.oss || ["login", "logout"].includes(requested.command) || requested.config.some(value =>
+        /^\s*["']?(?:model_provider|openai_base_url|forced_login_method|sqlite_home|cli_auth_credentials_store)\b/.test(value))) {
+        throw new Error("Codex budget launches require the OpenAI API provider, API-key auth and the account's own thread store.");
+      }
+      effectiveEnv = { ...effectiveEnv, CODEX_SQLITE_HOME: effectiveAccount.codexHome };
+      delete effectiveEnv.OPENAI_BASE_URL;
+      launchArgs = ["-c", 'model_provider="openai"', "-c", 'forced_login_method="api"',
+        "-c", 'openai_base_url="https://api.openai.com/v1"', "-c", `sqlite_home=${JSON.stringify(effectiveAccount.codexHome)}`, ...launchArgs];
     }
     // AIM keeps Codex MCP OAuth tokens in Codex's file store, never the OS
     // keychain: a keychain item another program created makes macOS ask for
@@ -120,12 +139,12 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     if (policy.schema !== 1 || policy.version !== artifact.version || policy.platform !== process.platform || policy.arch !== process.arch
       || policy.settingsManifest !== 1 || !/^[a-f0-9]{40}$/.test(policy.sourceCommit ?? "")) throw new Error("Codex approved settings compatibility record is invalid.");
     const managed = inspectManagedPolicy({ artifact, credential: local.credential });
-    const entries = (inspectionOnly || modelOnly ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {
+    const entries = (inspectionOnly || modelOnly || budget ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {
       const entry = codexSettingsView({ base: account.base, source: path.join(account.sharedHome, name), home: homeDir });
       codexStateLink(path.join(account.codexHome, name), entry.view);
       return entry;
     });
-    if (!inspectionOnly && !modelOnly) supervisor = await superviseCodexSettings(entries, { onWarning, onError,
+    if (entries.length) supervisor = await superviseCodexSettings(entries, { onWarning, onError,
       stateIO: request => codexStateIO(request, { helperPath: artifact.stateIO }) });
     const environmentValues = codexPrivacyEnvironment({ env: effectiveEnv, prepared: effectiveAccount, artifact });
     if (!inspectionOnly && !modelOnly) worktree = await prepareCodexWorktree({ parsedArgs, nativeInputs, artifact, prepared: effectiveAccount,
@@ -135,6 +154,9 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       env: environmentValues, managed, ownedAppServer });
     if (!inspectionOnly && !modelOnly && effectiveInputs.mcp_store !== "file") {
       throw new Error('AIM keeps Codex MCP credentials out of the OS keychain and requires mcp_oauth_credentials_store="file". Remove the conflicting command-line or administrator setting before starting Codex.');
+    }
+    if (!budget && effectiveInputs?.database_roots?.some(root => codexBudgetHomeLabel(homeDir, root) !== null)) {
+      throw new Error(CODEX_BUDGET_THREAD_BOUNDARY);
     }
     const worktreeDatabases = worktree ? codexWorktreeDatabases(effectiveInputs) : null;
     const inputs = (inspectionOnly || modelOnly)

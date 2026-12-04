@@ -4,7 +4,10 @@ import { spawnSync } from "node:child_process";
 import lockfile from "proper-lockfile";
 import { resolveCodexWatchThresholdPct } from "../../core/watch-options.js";
 import { resolveCodexWatchIntervalSeconds } from "../../core/watch-options.js";
+import { getRedisConfig } from "../../config/aimgr-config.js";
+import { closeRedisStore, connectRedisStore, readApiCredentialRecord, REDIS_CONNECTION_POLICY_ONE_SHOT } from "../../coordination/redis-store.js";
 import { closeRedisRuntime, writeRedisLocalStateFromView } from "../../coordination/runtime.js";
+import { readOpenAiBudgetSpend } from "../../pool/budget-spend.js";
 import { watchCodexPoolSelectionOnce } from "../../pool/watch.js";
 import { sanitizeForStatus } from "../../core/sanitize.js";
 import { normalizeLabel } from "../../core/normalize.js";
@@ -18,11 +21,12 @@ import { ensureCodexAccountMetadata } from "../../coordination/codex-metadata.js
 import { loginCodexManually } from "../../credentials/codex-manual-login.js";
 import { maintainLocalCodexCredential, saveLocalCodexLogin, logoutLocalCodexCredential } from "../../credentials/codex-local.js";
 import { createManualCallbackStdioProtocol, readNonEmptyLineFromStdin, parseManualCallbackStdioInput, writeJsonLine } from "../manual-callback-stdio.js";
-import { OPENAI_CODEX_PROVIDER } from "../../core/constants.js";
+import { OPENAI_API_PROVIDER, OPENAI_CODEX_PROVIDER } from "../../core/constants.js";
 import { readCodexEnvironment } from "../../privacy/codex-environment.js";
 import { codexArguments } from "../../privacy/codex-arguments.js";
 import { resolveCodexModelArgs } from "../../core/codex-models.js";
-import { codexSharedHome, prepareCodexAccountState } from "../../privacy/codex-account-state.js";
+import { CODEX_BUDGET_THREAD_BOUNDARY, codexBudgetAccountPaths, codexBudgetHomeLabel, codexBudgetHomesDir,
+  codexSharedHome, prepareCodexAccountState } from "../../privacy/codex-account-state.js";
 import { assertCodexMaintenanceClear } from "../../privacy/codex-maintenance.js";
 import { inspectCodexPrivacyStatus, formatCodexPrivacyStatus } from "../../privacy/codex-status.js";
 import {
@@ -35,7 +39,15 @@ import {
   scanThreadRollout,
   verifyCopiedRollout,
 } from "../../targets/codex-thread-copy.js";
-import { isCodexSessionId, listSpawnedSubagentIds, readMostRecentThreadIdForCwd } from "../../targets/codex-rollout.js";
+import { findRolloutPathById, isCodexSessionId, listSpawnedSubagentIds, readMostRecentThreadIdForCwd } from "../../targets/codex-rollout.js";
+import { admitBudgetLaunch } from "../budget-admission.js";
+
+function explicitCodexLabel(positional) {
+  const subcmd = String(positional[1] ?? "").trim().toLowerCase();
+  const requested = String(positional[2] ?? "").trim();
+  return requested && (subcmd === "use" || (subcmd === "run" && requested.toLowerCase() !== "resume"))
+    ? normalizeLabel(requested) : null;
+}
 
 async function activateCodexForContext(context, { reuseCurrentLabel = false } = {}) {
   const { positional, homeDir, env, probeUsageSnapshotsByProviderImpl, activateCodexPoolSelectionImpl, connectRedisStoreImpl } = context;
@@ -50,11 +62,7 @@ async function activateCodexForContext(context, { reuseCurrentLabel = false } = 
     const runtime = await loadCodexRuntime({ ...context, maintain: true });
     try {
       const subcmd = String(positional[1] ?? "").trim().toLowerCase();
-      const requestedLabel = String(positional[2] ?? "").trim();
-      const explicitLabel = requestedLabel
-        && (subcmd === "use" || (subcmd === "run" && requestedLabel.toLowerCase() !== "resume"))
-        ? normalizeLabel(requestedLabel)
-        : null;
+      const explicitLabel = explicitCodexLabel(positional);
       const activated = explicitLabel
         ? activateCodexLabelSelection({ state: runtime.state, homeDir, env, label: explicitLabel })
         : await activateCodexPoolSelectionImpl({
@@ -99,18 +107,19 @@ export function withCodexServiceTier(args) {
   return setsTier ? args : [...STANDARD_TIER, ...args];
 }
 
-function codexRunArgs({ positional, afterDoubleDash, homeDir }) {
+function codexRunArgs({ positional, afterDoubleDash, homeDir, budget = false }) {
   const passthrough = resolveCodexModelArgs(Array.isArray(afterDoubleDash) ? afterDoubleDash : [], { homeDir });
   const subcmd = String(positional[1] ?? "").trim().toLowerCase();
   const requestedResume = subcmd === "resume" || String(positional[2] ?? "").trim().toLowerCase() === "resume";
   if (subcmd === "run" && positional.length > 3 && !requestedResume) {
     throw new Error("`aim codex run` accepts one account label or `resume <id>`. Pass Codex arguments after `--`.");
   }
+  const defaults = budget ? ["--yolo"] : ["-p", "yolo"];
   if (requestedResume) {
     const sessionId = subcmd === "resume" ? positional[2] : positional[3];
-    return withCodexServiceTier(["-p", "yolo", "resume", ...(sessionId ? [String(sessionId)] : []), ...passthrough]);
+    return withCodexServiceTier([...defaults, "resume", ...(sessionId ? [String(sessionId)] : []), ...passthrough]);
   }
-  return withCodexServiceTier(passthrough.length > 0 ? passthrough : ["-p", "yolo"]);
+  return withCodexServiceTier(passthrough.length > 0 ? passthrough : defaults);
 }
 
 // Keep the selected account's prepared home through launch and handoff.
@@ -122,8 +131,48 @@ function codexLaunchEnv(context, prepared) {
   };
 }
 
+function findBudgetThreadLabel(homeDir, threadId, fsImpl = fs) {
+  if (!isCodexSessionId(threadId)) return null;
+  const root = codexBudgetHomesDir(homeDir);
+  let homes;
+  try { homes = fsImpl.readdirSync(root, { withFileTypes: true }); }
+  catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  return homes.find(home => home.isDirectory()
+    && findRolloutPathById({ codexHome: path.join(root, home.name), threadId, fsImpl }))?.name ?? null;
+}
+
+async function prepareBudgetCodexLaunch(context, { label, continuing, selector, sourceBudget }) {
+  const { homeDir, opts, fetchImpl, nowMs, connectRedisStoreImpl = connectRedisStore } = context;
+  const { redis } = getRedisConfig({ homeDir });
+  const store = await connectRedisStoreImpl({ ...redis, connectionPolicy: REDIS_CONNECTION_POLICY_ONE_SHOT });
+  try {
+    const record = await readApiCredentialRecord(store, { provider: OPENAI_API_PROVIDER, label });
+    if (!record) {
+      if (sourceBudget) throw new Error(CODEX_BUDGET_THREAD_BOUNDARY);
+      return null;
+    }
+    if (opts.codexMember && continuing && selector && sourceBudget !== label) {
+      throw new Error(CODEX_BUDGET_THREAD_BOUNDARY);
+    }
+    const apiKey = await admitBudgetLaunch({ homeDir, store, record, member: opts.codexMember,
+      readSpend: readOpenAiBudgetSpend, fetchImpl, nowMs });
+    const environment = (context.readCodexEnvironmentImpl ?? readCodexEnvironment)();
+    const prepared = codexBudgetAccountPaths({ homeDir, label, createdAt: record.createdAt, environment });
+    const launchEnv = {
+      ...codexLaunchEnv(context, prepared),
+      CODEX_SQLITE_HOME: prepared.codexHome,
+      OPENAI_API_KEY: apiKey,
+    };
+    for (const name of ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_THREAD_ID", "OPENAI_BASE_URL"]) delete launchEnv[name];
+    return { prepared, env: launchEnv,
+      args: codexRunArgs({ positional: context.positional, afterDoubleDash: opts.afterDoubleDash, homeDir, budget: true }) };
+  } finally {
+    await closeRedisStore(store);
+  }
+}
+
 async function handleRedisCodexRun(context) {
-  const { stdout, setExitCode, runCodexInteractiveImpl } = context;
+  const { homeDir, env, opts, stdout, setExitCode, runCodexInteractiveImpl } = context;
   const args = codexRunArgs({
     positional: context.positional,
     afterDoubleDash: context.opts.afterDoubleDash,
@@ -131,6 +180,30 @@ async function handleRedisCodexRun(context) {
   });
   const parsed = codexArguments(args);
   const threadAction = parsed.execSubcommand ?? parsed.command;
+  const resuming = threadAction === "resume" && !parsed.inspection;
+  const continuing = ["resume", "fork"].includes(threadAction) && !parsed.inspection;
+  const resumedThread = parsed.positionals[parsed.execSubcommand ? 1 : 0];
+  const selector = continuing && !parsed.last ? resumedThread : null;
+  const sourceBudget = findBudgetThreadLabel(homeDir, selector, context.fsImpl);
+  const inheritedBudget = codexBudgetHomeLabel(homeDir, env?.CODEX_HOME);
+  const explicitLabel = explicitCodexLabel(context.positional);
+  const budgetLabel = explicitLabel ?? sourceBudget ?? (continuing && !selector ? inheritedBudget : null);
+  if (sourceBudget && explicitLabel && sourceBudget !== explicitLabel) throw new Error(CODEX_BUDGET_THREAD_BOUNDARY);
+  if (!explicitLabel && budgetLabel && !opts.codexMember) {
+    throw new Error(`${CODEX_BUDGET_THREAD_BOUNDARY} Resume budget account "${budgetLabel}" with --member <pod>/<member>.`);
+  }
+  const budgetLaunch = budgetLabel && await prepareBudgetCodexLaunch(context, { label: budgetLabel, continuing, selector, sourceBudget });
+  if (budgetLaunch) {
+    if (stdout.isTTY) stdout.write(`[aim] Codex budget account: ${budgetLabel}\n`);
+    const launched = await launchKeepingHerdrPaneName(context, { giveBack: resuming }, () => runCodexInteractiveImpl({
+      homeDir, cwd: process.cwd(), ...budgetLaunch, modelOnly: Boolean(opts.modelOnly),
+    }));
+    if (launched?.code !== 0) setExitCode(Number.isInteger(launched?.code) ? launched.code : 1);
+    return;
+  }
+  if (inheritedBudget !== null || codexBudgetHomeLabel(homeDir, env?.CODEX_SQLITE_HOME) !== null) {
+    throw new Error(CODEX_BUDGET_THREAD_BOUNDARY);
+  }
   const result = await activateCodexForContext(context, {
     reuseCurrentLabel: !["resume", "fork"].includes(threadAction),
   });
@@ -146,16 +219,14 @@ async function handleRedisCodexRun(context) {
   if (stdout.isTTY) {
     stdout.write(`[aim] Codex account: ${label}${previousLabel ? ` (previous: ${previousLabel})` : ""}\n`);
   }
-  const resuming = parsed.command === "resume" || (["exec", "e"].includes(parsed.command) && parsed.execSubcommand === "resume");
-  const resumedThread = parsed.positionals[parsed.command === "resume" ? 0 : 1];
-  if (resuming && !parsed.inspection) {
+  if (resuming) {
     // Deliberate manual path. Same thread id under a different account links the accounts on
     // the Codex servers; `resume-fresh` is the default that avoids it (CLAUDE.md, rotation rule).
     stdout.write(`[aim] WARNING: ${resumedThread ? `thread ${resumedThread}` : "the selected thread"} will continue under account ${label}${previousLabel ? ` (was ${previousLabel})` : ""}. `
       + "Codex will send this thread id and session id under the new account, which links the two accounts. "
       + `Use \`aim codex resume-fresh ${resumedThread ?? "<thread-id>"}\` to avoid that.\n`);
   }
-  const launched = await launchKeepingHerdrPaneName(context, { giveBack: resuming && !parsed.inspection }, () => runCodexInteractiveImpl({
+  const launched = await launchKeepingHerdrPaneName(context, { giveBack: resuming }, () => runCodexInteractiveImpl({
     homeDir: context.homeDir,
     cwd: process.cwd(),
     env: codexLaunchEnv(context, result.activated.prepared),
@@ -322,6 +393,7 @@ async function handleRedisCodexResumeFresh(context) {
     randomBytesImpl,
     nowMs = Date.now(),
   } = context;
+  if (findBudgetThreadLabel(homeDir, positional[2], fsImpl)) throw new Error(CODEX_BUDGET_THREAD_BOUNDARY);
   const environment = (context.readCodexEnvironmentImpl ?? readCodexEnvironment)();
   const codexHome = codexSharedHome({ homeDir, env, environment });
   const lastRequested = Boolean(opts.codexResumeFreshLast);
@@ -361,6 +433,7 @@ async function handleRedisCodexResumeFresh(context) {
       { code: "no_recent_thread" },
     );
   }
+  if (!requested && findBudgetThreadLabel(homeDir, sourceId, fsImpl)) throw new Error(CODEX_BUDGET_THREAD_BOUNDARY);
   const plan = planThreadCopy({
     codexHome,
     sourceId,
@@ -371,6 +444,7 @@ async function handleRedisCodexResumeFresh(context) {
     homeDir,
     fsImpl,
   });
+  if (codexBudgetHomeLabel(homeDir, plan.sourcePath) !== null) throw new Error(CODEX_BUDGET_THREAD_BOUNDARY);
   // Child thread ids (state DB spawn edges plus every agent_thread_id in the file) are retired
   // with everything else; the children themselves stay under the old account and are never resumed.
   const childIds = listSpawnedSubagentIds({ codexHome, threadId: plan.sourceId, spawnSyncImpl, homeDir, fsImpl });

@@ -471,26 +471,33 @@ upgrade playbook defines review, testing and rollback for later Claude updates.
 
 ### API-key budget accounts
 
-Give a bound pod member its own Anthropic Console workspace and key. Set the workspace's
-monthly spend limit at or below the dollars left in the member's budget. Save the launch
-key and the organization admin key from standard input. AIM uses the admin key to read
-cost reports.
+Bound pod members can use Anthropic workspace keys with Claude or OpenAI project keys
+with Codex. Give each member a dedicated workspace or project so its cost report reflects
+that member's spend. Enroll the launch key and the organization admin key from standard
+input. AIM uses the admin key to read cost reports.
 
 ```bash
 aim keys admin anthropic < /path/to/admin-key
 aim keys add anthropic atlas --budget 500 --workspace wrkspc_… --start-date 2026-12-04 < /path/to/workspace-key
 aim keys limit atlas 500
+aim keys admin openai < /path/to/openai-admin-key
+aim keys add openai scribe --budget 500 --workspace org-… --project proj_… --start-date 2026-12-04 < /path/to/project-key
 aim keys list
 ```
 
 Bind the roster member to `claude:atlas`. The pod launcher supplies the member on
 `aim claude run atlas --member <pod>/<member>` and
-`aim claude resume <session> --member <pod>/<member>`. AIM reads spend since the
-budget start date before every start and resume.
-It refuses when spend is unavailable or reaches the budget. `aim keys may-go-past atlas on`
-allows launches beyond the AIM budget while the provider limit still applies.
+`aim claude resume <session> --member <pod>/<member>`. For Codex, bind the member
+to `codex:scribe` and use `aim codex run scribe --member <pod>/<member>` or
+`aim codex resume <session-id> --member <pod>/<member>`. Codex keeps the project key
+and its threads in `~/.aimgr/codex-homes/scribe`. Those threads resume only on their
+original account, and `aim codex resume-fresh` is reserved for ChatGPT accounts.
 
-The provider enforces its monthly limit. Across monthly resets, the pod watcher's
+AIM refreshes spend since the budget start date before every start and resume. It refuses
+when spend is unavailable or reaches the budget. `aim keys may-go-past atlas on` allows
+launches beyond the AIM budget while any provider limit still applies.
+
+Across monthly resets, the pod watcher's
 five-minute pass uses AIM's budget status to stop a member whose budget is spent.
 `aim status` and `aim cluster status` show spend, dollars left, spend per day, reading age,
 and the recorded provider limit. A warning appears when dollars left falls below that limit.
@@ -498,8 +505,7 @@ and the recorded provider limit. A warning appears when dollars left falls below
 
 `aim keys rotate atlas` reads the replacement key from standard input and keeps the budget and
 spend history. Use `aim keys budget atlas <dollars>` to change the budget and `aim keys remove atlas`
-to remove the account. `aim keys add openai` and `aim keys admin openai` can register OpenAI
-credentials. The spend reader and bound launcher in this milestone support Anthropic.
+to remove the account.
 
 ### Claude detached sessions and existing daemons
 

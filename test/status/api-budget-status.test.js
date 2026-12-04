@@ -176,6 +176,93 @@ function remoteAccount({ label = "team-budget", provider = ANTHROPIC_API_PROVIDE
   };
 }
 
+test("OpenAI cost readings are live in local status and shared with cluster status for five minutes", async (t) => {
+  const homeDir = mkTempHome();
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(homeDir, ".devcluster"));
+  fs.writeFileSync(path.join(homeDir, ".devcluster", "machine"), "mini-4\n");
+  const client = new FakeRedisClient({ nowMs: NOW });
+  const keyPrefix = "aimgr:openai-budget-status";
+  writeAimgrConfig({ homeDir, config: { redis: { url: "redis://fake:6379", keyPrefix } } });
+  const adminKey = "sk-admin-statusPrivateOpenAIAdminAb12";
+  const apiKey = "sk-proj-statusPrivateOpenAIProjectCd34";
+  const label = "codex-project";
+  const older = remoteAccount({
+    label, provider: OPENAI_API_PROVIDER, reading: spendReading(10, { age: MINUTE_MS, readOn: "mini-3" }),
+  });
+  let requests = 0;
+  let failed = false;
+  const deps = {
+    connectRedisStoreImpl: () => connectRedisStore({ client, keyPrefix }),
+    nowImpl: () => client.nowMs,
+    clusterRemoteStatusImpl: async (target) => {
+      const accounts = target.includes("mini-3") ? [older] : [];
+      return `${JSON.stringify({ accounts })}\n${CLAUDE_STATUS_SEPARATOR}\n{"accounts":[]}\n`;
+    },
+    async fetchImpl(url, { headers }) {
+      assert.equal(new URL(url).origin + new URL(url).pathname, "https://api.openai.com/v1/organization/costs");
+      assert.equal(headers.Authorization, `Bearer ${adminKey}`);
+      requests += 1;
+      if (failed) throw new Error(`Request failed for ${adminKey}`);
+      return {
+        ok: true,
+        json: async () => ({
+          has_more: false,
+          data: [START_DATE, "2026-12-04"].map((date) => ({
+            start_time: Date.parse(`${date}T00:00:00Z`) / 1000,
+            results: [
+              { project_id: "proj_codex", amount: { currency: "usd", value: 12.5 } },
+              { project_id: "proj_other", amount: { currency: "usd", value: 1000 } },
+            ],
+          })),
+        }),
+      };
+    },
+  };
+  const keys = (args, key) => runCli(["keys", ...args, "--home", homeDir], { ...deps, stdin: Readable.from([key]) });
+  await keys(["admin", "openai"], adminKey);
+  await keys(["add", "openai", label, "--budget", "40", "--workspace", "org_codex", "--project", "proj_codex",
+    "--start-date", START_DATE], apiKey);
+  const readStatus = (...args) => runCli([...args, "--home", homeDir], deps);
+
+  const live = await readStatus("cluster", "status", "--json");
+  const cluster = JSON.parse(live).pools.apiKeys;
+  assert.equal(cluster.readings, "every machine");
+  assert.equal(cluster.accounts, 1);
+  assert.equal(cluster.ready, 1);
+  assert.equal(cluster.totalSpent, 25);
+  assert.equal(cluster.totalLeft, 15);
+  assert.equal(cluster.totalSpendPerDay, 12.5);
+  const [row] = cluster.accountRows;
+  assert.equal(row.label, label);
+  assert.equal(row.target, "codex");
+  assert.equal(row.scopeId, "proj_codex");
+  assert.equal(row.readAt, new Date(NOW).toISOString());
+  assert.ok(row.readOn);
+  assert.equal(row.error, null);
+  assert.equal(requests, 1, "cluster status reads costs through its real local status collector");
+
+  client.advanceTime(2 * MINUTE_MS);
+  const local = await readStatus("status", "--json");
+  assert.deepEqual(JSON.parse(local).pools.apiKeys, { ...cluster, readings: "this machine" });
+  const human = await readStatus("cluster", "status");
+  assert.match(human, /codex-project\s+OpenAI\s+\$40\.00\s+\$25\.00\s+\$15\.00\s+\$12\.50.*ready\s+2m ago/);
+  assert.equal(requests, 1);
+  for (const contents of [live, local, human, fs.readFileSync(resolveAimgrRedisCachePath({ homeDir }), "utf8")]) {
+    assert.doesNotMatch(contents, /statusPrivate|sha256:|"apiKey"|"daily"/);
+  }
+
+  client.advanceTime(3 * MINUTE_MS);
+  failed = true;
+  const expired = await readStatus("status", "--json");
+  const expiredPool = JSON.parse(expired).pools.apiKeys;
+  assert.equal(requests, 2);
+  assert.equal(expiredPool.unavailable, 1);
+  assert.equal(expiredPool.totalSpent, null);
+  assert.equal(expiredPool.accountRows[0].error, "openai_spend_unavailable");
+  assert.doesNotMatch(expired, /statusPrivate/);
+});
+
 test("aim cluster status deduplicates API accounts and keeps the newest successful reading", async (t) => {
   const homeDir = mkTempHome();
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));

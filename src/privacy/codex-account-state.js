@@ -2,7 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { durableCodexWrite, durableCodexMkdir } from "../io/codex-state-io.js";
+import { writeJsonFileIfChanged } from "../io/json-store.js";
 import { readCodexInstallationId } from "../targets/codex-installation-id.js";
+import { normalizeLabel } from "../core/normalize.js";
 import { readCodexEnvironment } from "./codex-environment.js";
 
 const hash = text => createHash("sha256").update(text).digest("hex");
@@ -69,6 +71,25 @@ function readOwner(home) {
   catch (error) { if (error.code === "ENOENT") return null; throw error; }
 }
 
+export const CODEX_BUDGET_THREAD_BOUNDARY = "Codex threads never move between a budget account and a ChatGPT account.";
+export const codexBudgetHomesDir = homeDir => path.join(homeDir, ".aimgr", "codex-homes");
+
+// An empty label identifies the collection itself. Follow an existing alias
+// as well so a subscription home cannot adopt the budget thread store.
+export function codexBudgetHomeLabel(homeDir, candidate) {
+  if (!candidate) return null;
+  const root = codexBudgetHomesDir(homeDir);
+  const labelWithin = (parent, child) => {
+    const relative = path.relative(parent, child);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+    return relative.split(path.sep)[0];
+  };
+  const label = labelWithin(root, candidate);
+  if (label !== null) return label;
+  try { return labelWithin(fs.realpathSync(root), fs.realpathSync(candidate)); }
+  catch (error) { if (error.code === "ENOENT") return null; throw error; }
+}
+
 export function codexSharedHome({ homeDir, env = {}, environment }) {
   let selected = path.resolve(env.CODEX_HOME || path.join(homeDir, ".codex"));
   // Native canonicalizes an explicitly selected home before interpreting its
@@ -77,9 +98,14 @@ export function codexSharedHome({ homeDir, env = {}, environment }) {
     try { selected = fs.realpathSync(selected); }
     catch (error) { if (error.code !== "ENOENT") throw error; } // AIM may provision a new home below.
   }
+  if ([selected, env.CODEX_SQLITE_HOME].some(candidate => codexBudgetHomeLabel(homeDir, candidate) !== null)) {
+    throw new Error(CODEX_BUDGET_THREAD_BOUNDARY);
+  }
   const owner = readOwner(selected);
   if (owner && owner.environmentId !== environment?.binding) throw new Error("The selected Codex home belongs to another environment. Sign in on this machine; do not import its credentials.");
-  return owner?.schema === 1 && path.isAbsolute(owner.sharedHome) ? owner.sharedHome : selected;
+  const sharedHome = owner?.schema === 1 && path.isAbsolute(owner.sharedHome) ? owner.sharedHome : selected;
+  if (sharedHome !== selected && codexBudgetHomeLabel(homeDir, sharedHome) !== null) throw new Error(CODEX_BUDGET_THREAD_BOUNDARY);
+  return sharedHome;
 }
 
 export function codexAccountPaths({ homeDir, accountId, env = {}, environment = readCodexEnvironment() }) {
@@ -102,6 +128,52 @@ function createOnce(file, text) {
   finally { fs.unlinkSync(staged); }
   const directory = fs.openSync(path.dirname(file), "r");
   try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+}
+
+export function codexBudgetAccountPaths({ homeDir, label, createdAt, environment }) {
+  label = normalizeLabel(label);
+  const base = path.join(homeDir, ".aimgr");
+  const codexHome = path.join(codexBudgetHomesDir(homeDir), label);
+  return { base, label, codexHome, accountRoot: codexHome, sharedHome: codexHome,
+    accountId: `api-provider:openai:${label}`, budgetCreatedAt: createdAt, environmentId: environment?.binding };
+}
+
+export function prepareCodexBudgetAccountState({ homeDir, label, createdAt, environment, apiKey }) {
+  const prepared = codexBudgetAccountPaths({ homeDir, label, createdAt, environment });
+  const { codexHome } = prepared;
+  const root = codexBudgetHomesDir(homeDir);
+  for (const directory of [root, codexHome]) {
+    durableCodexMkdir(directory);
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077)) {
+      throw new Error("Codex budget homes require private, owned directories.");
+    }
+  }
+  if (fs.readdirSync(codexHome, { withFileTypes: true }).some(entry => entry.isSymbolicLink())) {
+    throw new Error("Codex budget homes require isolated local state.");
+  }
+  const ownerFile = path.join(codexHome, "owner.json");
+  if (!fs.existsSync(ownerFile)) createOnce(ownerFile, JSON.stringify({ createdAt }) + "\n");
+  if (JSON.parse(fs.readFileSync(ownerFile, "utf8")).createdAt !== createdAt) {
+    throw new Error(`Codex budget home for "${label}" belongs to a previous enrollment.`);
+  }
+  const authFile = path.join(codexHome, "auth.json");
+  if (fs.existsSync(authFile)) {
+    const stat = fs.lstatSync(authFile);
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || (stat.mode & 0o077)) {
+      throw new Error("Codex budget auth requires a private, singly owned file.");
+    }
+    let auth;
+    try { auth = JSON.parse(fs.readFileSync(authFile, "utf8")); }
+    catch { throw new Error("Codex budget auth contains invalid state."); }
+    if (auth?.auth_mode !== "apikey" || auth.tokens != null) {
+      throw new Error("Codex budget homes require API-key-only auth.");
+    }
+  }
+  writeJsonFileIfChanged(authFile, { auth_mode: "apikey", OPENAI_API_KEY: apiKey }, { mode: 0o600 });
+  const idFile = path.join(codexHome, "installation_id");
+  if (!fs.existsSync(idFile)) createOnce(idFile, randomUUID() + "\n");
+  return Object.freeze({ ...prepared, installationId: readCodexInstallationId({ codexHome }) });
 }
 
 export function codexStateLink(file, target) {
