@@ -10,6 +10,7 @@ const COMMAND_LOADERS = new Map([
   ["note", async () => (await import("./commands/note.js")).handleNote],
   ["login", async () => (await import("./commands/login.js")).handleLogin],
   ["redis", async () => (await import("./commands/redis.js")).handleRedis],
+  ["keys", async () => (await import("./commands/keys.js")).handleKeys],
   ["label", async () => (await import("./commands/repair.js")).handleLabel],
   ["rebalance", async () => (await import("./commands/rebalance.js")).handleRebalance],
   ["auth", async () => (await import("./commands/auth.js")).handleAuth],

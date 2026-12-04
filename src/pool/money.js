@@ -177,6 +177,44 @@ export function isCodexCreditsPaying(usage) {
   return resolveCodexMoney(usage).state === "credits";
 }
 
+export function resolveBudgetMoney(record, { spendReading = record?.budget?.spend, error } = {}) {
+  const configured = record?.budget;
+  const amount = (value) => Number.isFinite(value) && value >= 0 ? value : null;
+  const dollars = amount(configured?.dollars);
+  const providerLimit = amount(configured?.providerLimit);
+  const mayGoPast = configured?.mayGoPast === true;
+  const reading = !error && spendReading?.currency === "USD" && amount(spendReading.spent) !== null
+    ? spendReading : null;
+  const spent = reading?.spent ?? null;
+  let left = spent !== null && dollars !== null ? Math.max(0, dollars - spent) : null;
+  // Subtracting decimal amounts in binary floating point can put an equal
+  // provider limit just above the amount left.
+  if (left > 0 && providerLimit > 0 && Math.abs(left - providerLimit) <= Number.EPSILON * dollars) {
+    left = providerLimit;
+  }
+  const state = left === null ? "unavailable" : left === 0 && !mayGoPast ? "budget_spent" : "ready";
+  return {
+    money: {
+      kind: "api_budget",
+      state,
+      budget: {
+        dollars,
+        spent,
+        left,
+        currency: "USD",
+        spendPerDay: amount(reading?.spendPerDay),
+        startDate: configured?.startDate ?? null,
+        providerLimit,
+        providerLimitWarning: providerLimit !== null && left !== null && left < providerLimit,
+        mayGoPast,
+        readAt: reading?.readAt ?? null,
+        readOn: reading?.readOn ?? null,
+      },
+    },
+    operatorStatus: state === "budget_spent" ? "budget spent" : state,
+  };
+}
+
 // Local login, locks and pool eligibility are separate from the provider reading.
 export function resolveAccountMoney(account, usage) {
   const provider = account?.provider ?? usage?.provider;

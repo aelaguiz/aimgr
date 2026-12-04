@@ -6,6 +6,25 @@ import {
   normalizeMetaRecord,
 } from "./records.js";
 import { normalizeLabel, normalizeProviderId } from "../core/normalize.js";
+import {
+  ANTHROPIC_ADMIN_PROVIDER,
+  ANTHROPIC_PROVIDER,
+  API_ADMIN_PROVIDERS,
+  API_BUDGET_PROVIDERS,
+  OPENAI_ADMIN_PROVIDER,
+  OPENAI_CODEX_PROVIDER,
+} from "../core/constants.js";
+import {
+  API_ADMIN_LABEL,
+  apiKeyHint,
+  buildApiKeyFingerprint,
+  normalizeApiBudget,
+  normalizeApiBudgetSpend,
+  normalizeApiDollars,
+  normalizeApiKey,
+} from "../providers/api-budget.js";
+
+const API_KEY_PROVIDERS = [...API_BUDGET_PROVIDERS, ...API_ADMIN_PROVIDERS];
 
 export function buildRedisKeys(keyPrefix) {
   const prefix = normalizeKeyPrefix(keyPrefix);
@@ -153,9 +172,9 @@ function parseJsonRecord(raw, key) {
   }
 }
 
-async function readIndexedRecordEntries(store, indexKey) {
+async function readIndexedRecordEntries(store, indexKey, includeKey = () => true) {
   const keys = await store.client.sMembers(indexKey);
-  const sortedKeys = [...keys].sort();
+  const sortedKeys = keys.filter(includeKey).sort();
   if (sortedKeys.length === 0) return [];
   const values = await store.client.mGet(sortedKeys);
   return values.map((raw, index) => ({
@@ -164,22 +183,25 @@ async function readIndexedRecordEntries(store, indexKey) {
   })).filter((entry) => entry.value !== null);
 }
 
-async function readIndexedRecords(store, indexKey) {
-  return (await readIndexedRecordEntries(store, indexKey)).map((entry) => entry.value);
-}
-
 function isRedisWatchError(err) {
   const message = String(err?.message ?? err);
   return err?.name === "WatchError" || /watched keys/i.test(message);
 }
 
 export async function readSnapshot(store, { excludeCodexGrants = false, excludeClaudeGrants = false } = {}) {
+  // API keys are read by exact label, and budget status uses a safe projection.
+  const excludedKeyPrefixes = API_KEY_PROVIDERS.map((provider) => store.keys.credential({ provider, label: "" }));
   const [metaRaw, credentialsRaw] = await Promise.all([
     store.client.get(store.keys.meta()),
-    (excludeCodexGrants || excludeClaudeGrants) ? readOtherProviderRecords(store, { excludeCodexGrants, excludeClaudeGrants }) : readIndexedRecords(store, store.keys.credentials()),
+    excludeCodexGrants || excludeClaudeGrants
+      ? readOtherProviderRecords(store, { excludeCodexGrants, excludeClaudeGrants })
+      : readIndexedRecordEntries(store, store.keys.credentials(),
+        (key) => !excludedKeyPrefixes.some((prefix) => key.startsWith(prefix))).then(
+        (entries) => entries.map((entry) => entry.value)),
   ]);
   const meta = parseJsonRecord(metaRaw, store.keys.meta());
   const credentials = credentialsRaw
+    .filter((record) => !API_KEY_PROVIDERS.includes(normalizeProviderId(record.provider)))
     .map((record) => normalizeCredentialRecord(record))
     .sort((a, b) => `${a.provider}:${a.label}`.localeCompare(`${b.provider}:${b.label}`));
   return {
@@ -191,21 +213,33 @@ export async function readSnapshot(store, { excludeCodexGrants = false, excludeC
 }
 
 async function readOtherProviderRecords(store, { excludeCodexGrants, excludeClaudeGrants }) {
-  // Status still needs other providers' existing credential summaries. Filter
-  // Codex on the server before any legacy grant crosses this connection.
-  const json = await store.client.eval(`
+  // Exclude provider grants on the server before they cross this connection.
+  const excludedProviders = [
+    ...API_KEY_PROVIDERS,
+    ...(excludeCodexGrants ? [OPENAI_CODEX_PROVIDER] : []),
+    ...(excludeClaudeGrants ? [ANTHROPIC_PROVIDER] : []),
+  ];
+  const raws = await store.client.eval(`
 -- AIMGR_OTHER_PROVIDER_RECORDS_V1
 local out={}
+local excludedProviders={}
+for i=2,#ARGV do excludedProviders[ARGV[i]]=true end
 for _,key in ipairs(redis.call('SMEMBERS',KEYS[1])) do
-  local raw=redis.call('GET',key)
-  if raw then
-    local record=cjson.decode(raw)
-    if not ((ARGV[1]=='1' and record.provider=='openai-codex') or (ARGV[2]=='1' and record.provider=='anthropic')) then table.insert(out,record) end
+  local excluded=false
+  for provider in pairs(excludedProviders) do
+    local prefix=ARGV[1]..provider..':'
+    if string.sub(key,1,#prefix)==prefix then excluded=true; break end
+  end
+  if not excluded then
+    local raw=redis.call('GET',key)
+    if raw and not excludedProviders[cjson.decode(raw).provider] then table.insert(out,raw) end
   end
 end
-return cjson.encode(out)`, { keys: [store.keys.credentials()], arguments: [excludeCodexGrants ? '1' : '0', excludeClaudeGrants ? '1' : '0'] });
-  const records = JSON.parse(json);
-  return Array.isArray(records) ? records : [];
+return out`, {
+    keys: [store.keys.credentials()],
+    arguments: [`${store.keys.prefix}credential:`, ...excludedProviders],
+  });
+  return raws.map((raw) => parseJsonRecord(raw, store.keys.credentials()));
 }
 
 // Notes have their own records so older credential writers cannot erase them.
@@ -257,6 +291,189 @@ export async function readCredentialRecordsByProvider(store, provider) {
     records.push(record);
   }
   return records.sort((left, right) => left.label.localeCompare(right.label));
+}
+
+export async function readApiCredentialRecord(store, { provider, label }) {
+  if (!API_KEY_PROVIDERS.includes(provider)) throw new Error("Invalid API key provider.");
+  const expectedLabel = API_ADMIN_PROVIDERS.includes(provider) ? API_ADMIN_LABEL : normalizeLabel(label);
+  const key = store.keys.credential({ provider, label: expectedLabel });
+  let raw;
+  try {
+    raw = JSON.parse(await store.client.get(key));
+  } catch {
+    throw new Error("Could not read the API key record safely.");
+  }
+  if (!raw) return null;
+  if (raw.provider !== provider || raw.label !== expectedLabel) throw new Error("Invalid API key record in Redis.");
+  const record = normalizeCredentialRecord(raw);
+  if (record.budget) record.budget = normalizeApiBudget(record.budget);
+  return record;
+}
+
+export async function readApiBudgetMetadata(store) {
+  const rows = await store.client.eval(`
+-- AIMGR_API_BUDGET_METADATA_V1
+local result={}
+for i,index in ipairs(KEYS) do
+  local provider=ARGV[i]
+  for _,key in ipairs(redis.call('SMEMBERS',index)) do
+    local raw=redis.call('GET',key)
+    if raw then
+      local record=cjson.decode(raw)
+      if record.provider~=provider or type(record.label)~='string' or key~=ARGV[#KEYS+1]..provider..':'..record.label then
+        return redis.error_reply('Invalid API budget index.')
+      end
+      table.insert(result,cjson.encode({provider=provider,label=record.label,createdAt=record.createdAt,
+        keyHint=record.identity.keyHint,budget=record.budget}))
+    end
+  end
+end
+return result`, {
+    keys: API_BUDGET_PROVIDERS.map(store.keys.credentialsByProvider),
+    arguments: [...API_BUDGET_PROVIDERS, `${store.keys.prefix}credential:`],
+  }).catch(() => { throw new Error("Could not read API budget metadata safely."); });
+  return rows.map((row) => {
+    const { provider, label, createdAt, keyHint, budget } = JSON.parse(row);
+    return {
+      provider,
+      label,
+      createdAt,
+      keyHint: typeof keyHint === "string" && /^\*\*\*[A-Za-z0-9_-]{4}$/.test(keyHint) ? keyHint : null,
+      budget: normalizeApiBudget(budget),
+    };
+  }).sort((left, right) => left.label.localeCompare(right.label));
+}
+
+export async function readApiAdminStatus(store) {
+  const [anthropic, openai] = await store.client.eval(`
+-- AIMGR_API_ADMIN_STATUS_V1
+local result={}
+for _,key in ipairs(KEYS) do
+  local raw=redis.call('GET',key)
+  local record=raw and cjson.decode(raw)
+  local apiKey=record and record.credential and record.credential.apiKey
+  table.insert(result,type(apiKey)=='string' and #apiKey>0 and 1 or 0)
+end
+return result`, {
+    keys: [ANTHROPIC_ADMIN_PROVIDER, OPENAI_ADMIN_PROVIDER].map((provider) =>
+      store.keys.credential({ provider, label: API_ADMIN_LABEL })),
+  }).catch(() => { throw new Error("Could not read admin key configuration safely."); });
+  return { anthropic: anthropic === 1, openai: openai === 1 };
+}
+
+// Patch the current record in Redis so operator changes and spend refreshes
+// can run concurrently without overwriting one another or returning secrets.
+async function writeApiCredential(store, { provider, label, action, value, createdAt, observedAt }) {
+  const result = await store.client.eval(`
+-- AIMGR_API_CREDENTIAL_WRITE_V1
+local action,value,createdAt,observedAt=ARGV[1],cjson.decode(ARGV[2]),ARGV[3],ARGV[4]
+local raw=redis.call('GET',KEYS[1])
+local current=raw and cjson.decode(raw)
+if action=='create' then
+  if current then return 'duplicate_label' end
+  if redis.call('SISMEMBER',KEYS[4],value.label)==1 then return 'duplicate_label' end
+  local suffix=':'..value.label
+  for _,key in ipairs(redis.call('SMEMBERS',KEYS[2])) do
+    if string.sub(key,-#suffix)==suffix and redis.call('EXISTS',key)==1 then return 'duplicate_label' end
+  end
+elseif action~='admin' then
+  if not current then return 'missing' end
+  if current.createdAt~=createdAt then return 'scope_changed' end
+  if action=='remove' then
+    redis.call('DEL',KEYS[1])
+    redis.call('SREM',KEYS[2],KEYS[1])
+    redis.call('SREM',KEYS[3],KEYS[1])
+    return 'written'
+  elseif action=='rotate' then
+    current.credential.apiKey=value.apiKey
+    current.identity.keyFingerprint=value.keyFingerprint
+    current.identity.keyHint=value.keyHint
+  elseif action=='budget' then
+    current.budget.dollars=value
+  elseif action=='limit' then
+    current.budget.providerLimit=value
+    current.budget.providerLimitCheckedAt=observedAt
+  elseif action=='may-go-past' then
+    current.budget.mayGoPast=value
+  elseif action=='spend' then
+    local budget=current.budget
+    if budget.scopeType~=value.scopeType or budget.scopeId~=value.scopeId or budget.startDate~=value.startDate
+      or budget.currency~=value.currency then return 'scope_changed' end
+    if type(budget.spend)=='table' and budget.spend.readAt>=value.spend.readAt then
+      return {'newer_spend',cjson.encode(budget.spend)}
+    end
+    budget.spend=value.spend
+  else
+    return redis.error_reply('Invalid API key operation.')
+  end
+end
+local record=current or value
+if action=='admin' and current then
+  record.credential=value.credential
+  record.identity=value.identity
+end
+if not record.updatedAt or record.updatedAt<observedAt then record.updatedAt=observedAt end
+record.updatedBy='aimgr-cli'
+record.version=(current and current.version or 0)+1
+redis.call('SET',KEYS[1],cjson.encode(record))
+redis.call('SADD',KEYS[2],KEYS[1])
+redis.call('SADD',KEYS[3],KEYS[1])
+return 'written'`, {
+    keys: [store.keys.credential({ provider, label }), store.keys.credentials(), store.keys.credentialsByProvider(provider), store.keys.agyAccountLabels()],
+    arguments: [action, JSON.stringify(value ?? null), createdAt ?? "", observedAt],
+  }).catch(() => { throw new Error("Could not write the API key record safely."); });
+  if (Array.isArray(result) && result[0] === "newer_spend") {
+    return { ok: true, code: "newer_spend", spend: normalizeApiBudgetSpend(JSON.parse(result[1])) };
+  }
+  return { ok: result === "written", code: result };
+}
+
+function apiKeyMaterial(raw, provider) {
+  const apiKey = normalizeApiKey(raw, provider);
+  return { apiKey, keyHint: apiKeyHint(apiKey), keyFingerprint: buildApiKeyFingerprint(apiKey) };
+}
+
+export async function createApiCredential(store, { provider, label, apiKey: raw, budget, observedAt = new Date().toISOString() }) {
+  if (!API_KEY_PROVIDERS.includes(provider)) throw new Error("Invalid API key provider.");
+  const admin = API_ADMIN_PROVIDERS.includes(provider);
+  const { apiKey, keyHint, keyFingerprint } = apiKeyMaterial(raw, provider);
+  const record = normalizeCredentialRecord({
+    provider,
+    label: admin ? API_ADMIN_LABEL : label,
+    credential: { apiKey },
+    identity: { keyFingerprint, keyHint },
+    policy: { pool: { enabled: false } },
+    ...(admin ? {} : { budget: normalizeApiBudget(budget, { now: observedAt }) }),
+  }, { now: observedAt });
+  return writeApiCredential(store, { provider, label: record.label, action: admin ? "admin" : "create", value: record, observedAt });
+}
+
+export async function updateApiBudgetCredential(store, { provider, label, createdAt, action, value, observedAt = new Date().toISOString() }) {
+  if (!API_BUDGET_PROVIDERS.includes(provider)) throw new Error("Invalid API budget provider.");
+  if (!createdAt) throw new Error("Missing API key enrollment time.");
+  switch (action) {
+    case "rotate": value = apiKeyMaterial(value, provider); break;
+    case "budget": value = normalizeApiDollars(value); break;
+    case "limit": value = normalizeApiDollars(value, "Provider limit"); break;
+    case "may-go-past":
+      if (typeof value !== "boolean") throw new Error("May go past budget must be on or off.");
+      break;
+    case "remove": break;
+    default: throw new Error("Invalid API key operation.");
+  }
+  return writeApiCredential(store, { provider, label: normalizeLabel(label), action, value, createdAt, observedAt });
+}
+
+export async function writeApiBudgetSpend(store, { provider, label, createdAt, budget, spend }) {
+  if (!API_BUDGET_PROVIDERS.includes(provider)) throw new Error("Invalid API budget provider.");
+  if (!createdAt) throw new Error("Missing API key enrollment time.");
+  const { scopeType, scopeId, startDate, currency } = normalizeApiBudget(budget);
+  const reading = normalizeApiBudgetSpend(spend);
+  if (reading?.currency !== currency) throw new Error("API spend reading currency does not match the budget.");
+  return writeApiCredential(store, {
+    provider, label: normalizeLabel(label), createdAt, action: "spend", observedAt: reading.readAt,
+    value: { scopeType, scopeId, startDate, currency, spend: reading },
+  });
 }
 
 function buildWrittenRecord({ current, expectedVersion, nextRecord, updatedBy, observedAt }) {

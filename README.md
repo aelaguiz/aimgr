@@ -90,6 +90,7 @@ new Redis prefix with `aim redis import --in <snapshot.json>`. Generic import ac
 candidate records, but rejects Claude credential and identity material. Managed Claude primary
 credentials stay local. Existing separate Prime/Pi Anthropic grants remain Redis-backed and refresh on demand.
 New shared-grant enrollment through `aim login` has been removed.
+Snapshots and exports omit API-key budget accounts and their provider admin keys.
 
 ## Runtime Commands
 
@@ -467,6 +468,38 @@ The installer validates the approved manifest and immutable package before
 activating it. It does not approve arbitrary downloaded versions. The plan's
 upgrade playbook defines review, testing and rollback for later Claude updates.
 
+
+### API-key budget accounts
+
+Give a bound pod member its own Anthropic Console workspace and key. Set the workspace's
+monthly spend limit at or below the dollars left in the member's budget. Save the launch
+key and the organization admin key from standard input. AIM uses the admin key to read
+cost reports.
+
+```bash
+aim keys admin anthropic < /path/to/admin-key
+aim keys add anthropic atlas --budget 500 --workspace wrkspc_… --start-date 2026-12-04 < /path/to/workspace-key
+aim keys limit atlas 500
+aim keys list
+```
+
+Bind the roster member to `claude:atlas`. The pod launcher supplies the member on
+`aim claude run atlas --member <pod>/<member>` and
+`aim claude resume <session> --member <pod>/<member>`. AIM reads spend since the
+budget start date before every start and resume.
+It refuses when spend is unavailable or reaches the budget. `aim keys may-go-past atlas on`
+allows launches beyond the AIM budget while the provider limit still applies.
+
+The provider enforces its monthly limit. Across monthly resets, the pod watcher's
+five-minute pass uses AIM's budget status to stop a member whose budget is spent.
+`aim status` and `aim cluster status` show spend, dollars left, spend per day, reading age,
+and the recorded provider limit. A warning appears when dollars left falls below that limit.
+`aim keys limit` records the value you set in the provider console.
+
+`aim keys rotate atlas` reads the replacement key from standard input and keeps the budget and
+spend history. Use `aim keys budget atlas <dollars>` to change the budget and `aim keys remove atlas`
+to remove the account. `aim keys add openai` and `aim keys admin openai` can register OpenAI
+credentials. The spend reader and bound launcher in this milestone support Anthropic.
 
 ### Claude detached sessions and existing daemons
 

@@ -213,6 +213,10 @@ test("status JSON and text share pool capacity, counts, account details, and pac
   assert.deepEqual(unavailable.pools, {
     claude: { ...claude, pace: null },
     codex: { ...codex, pace: null },
+    apiKeys: {
+      unit: "USD", readings: "this machine", accounts: 0, ready: 0, budgetSpent: 0, unavailable: 0,
+      totalBudget: 0, totalSpent: 0, totalLeft: 0, totalSpendPerDay: 0, accountRows: [],
+    },
     agy: { readings: "this machine", accountRows: [] },
   });
 });

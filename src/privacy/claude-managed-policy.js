@@ -58,7 +58,7 @@ function assertStaticPayloads(source, platform, protectedAccount, candidates) {
   }
 }
 
-function assertControls(settings, protectedAccount, providerEnvironment = {}) {
+function assertControls(settings, protectedAccount, providerEnvironment, budgetAccount) {
   if (settings.disableRemoteControl !== undefined && settings.disableRemoteControl !== true) fail();
   if (settings.disableAgentView !== undefined && settings.disableAgentView !== true) fail();
   // Even a matching org pin makes individual Pro/Max remote-policy eligible.
@@ -67,6 +67,7 @@ function assertControls(settings, protectedAccount, providerEnvironment = {}) {
     || settings.forceLoginGatewayUrl != null
     || (settings.forceLoginMethod !== undefined && settings.forceLoginMethod !== "claudeai")) fail();
   const env = settings.env ?? {};
+  if (budgetAccount && Object.hasOwn(env, "ANTHROPIC_API_KEY")) fail();
   for (const [key, required] of Object.entries(claudeCriticalSettings({ protectedAccount }).env)) {
     if (env[key] === undefined) continue;
     if (required === "" ? nonempty(env[key])
@@ -99,7 +100,7 @@ function assertControls(settings, protectedAccount, providerEnvironment = {}) {
  * Raw policy values never enter errors or returned receipts.
  */
 export function inspectClaudeManagedPolicy({
-  protectedAccount, providerEnvironment = {},
+  protectedAccount, providerEnvironment = {}, budgetAccount = false,
   cwd = process.cwd(), userHomeDir = os.homedir(),
   platform = process.platform, username = os.userInfo().username,
   fsImpl = fs, inspectPath = inspectClaudeAdministratorPath, execFileSyncImpl = execFileSync,
@@ -165,11 +166,11 @@ export function inspectClaudeManagedPolicy({
     for (const source of sourcesToCheck) assertStaticPayloads(source, platform, protectedAccount, candidates);
     const federation = new Set();
     for (const source of candidates) {
-      assertControls({ ...source, env: environment([source]) }, protectedAccount, providerEnvironment);
+      assertControls({ ...source, env: environment([source]) }, protectedAccount, providerEnvironment, budgetAccount);
       // Case variants can apply separately on POSIX even though native policy
       // selection unions keys case-insensitively. Check each critical variant.
       for (const [key, value] of Object.entries(source.env ?? {})) {
-        assertControls({ env: { [key.toUpperCase()]: String(value) } }, protectedAccount, providerEnvironment);
+        assertControls({ env: { [key.toUpperCase()]: String(value) } }, protectedAccount, providerEnvironment, budgetAccount);
         // Native merges env across managed tiers and static policies. Each
         // half alone is inert, but their union can select a different auth
         // provider. Preserve the invariant across every admitted candidate.

@@ -94,6 +94,7 @@ export async function handleCluster(context) {
       env: context.env,
       probeUsageSnapshotsByProviderImpl: context.probeUsageSnapshotsByProviderImpl,
       fetchJsonWithTimeoutImpl: context.fetchJsonWithTimeoutImpl,
+      fetchImpl: context.fetchImpl,
       connectRedisStoreImpl: context.connectRedisStoreImpl,
       readCodexEnvironmentImpl: context.readCodexEnvironmentImpl,
       readClaudeEnvironmentImpl: context.readClaudeEnvironmentImpl,

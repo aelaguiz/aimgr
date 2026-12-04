@@ -6,6 +6,7 @@ import { buildClaudeStatusAccountTable, renderClaudeStatusAccountTable } from ".
 import { formatClaudeEgress, formatClaudeProxyHealth, hasNoLocalClaudeRoute } from "./claude-egress.js";
 import {
   PLAN_WEEK_WEIGHTS,
+  buildApiBudgetPool,
   buildPoolAccountRow,
   buildStatusAccountFlags,
   buildStatusPool,
@@ -21,6 +22,7 @@ import {
   formatStatusTable,
   isCodexSignedIn,
   readStatusAccountResetCredits,
+  renderApiBudgetStatusLines,
   renderCurrentCodexUsageText,
   renderLocalAgyStatusLines,
 } from "./table.js";
@@ -177,6 +179,11 @@ export function renderStatusText(view, {
       lines.push(...formatClaudeExtraUsageLines(extraUsageAccounts));
     }
     if (view.agy) lines.push("", ...renderLocalAgyStatusLines(view.agy, now));
+    const apiKeys = view.pools?.apiKeys ?? buildApiBudgetPool(view.accounts ?? [], "this machine");
+    if (apiKeys.accounts > 0) lines.push("", ...renderApiBudgetStatusLines(apiKeys, now));
+    if (view.warnings?.some(({ kind }) => kind === "api_budget_status_unavailable")) {
+      lines.push("", "API key budgets unavailable.");
+    }
   }
 
   const notes = renderAccountNotes(view?.accountNotes);

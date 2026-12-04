@@ -538,13 +538,13 @@ function assertOwnedRegularFile(stat) {
     && (typeof process.getuid !== "function" || !Number.isInteger(stat.uid) || stat.uid === process.getuid());
 }
 
-export function ensureSafeManagedClaudeStorage({ descriptor, fsImpl = fs } = {}) {
-  if (!descriptor?.managedRootDir || !isValidClaudeNativeStorageDescriptor(descriptor)) {
-    throw new Error("Managed Claude storage descriptor is invalid.");
+export function ensureSafeManagedClaudeDirectories({ managedRootDir, configDir, fsImpl = fs }) {
+  const relative = path.relative(managedRootDir, configDir);
+  if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+    throw new Error("Managed Claude config must be inside the AIM state directory.");
   }
-  const relative = path.relative(descriptor.managedRootDir, descriptor.configDir);
   const segments = relative.split(path.sep);
-  let current = descriptor.managedRootDir;
+  let current = managedRootDir;
   for (const segment of [null, ...segments]) {
     if (segment !== null) current = path.join(current, segment);
     let stat;
@@ -575,7 +575,13 @@ export function ensureSafeManagedClaudeStorage({ descriptor, fsImpl = fs } = {})
       throw new Error("Could not secure a managed Claude directory.");
     }
   }
+}
 
+export function ensureSafeManagedClaudeStorage({ descriptor, fsImpl = fs } = {}) {
+  if (!descriptor?.managedRootDir || !isValidClaudeNativeStorageDescriptor(descriptor)) {
+    throw new Error("Managed Claude storage descriptor is invalid.");
+  }
+  ensureSafeManagedClaudeDirectories({ managedRootDir: descriptor.managedRootDir, configDir: descriptor.configDir, fsImpl });
   const active = selectClaudeAppStateFile({ configDir: descriptor.configDir,
     canonicalFile: descriptor.appStatePath, fsImpl });
   for (const filePath of new Set([descriptor.credentialsPath, descriptor.appStatePath, active.file])) {

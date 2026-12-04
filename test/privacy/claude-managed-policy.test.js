@@ -76,6 +76,12 @@ test("immutable harmless managed headers retain precedence over the session pin"
   assert.throws(() => inspect({ [file]: policy({ env: { ANTHROPIC_CUSTOM_HEADERS: "Authorization: synthetic" } }) }, options));
 });
 
+test("an empty managed API key pin cannot overwrite the budget key", () => {
+  const records = { "/etc/claude-code/managed-settings.json": policy({ env: { ANTHROPIC_API_KEY: "" } }) };
+  assert.doesNotThrow(() => inspect(records));
+  assert.throws(() => inspect(records, { budgetAccount: true }), { code: "AIMGR_CLAUDE_PRIVACY_SETTINGS" });
+});
+
 test("all account identifier pins require empty values", () => {
   const file = "/etc/claude-code/managed-settings.json";
   for (const key of ["HOSTNAME", "TERMINATOR_UUID", "TILIX_ID", "GNOME_TERMINAL_SERVICE"]) {

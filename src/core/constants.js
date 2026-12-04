@@ -20,6 +20,13 @@ export const OPENAI_CODEX_PROVIDER = "openai-codex";
 
 export const ANTHROPIC_PROVIDER = "anthropic";
 
+export const ANTHROPIC_API_PROVIDER = "anthropic-api";
+export const OPENAI_API_PROVIDER = "openai-api";
+export const ANTHROPIC_ADMIN_PROVIDER = "anthropic-admin";
+export const OPENAI_ADMIN_PROVIDER = "openai-admin";
+export const API_BUDGET_PROVIDERS = Object.freeze([ANTHROPIC_API_PROVIDER, OPENAI_API_PROVIDER]);
+export const API_ADMIN_PROVIDERS = Object.freeze([ANTHROPIC_ADMIN_PROVIDER, OPENAI_ADMIN_PROVIDER]);
+
 // Claude Code resolves its family names to the newest model it knows, so a
 // new Fable or Sonnet release is used without editing AI Manager.
 export const DEFAULT_CLAUDE_FABLE_MODEL = "fable";

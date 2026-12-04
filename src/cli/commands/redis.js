@@ -11,6 +11,8 @@ import {
   AIMGR_REDIS_PRIMARY_URL,
   AIMGR_REDIS_TRANSPORT,
   ANTHROPIC_PROVIDER,
+  API_ADMIN_PROVIDERS,
+  API_BUDGET_PROVIDERS,
 } from "../../core/constants.js";
 import { isObject, normalizeProviderId } from "../../core/normalize.js";
 import { sanitizeForStatus } from "../../core/sanitize.js";
@@ -26,9 +28,13 @@ function printJson(stdout, value) {
   stdout.write(`${JSON.stringify(sanitizeForStatus(value), null, 2)}\n`);
 }
 
-function assertGenericRedisImportHasNoClaudeCredential(snapshot) {
+function assertGenericRedisImportIsSafe(snapshot) {
   for (const record of Array.isArray(snapshot?.credentials) ? snapshot.credentials : []) {
-    if (normalizeProviderId(record?.provider) !== ANTHROPIC_PROVIDER) continue;
+    const provider = normalizeProviderId(record?.provider);
+    if (API_BUDGET_PROVIDERS.includes(provider) || API_ADMIN_PROVIDERS.includes(provider)) {
+      throw new Error("Use `aim keys` to enroll API and admin keys through stdin.");
+    }
+    if (provider !== ANTHROPIC_PROVIDER) continue;
     if (
       Object.keys(isObject(record.credential) ? record.credential : {}).length > 0
       || Object.keys(isObject(record.identity) ? record.identity : {}).length > 0
@@ -124,7 +130,7 @@ export async function handleRedis(context) {
   if (subcmd === "import") {
     const inPath = resolveCliPath(opts.inFile, { homeDir, optionName: "--in" });
     const snapshot = JSON.parse(fs.readFileSync(inPath, "utf8"));
-    assertGenericRedisImportHasNoClaudeCredential(snapshot);
+    assertGenericRedisImportIsSafe(snapshot);
     await withRedisStore({ homeDir, opts }, async (store) => {
       const results = await importCredentialsSnapshot(store, snapshot, { updatedBy: "aimgr-cli", observedAt: new Date(nowMs).toISOString() });
       printJson(stdout, {

@@ -35,31 +35,39 @@ export function claudeRunPresetArgs(value) {
   return null;
 }
 
+export function isClaudePodMember(value) {
+  return typeof value === "string" && /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/i.test(value);
+}
+
 function expandClaudeRunPreset(argv) {
   if (argv[0] !== "claude" || argv[1] !== "run" || !argv[2]) {
     return { argv, autoSelect: false, autoSelectPreset: null };
   }
-  const leadFlags = [];
   let cursor = 2;
-  while (cursor < argv.length && argv[cursor] === "--model-only") {
-    leadFlags.push(argv[cursor]);
-    cursor += 1;
+  let hasMember = false;
+  while (cursor < argv.length && ["--model-only", "--member"].includes(argv[cursor])) {
+    const memberFlag = argv[cursor] === "--member";
+    hasMember ||= memberFlag;
+    cursor += memberFlag ? 2 : 1;
   }
   if (!argv[cursor]) {
     return { argv, autoSelect: false, autoSelectPreset: null };
   }
-  const explicitPresetArgs = claudeRunPresetArgs(argv[cursor + 1]);
-  const autoPresetArgs = explicitPresetArgs ? null : claudeRunPresetArgs(argv[cursor]);
+  let presetIndex = cursor + 1;
+  while (argv[presetIndex] === "--member" && argv[presetIndex + 1]) presetIndex += 2;
+  const explicitPresetArgs = claudeRunPresetArgs(argv[presetIndex]);
+  const autoPresetArgs = explicitPresetArgs || hasMember || argv[cursor + 1] === "--member" ? null : claudeRunPresetArgs(argv[cursor]);
   const presetArgs = explicitPresetArgs ?? autoPresetArgs;
   if (!presetArgs) return { argv, autoSelect: false, autoSelectPreset: null };
-  const prefixLength = autoPresetArgs ? cursor : cursor + 1;
-  const tailIndex = autoPresetArgs ? cursor + 1 : cursor + 2;
+  const prefixLength = autoPresetArgs ? cursor : presetIndex;
+  const tailIndex = autoPresetArgs ? cursor + 1 : presetIndex + 1;
   const tail = argv.slice(tailIndex);
   const trailingAimFlags = [];
   let passthroughStart = 0;
-  while (passthroughStart < tail.length && tail[passthroughStart] === "--model-only") {
-    trailingAimFlags.push(tail[passthroughStart]);
-    passthroughStart += 1;
+  while (passthroughStart < tail.length && ["--model-only", "--member"].includes(tail[passthroughStart])) {
+    const count = tail[passthroughStart] === "--member" && tail[passthroughStart + 1] !== "--" ? 2 : 1;
+    trailingAimFlags.push(...tail.slice(passthroughStart, passthroughStart + count));
+    passthroughStart += count;
   }
   const rest = tail.slice(passthroughStart);
   const passthroughTail = rest[0] === "--" ? rest.slice(1) : rest;
@@ -75,6 +83,15 @@ function requireCodexResumeFresh(argv) {
     throw new Error("Unknown option: this flag is only valid for `aim codex resume-fresh`.");
   }
 }
+
+const API_KEY_ADD_OPTIONS = new Map([
+  ["--budget", "apiKeyBudget"],
+  ["--workspace", "apiKeyWorkspace"],
+  ["--project", "apiKeyProject"],
+  ["--start-date", "apiKeyStartDate"],
+  ["--provider-limit", "apiKeyProviderLimit"],
+  ["--currency", "apiKeyCurrency"],
+]);
 
 export function parseArgs(argv) {
   const expandedClaudeRun = expandClaudeRunPreset(argv);
@@ -124,6 +141,7 @@ export function parseArgs(argv) {
     pool: undefined,
     claudeAutoSelect: expandedClaudeRun.autoSelect,
     claudeAutoSelectPreset: expandedClaudeRun.autoSelectPreset,
+    claudeMember: undefined,
     claudeResumeAccountLabel: undefined,
     claudeResumeSwitchAccountPreset: undefined,
     claudeResumeCwd: undefined,
@@ -145,6 +163,19 @@ export function parseArgs(argv) {
     if (arg === "--") {
       opts.afterDoubleDash = argv.slice(i + 1);
       break;
+    }
+    if (positional[0] === "keys" && arg.startsWith("-") && !["--home", "--json", "--help", "-h"].includes(arg)) {
+      if (positional[1] === "add" && arg === "--may-go-past") {
+        opts.apiKeyMayGoPast = true;
+        continue;
+      }
+      const option = positional[1] === "add" ? API_KEY_ADD_OPTIONS.get(arg) : null;
+      if (!option) throw new Error("Unknown option for `aim keys`. Supply API keys through stdin.");
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error(`${arg} requires a value.`);
+      opts[option] = value;
+      i += 1;
+      continue;
     }
     if (arg === "--home") {
       opts.home = argv[i + 1];
@@ -296,6 +327,14 @@ export function parseArgs(argv) {
         throw new Error("Unknown option: --manual");
       }
       opts.routineManual = true;
+      continue;
+    }
+    if (arg === "--member" && positional[0] === "claude" && ["run", "resume"].includes(positional[1])) {
+      const value = argv[i + 1];
+      if (!isClaudePodMember(value)) throw new Error("--member requires <pod>/<member>.");
+      if (opts.claudeMember) throw new Error("Pass --member only once.");
+      opts.claudeMember = value;
+      i += 1;
       continue;
     }
     if (arg === "--model-only") {

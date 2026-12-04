@@ -4,14 +4,21 @@ import path from "node:path";
 import { claudeWorkingDirectories } from "./claude-working-directories.js";
 import { admitClaudeArtifact } from "./claude-artifacts.js";
 import { readClaudeActiveAppState } from "./claude-state-source.js";
-import { assertClaudeIndividualOAuth, claudeStoredOAuthEnvironment } from "./claude-provider-admission.js";
-import { composeClaudePrivacySettings, ClaudePrivacySettingsError } from "./claude-settings.js";
+import { assertClaudeBudgetHome, assertClaudeBudgetSettings, assertClaudeIndividualOAuth, claudeBudgetProviderEnvironment,
+  claudeStoredOAuthEnvironment, cleanClaudeRootEnvironment } from "./claude-provider-admission.js";
+import { composeClaudePrivacySettings, ClaudePrivacySettingsError, inspectClaudeArguments } from "./claude-settings.js";
 import { stageClaudeSettingsSnapshot, claudeArgsWithSettingsSnapshot } from "./claude-settings-handoff.js";
 import { inspectClaudeManagedPolicy } from "./claude-managed-policy.js";
 import { validateClaudeSettingsSnapshot } from "./claude-settings-validation-runner.js";
 import { retainClaudeLaunchFiles } from "./claude-launch-retention.js";
-import { nativeClaudeHeaderSourceAccepted, resolveClaudeSessionHeaders, pinClaudeSessionHeaders } from "./claude-session-headers.js";
+import { claudeNativeSettingsFiles, nativeClaudeHeaderSourceAccepted, readClaudeNativeSettingsSource,
+  resolveClaudeSessionHeaders, pinClaudeSessionHeaders } from "./claude-session-headers.js";
 import { readClaudeLaunchState, stageClaudeLaunchEnvironment, buildClaudePrivacyEnvironment, resolveClaudeTaskReadRoots, resolveClaudeConfiguredInputs, resolveClaudeUpdateRoots } from "./claude-launch-inputs.js";
+import { withClaudeNativeStateLocks } from "../credentials/claude-native-state-lock.js";
+import { writeJsonFileIfChanged } from "../io/json-store.js";
+import { ANTHROPIC_API_PROVIDER } from "../core/constants.js";
+import { normalizeApiKey } from "../providers/api-budget.js";
+import { inheritClaudeProjectConsent } from "../targets/claude-project-consent.js";
 
 const fail = reason => { throw new ClaudePrivacySettingsError(reason); };
 
@@ -51,6 +58,35 @@ function modelOnlyClaudeArgs(args) {
   ];
 }
 
+async function approveBudgetApiKey({ configDir, apiKey, userHomeDir, cwd, modelOnly }) {
+  const appStatePath = path.join(configDir, ".claude.json");
+  return await withClaudeNativeStateLocks({ configDir, appStatePath }, () => {
+    const { state, legacy } = readClaudeActiveAppState({ configDir });
+    if (legacy) fail("the Claude budget home uses a legacy app-state file");
+    const credentialDocument = readClaudeLaunchState(path.join(configDir, ".credentials.json"), { optional: true });
+    assertClaudeBudgetHome({ credentialDocument, appState: state });
+    for (const file of ["settings.json", "cowork_settings.json"]) {
+      assertClaudeBudgetSettings(readClaudeLaunchState(path.join(configDir, file), { optional: true }));
+    }
+    // Reviewed Claude Code 2.1.334 compares trim().slice(-20) against
+    // customApiKeyResponses.approved for interactive environment keys.
+    const suffix = apiKey.slice(-20);
+    const responses = state.customApiKeyResponses ?? {};
+    const approved = Array.isArray(responses.approved) ? responses.approved : [];
+    const rejected = Array.isArray(responses.rejected) ? responses.rejected : [];
+    if (!approved.includes(suffix) || rejected.includes(suffix)) {
+      state.customApiKeyResponses = {
+        approved: [...new Set([...approved, suffix])],
+        rejected: rejected.filter(value => value !== suffix),
+      };
+      writeJsonFileIfChanged(appStatePath, state, { mode: 0o600 });
+    }
+    if (modelOnly) return state;
+    inheritClaudeProjectConsent({ userHomeDir, configDir, cwd });
+    return readClaudeActiveAppState({ configDir }).state;
+  });
+}
+
 /** Assemble the same admitted native entry for interactive, unattended and
  * maintenance launches. Call under the existing account guard, after credential
  * reconciliation. Route setup remains outside this function and must complete
@@ -64,7 +100,7 @@ function modelOnlyClaudeArgs(args) {
 export async function prepareClaudeNativeInvocation({
   preparedLaunch, args, env, cwd, readRoots, updateRoots,
   workingDirectories = claudeWorkingDirectories,
-  expectedIdentity, requiredHooks = {},
+  expectedIdentity, budgetApiKey, requiredHooks = {},
   modelOnly = false,
   stdoutIsTTY = Boolean(process.stdout.isTTY),
   admitArtifact = admitClaudeArtifact, inspectManagedPolicy = inspectClaudeManagedPolicy,
@@ -94,9 +130,18 @@ export async function prepareClaudeNativeInvocation({
     // fixed native entry must still apply its policy successfully before Claude
     // executes; an actual enforcement failure has no unsandboxed fallback.
     const configDir = fs.realpathSync(preparedLaunch.configDir);
-    const appState = readClaudeActiveAppState({ configDir }).state;
+    const budgetAccount = budgetApiKey !== undefined;
+    let appState;
     let identity;
-    if (!preparedLaunch.loginStaging) {
+    if (budgetAccount) {
+      if (preparedLaunch.loginStaging || expectedIdentity) fail("the Claude budget launch requires its own account home");
+      budgetApiKey = normalizeApiKey(budgetApiKey, ANTHROPIC_API_PROVIDER);
+      env = cleanClaudeRootEnvironment(env);
+      appState = await approveBudgetApiKey({ configDir, apiKey: budgetApiKey, userHomeDir: preparedLaunch.userHomeDir, cwd, modelOnly });
+    } else {
+      appState = readClaudeActiveAppState({ configDir }).state;
+    }
+    if (!budgetAccount && !preparedLaunch.loginStaging) {
       const credentialDocument = readClaudeLaunchState(path.join(configDir, ".credentials.json"));
       identity = assertClaudeIndividualOAuth({ credentialDocument, appState,
         accountUuid: expectedIdentity?.accountUuid ?? appState.oauthAccount?.accountUuid,
@@ -125,11 +170,20 @@ export async function prepareClaudeNativeInvocation({
     }
     const emptyProfiles = path.join(scratch, "profiles");
     fs.mkdirSync(emptyProfiles, { mode: 0o500 });
-    const providerEnvironment = claudeStoredOAuthEnvironment({ emptyProfiles, subscriptionType: identity?.subscriptionType });
+    const providerEnvironment = budgetAccount ? claudeBudgetProviderEnvironment({ emptyProfiles })
+      : claudeStoredOAuthEnvironment({ emptyProfiles, subscriptionType: identity?.subscriptionType });
     const composition = composeClaudePrivacySettings({
       args: effectiveArgs, cwd: effectiveCwd, protectedAccount,
       defaultFlagSettings, requiredHooks: effectiveRequiredHooks, nativeTempDirectory, providerEnvironment,
     });
+    if (budgetAccount) {
+      assertClaudeBudgetSettings(composition.settings);
+      for (const file of claudeNativeSettingsFiles({ parsed: inspectClaudeArguments(effectiveArgs), cwd: effectiveCwd,
+        configDir, userHomeDir: preparedLaunch.userHomeDir, env, stdoutIsTTY })) {
+        const settings = readClaudeNativeSettingsSource(file);
+        assertClaudeBudgetSettings({ env: settings?.env });
+      }
+    }
     const validation = { expected: { version: artifact.version, commit: policy.vendorCommit,
       platform: process.platform, arch: process.arch, entrypoint: artifact.command },
     nativeLauncher: artifact.launcher, scratchParent: scratch };
@@ -137,7 +191,8 @@ export async function prepareClaudeNativeInvocation({
       userHomeDir: preparedLaunch.userHomeDir, composition, env, appState, stdoutIsTTY,
       sourceAccepted: source => validateHeaderSource(source, validation) });
     pinClaudeSessionHeaders(composition, providerEnvironment.ANTHROPIC_CUSTOM_HEADERS);
-    const managedPolicy = inspectManagedPolicy({ protectedAccount, providerEnvironment, cwd: effectiveCwd, userHomeDir: preparedLaunch.userHomeDir });
+    const managedPolicy = inspectManagedPolicy({ protectedAccount, providerEnvironment, cwd: effectiveCwd,
+      userHomeDir: preparedLaunch.userHomeDir, ...(budgetAccount ? { budgetAccount } : {}) });
     if (modelOnly) {
       readRoots = [...(managedPolicy.tlsReadPaths ?? [])];
       updateRoots = [];
@@ -158,6 +213,7 @@ export async function prepareClaudeNativeInvocation({
     await validateSnapshot({ ...validation, snapshot, managedPolicy });
     const environment = buildClaudePrivacyEnvironment({ env: { ...env, ...providerEnvironment }, protectedAccount,
       artifactSet: artifact.artifactSet, emptyProfiles, scratch });
+    if (budgetAccount) environment.ANTHROPIC_API_KEY = budgetApiKey;
     // Nested AIM must resolve the pinned immutable Claude, not an old user
     // installation whose update/cache reads are deliberately denied below.
     // This changes only the child environment; preserve every existing PATH

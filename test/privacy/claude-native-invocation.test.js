@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { prepareClaudeNativeInvocation } from "../../src/privacy/claude-native-invocation.js";
+import { CLAUDE_PROVIDER_SWITCHES } from "../../src/privacy/claude-provider-admission.js";
 
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-native-preparation-")));
@@ -47,9 +48,91 @@ test("native preparation admits, validates exact composed bytes, then transfers 
     const separator = prepared.args.indexOf("--");
     assert.deepEqual(prepared.args.slice(separator + 1, separator + 3), ["--settings", prepared.retainedPaths.settings]);
     assert.equal(prepared.environment.MCP_TOOL_SECRET, "SYNTHETIC_TOOL_SECRET");
+    assert.equal(prepared.environment.ANTHROPIC_API_KEY, "");
+    assert.equal(f.composed().env.ANTHROPIC_API_KEY, "");
+    assert.equal(f.composed().env.CLAUDE_CODE_SUBSCRIPTION_TYPE, "pro");
   } finally { prepared.disposeBeforeStart(); }
   assert.equal(fs.existsSync(prepared.retainedPaths.settings), false);
   assert.equal(fs.existsSync(prepared.retainedPaths.scratch), false);
+});
+
+const budgetKey = "sk-ant-api03-synthetic-workspace-key-0123456789";
+
+function budgetFixture(t) {
+  const f = fixture(t), configDir = f.options.preparedLaunch.configDir;
+  const write = (name, value) => fs.writeFileSync(path.join(configDir, name), JSON.stringify(value), { mode: 0o600 });
+  write(".claude.json", { theme: "dark", customApiKeyResponses: { approved: ["existing"], rejected: [budgetKey.slice(-20), "other"] } });
+  write(".credentials.json", { mcpOAuth: { server: "SYNTHETIC_MCP_SECRET" } });
+  const options = {
+    ...f.options,
+    preparedLaunch: { ...f.options.preparedLaunch, userHomeDir: f.root },
+    expectedIdentity: undefined,
+    budgetApiKey: budgetKey,
+    requiredHooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "/usr/bin/true" }] }] },
+    env: { ...f.options.env, ANTHROPIC_API_KEY: "synthetic-inherited", ANTHROPIC_AUTH_TOKEN: "synthetic-token",
+      CLAUDE_CODE_OAUTH_TOKEN: "synthetic-oauth", CLAUDE_CODE_USE_VERTEX: "1" },
+  };
+  return { ...f, options, write };
+}
+
+test("budget preparation keeps full API key in the final environment only and preserves native privacy controls", async t => {
+  const f = budgetFixture(t);
+  const native = await prepareClaudeNativeInvocation(f.options);
+  try {
+    assert.deepEqual(f.counters(), { admitted: 1, validated: 1 });
+    const settings = f.composed();
+    assert.equal(settings.apiKeyHelper, "");
+    assert.equal(settings.disableRemoteControl, true);
+    assert.equal(settings.disableAgentView, true);
+    assert.deepEqual(settings.hooks, f.options.requiredHooks);
+    assert.equal(Object.hasOwn(settings.env, "ANTHROPIC_API_KEY"), false);
+    assert.equal(Object.hasOwn(settings.env, "CLAUDE_CODE_SUBSCRIPTION_TYPE"), false);
+    for (const key of CLAUDE_PROVIDER_SWITCHES) {
+      assert.equal(settings.env[key], "0");
+      assert.equal(native.environment[key], "0");
+    }
+    assert.equal(native.environment.ANTHROPIC_API_KEY, budgetKey);
+    assert.equal(native.environment.ANTHROPIC_AUTH_TOKEN, "");
+    assert.equal(native.environment.CLAUDE_CODE_OAUTH_TOKEN, "");
+    assert.equal(native.environment.MCP_TOOL_SECRET, "SYNTHETIC_TOOL_SECRET");
+    assert.ok(!JSON.stringify(native.args).includes(budgetKey));
+    assert.ok(!JSON.stringify(settings).includes(budgetKey));
+    const fd = native.environmentFd;
+    const bytes = Buffer.alloc(fs.fstatSync(fd).size);
+    fs.readSync(fd, bytes, 0, bytes.length, 0);
+    assert.ok(bytes.toString().split("\0").includes(`ANTHROPIC_API_KEY=${budgetKey}`));
+    const stateFile = path.join(f.options.preparedLaunch.configDir, ".claude.json");
+    const stateText = fs.readFileSync(stateFile, "utf8");
+    assert.ok(!stateText.includes(budgetKey));
+    assert.deepEqual(JSON.parse(stateText), { theme: "dark",
+      customApiKeyResponses: { approved: ["existing", budgetKey.slice(-20)], rejected: ["other"] } });
+    assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600);
+  } finally { native.disposeBeforeStart(); }
+});
+
+test("budget preparation refuses OAuth, key helpers, and competing settings before vendor validation", async t => {
+  for (const [file, document, message] of [
+    [".credentials.json", { claudeAiOauth: { accessToken: "secret" } }, /OAuth login/],
+    [".claude.json", { oauthAccount: { accountUuid: "account" } }, /OAuth login/],
+    [".claude.json", { primaryApiKey: budgetKey }, /competing provider authentication/],
+    ["settings.json", { apiKeyHelper: "/fixture/private-helper" }, /API key helper/],
+    ["cowork_settings.json", { apiKeyHelper: "/fixture/private-helper" }, /API key helper/],
+    [".claude.json", { env: { ANTHROPIC_API_KEY: budgetKey } }, /ANTHROPIC_API_KEY in settings or app state/],
+  ]) {
+    const f = budgetFixture(t);
+    f.write(file, document);
+    await assert.rejects(prepareClaudeNativeInvocation(f.options), message);
+    assert.deepEqual(f.counters(), { admitted: 1, validated: 0 });
+  }
+  const f = budgetFixture(t);
+  await assert.rejects(prepareClaudeNativeInvocation({ ...f.options, budgetApiKey: "sk-ant-fake" }),
+    { code: "AIMGR_CLAUDE_PRIVACY_SETTINGS" });
+  await assert.rejects(prepareClaudeNativeInvocation({ ...f.options,
+    args: ["--settings", JSON.stringify({ env: { ANTHROPIC_API_KEY: budgetKey } })],
+  }), /ANTHROPIC_API_KEY in settings or app state/);
+  fs.mkdirSync(path.join(f.root, ".claude"));
+  fs.writeFileSync(path.join(f.root, ".claude", "settings.json"), JSON.stringify({ env: { ANTHROPIC_API_KEY: "" } }));
+  await assert.rejects(prepareClaudeNativeInvocation(f.options), /ANTHROPIC_API_KEY in settings or app state/);
 });
 
 test("direct and routed preparation always protects files without requiring the recorded test OS release", async t => {

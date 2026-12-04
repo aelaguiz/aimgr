@@ -6,9 +6,10 @@ import { formatAccountNote } from "./account-notes.js";
 import { AGY_STATUS_STALE_MS, parseAgyStatusReport } from "./agy-view.js";
 import { buildClaudeStatusAccountTable, describeClaudeOperatorState, formatClaudePlan, recentClaudeUsageMoney, usageColumns } from "./claude-redis-view.js";
 import { buildStatusAccountTable } from "./render.js";
-import { projectUsage } from "./redis-view.js";
+import { projectApiBudgetAccount, projectUsage } from "./redis-view.js";
 import {
   agyUsageColumns,
+  buildApiBudgetPool,
   buildStatusAccountFlags,
   formatAgyAvailability,
   formatClaudeExtraUsageLines,
@@ -22,6 +23,7 @@ import {
   isCodexSignedIn,
   previousCodexCreditBalance,
   readCodexCreditBalance,
+  renderApiBudgetStatusLines,
   summarizePoolCapacity,
   withCodexCreditSpend,
 } from "./table.js";
@@ -364,6 +366,28 @@ function agyMachineConnection({ name, agy }, byMachine) {
   return { status, ...(availability ? { availability } : {}), ...(local?.route ? { route: local.route } : {}) };
 }
 
+function clusterApiBudgetPool(machines) {
+  // With equal spend timestamps, prefer live budget settings over an offline
+  // copy of the same reading, then prefer the later report.
+  const reporting = machines.filter(({ error }) => !error).toSorted((a, b) =>
+    Number(b.view?.redis?.status === "live") - Number(a.view?.redis?.status === "live")
+      || (b.view?.nowMs ?? 0) - (a.view?.nowMs ?? 0));
+  const byAccount = new Map();
+  for (const { view } of reporting) {
+    for (const value of view?.accounts ?? []) {
+      const account = projectApiBudgetAccount(value);
+      if (!account) continue;
+      const id = `${account.provider}:${account.label}`;
+      const previous = byAccount.get(id);
+      if (!previous || (account.money.budget.readAt ?? "") > (previous.money.budget.readAt ?? "")) {
+        byAccount.set(id, account);
+      }
+    }
+  }
+  return buildApiBudgetPool([...byAccount.values()].sort((a, b) =>
+    a.label.localeCompare(b.label) || a.provider.localeCompare(b.provider)), "every machine");
+}
+
 // The pools `aim status --json` reports for one machine, built here from every
 // machine's freshest reading of each account. A machine whose own logins have
 // lapsed cannot read usage and reports days-old figures as its pool, so this is
@@ -382,6 +406,7 @@ export function buildClusterPools(machines, { nowMs = Date.now() } = {}) {
   return {
     claude: everyMachine(claudePool),
     codex: everyMachine(codexPool),
+    apiKeys: clusterApiBudgetPool(machines),
     agy: everyMachine({
       accountRows: agyRows(reportingAgy).map(({ label, byMachine, observation }) => ({
         label,
@@ -456,6 +481,7 @@ export function renderClusterStatusText(reports, { nowMs = Date.now() } = {}) {
   const columns = usageColumns(claude.map((row) => row.account), nowMs);
   const claudePool = { rows: claude, entries: columns.entries };
   const codexPool = { rows: codex, ...buildStatusAccountTable(codex.map(({ account }) => account), nowMs, { codex: true }) };
+  const apiKeys = renderApiBudgetStatusLines(clusterApiBudgetPool(machines), nowMs);
   const lines = [
     `AIM CLUSTER: ${answered.length} of ${machines.length} machines answered`
       + (failed.length ? ` · ${failed.map((machine) => `${machine.name}: ${machine.error}`).join(" · ")}` : ""),
@@ -468,6 +494,7 @@ export function renderClusterStatusText(reports, { nowMs = Date.now() } = {}) {
     "",
     ...renderCodex(machines, codexPool, answered.length, nowMs),
     ...(reportingAgy.length ? ["", ...renderAgy(reportingAgy, nowMs)] : []),
+    ...(apiKeys.length ? ["", ...apiKeys] : []),
   ];
   return `${lines.join("\n")}\n`;
 }
