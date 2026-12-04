@@ -50,6 +50,11 @@ aim claude status --json                # machine-readable
 
 `aim claude usage` is an exact alias of `aim claude status`.
 
+The paid extra usage line shows what Anthropic reported each seat spent against
+its monthly limit. Read `money.extraUsage` in JSON, using `aim cluster status`
+for the newest reading across machines. Paid extra usage does not add Max 20x
+weeks or make an exhausted seat eligible for new Claude work.
+
 Sample output:
 
 ```

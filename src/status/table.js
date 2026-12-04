@@ -243,6 +243,14 @@ export function buildPoolAccountRow({ weight, week, session, fable, observedAtMs
   };
 }
 
+export function formatClaudeExtraUsageLines(accounts) {
+  const seats = accounts.flatMap(({ label, money }) => {
+    const extra = money?.extraUsage;
+    return extra && (extra.enabled || extra.used) ? [`${label}: ${extra.line}`] : [];
+  });
+  return seats.length > 0 ? [`Paid extra usage: ${seats.join(" · ")}`] : [];
+}
+
 // A pool is only as true as the readings under it, and a machine can read usage
 // only for accounts whose login is current there. So a pool built from one
 // machine's status is that machine's view, never the fleet's: on November 25,

@@ -10,6 +10,7 @@ import {
   hasCodexUsageStop,
   isCodexCreditsPaying,
   isCodexPlanLimitReached,
+  projectClaudeExtraUsage,
   resolveAccountMoney,
 } from "../../src/pool/money.js";
 import {
@@ -99,8 +100,47 @@ test("Codex money uses allowance first and credits only once a plan window or fl
   }
   assert.equal(money(null).state, "unavailable");
   assert.deepEqual(resolveAccountMoney({ provider: ANTHROPIC_PROVIDER }, usage), {
-    kind: "allowance", state: "ready", credits: null,
+    kind: "allowance", state: "ready", credits: null, extraUsage: null,
   });
+});
+
+test("Claude extra usage keeps spend, settings and provider utilization without changing allowance", () => {
+  const provider = ANTHROPIC_PROVIDER;
+  const raw = { extra_usage: {
+    is_enabled: true, used_credits: 4250, monthly_limit: 10000, utilization: 42.5,
+    currency: "usd", note: "unapproved",
+  } };
+  const extraUsage = {
+    enabled: true, used: 42.5, limit: 100, utilization: 42.5, currency: "USD",
+    disabledReason: null, line: "$42.50 / $100.00 extra usage",
+  };
+  assert.deepEqual(projectClaudeExtraUsage(raw), extraUsage);
+  assert.deepEqual(projectClaudeExtraUsage({ extraUsage: { ...extraUsage, line: "unapproved" } }), extraUsage);
+  assert.deepEqual(resolveAccountMoney({ provider }, {
+    ...raw, ok: true, windows: [{ label: "Week", usedPercent: 100 }],
+  }), { kind: "none", state: "limited", credits: null, extraUsage });
+  assert.equal(projectClaudeExtraUsage({
+    extra_usage: { ...raw.extra_usage, used_credits: 10100, utilization: 101 },
+  }).utilization, 101);
+  assert.equal(projectClaudeExtraUsage({
+    extra_usage: { ...raw.extra_usage, used_credits: 1000, utilization: null },
+  }).utilization, 10);
+
+  assert.deepEqual(projectClaudeExtraUsage({ extra_usage: {
+    is_enabled: true, monthly_limit: null, used_credits: 1100,
+  } }), {
+    enabled: true, used: 11, limit: null, utilization: null, currency: "USD",
+    disabledReason: null, line: "$11.00 extra usage (no limit)",
+  });
+  assert.deepEqual(projectClaudeExtraUsage({ extra_usage: { is_enabled: false, disabled_reason: "organization_disabled" } }), {
+    enabled: false, used: null, limit: null, utilization: null, currency: "USD",
+    disabledReason: "organization_disabled", line: "extra usage off",
+  });
+  assert.equal(projectClaudeExtraUsage({ extra_usage: {
+    is_enabled: true, currency: { toString: "invalid" }, disabled_reason: "unapproved@example.com",
+  } }).line, "extra usage on");
+  assert.equal(projectClaudeExtraUsage({ extra_usage: { used_credits: 1100 } }), null);
+  assert.equal(projectClaudeExtraUsage({}), null);
 });
 
 test("WHAM uses nested allowance and does not let a false flag mask a reported limit", async () => {

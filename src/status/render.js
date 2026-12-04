@@ -1,7 +1,7 @@
 import { isObject } from "../core/normalize.js";
 import { renderAccountNotes } from "./account-notes.js";
 import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
-import { findCodexSessionWindow, findCodexWeekWindow, resolveAccountMoney } from "../pool/money.js";
+import { findCodexSessionWindow, findCodexWeekWindow, projectClaudeUsageMoney, resolveAccountMoney } from "../pool/money.js";
 import { buildClaudeStatusAccountTable, renderClaudeStatusAccountTable } from "./claude-redis-view.js";
 import { formatClaudeEgress, formatClaudeProxyHealth, hasNoLocalClaudeRoute } from "./claude-egress.js";
 import {
@@ -10,6 +10,7 @@ import {
   buildStatusAccountFlags,
   buildStatusPool,
   buildStatusPoolAccountTableRow,
+  formatClaudeExtraUsageLines,
   formatCodexCreditsLine,
   formatCodexStatus,
   formatInteractiveLoginSummary,
@@ -50,6 +51,7 @@ export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
       resetCredits: codex && isCodexSignedIn(account.operator?.status) ? readStatusAccountResetCredits(account.usage) : null,
     }),
     money: structuredClone(money[index]),
+    ...(!codex && account.provider === ANTHROPIC_PROVIDER ? { usage: projectClaudeUsageMoney(account.usage) } : {}),
     ...(entries[index].countsTowardPool === false ? { countsTowardPool: false } : {}),
   }));
   const count = (status) => accountRows.filter((row) => row.status === status).length;
@@ -165,12 +167,14 @@ export function renderStatusText(view, {
 
   if (showAccounts) {
     const { codex, claude } = tables ?? buildStatusAccountTables(view, { claudeUsageStatus, includeBlocked });
+    const extraUsageAccounts = (view.accounts ?? []).filter((account) => account.provider === ANTHROPIC_PROVIDER);
     pushStatusAccountTable(lines, { heading: "CODEX ACCOUNTS", table: codex, now, codex: true, includeBlocked });
     lines.push("");
     if (claudeUsageStatus) {
-      lines.push(...renderClaudeStatusAccountTable(claude).trimEnd().split("\n"));
+      lines.push(...renderClaudeStatusAccountTable(claude, { extraUsageAccounts }).trimEnd().split("\n"));
     } else {
       pushStatusAccountTable(lines, { heading: "CLAUDE ACCOUNTS", table: claude, now, includeBlocked });
+      lines.push(...formatClaudeExtraUsageLines(extraUsageAccounts));
     }
     if (view.agy) lines.push("", ...renderLocalAgyStatusLines(view.agy, now));
   }

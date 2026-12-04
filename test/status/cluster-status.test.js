@@ -305,6 +305,76 @@ test("cluster status combines every machine into one row per account with one ma
   assert.ok(result.stdout.split("\n").every((line) => line.length <= 140), "the report stays one screen wide");
 });
 
+test("cluster status takes Claude spend from any machine without replacing the allowance reading", async (t) => {
+  const home = homeFor("mini-2");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const hour = 3_600_000;
+  const local = signedIn("alpha", 20, NOW);
+  Object.assign(local.usage, {
+    extraUsage: { enabled: true, used: 99, limit: 100 },
+    extraUsageObservedAtMs: NOW - 3 * hour,
+  });
+  const signedOut = notSignedIn("alpha");
+  Object.assign(signedOut.usage, {
+    extraUsage: { enabled: true, used: 42.5, limit: 100 },
+    extraUsageObservedAtMs: NOW - 2 * hour,
+  });
+  const cached = {
+    label: "alpha", provider: "anthropic", operator: { status: "blocked", eligible: false },
+    usage: {
+      windows: [{ label: "Week", usedPercent: 97 }], observedAtMs: NOW - hour,
+      extraUsage: { enabled: true, used: 11, limit: null }, extraUsageObservedAtMs: NOW - hour,
+    },
+  };
+  const offlineOnly = {
+    ...cached, label: "offline-only",
+    usage: {
+      ...cached.usage, extraUsage: { enabled: false, used: 3, limit: 100, disabledReason: "membership_paused" },
+    },
+  };
+  const deps = {
+    nowImpl: () => NOW,
+    clusterLocalStatusImpl: async () => machineStatus({ alpha: local }),
+    clusterRemoteStatusImpl: async (target) => {
+      if (target === AIM_FLEET.find(({ name }) => name === "m5").target) return remoteText(machineStatus({ alpha: signedOut }));
+      if (target === AIM_FLEET.find(({ name }) => name === "mini-3").target) {
+        return remoteText({ view: { accounts: [cached, offlineOnly] }, claude: null });
+      }
+      return remoteText(machineStatus());
+    },
+  };
+  const args = ["cluster", "status", "--home", home];
+  const json = async () => JSON.parse((await runCliWithExitCode([...args, "--json"], deps)).stdout).pools.claude;
+  const before = await json();
+  const [alpha, beta, fallback] = before.accountRows;
+  assert.equal(before.readings, "every machine");
+  assert.equal(before.capacity, 1);
+  assert.equal(before.used, 0.2);
+  assert.equal(alpha.status, "ready");
+  assert.equal(alpha.weekUsedPercent, 20);
+  assert.equal(alpha.observedAtMs, NOW);
+  assert.equal(alpha.usage.extraUsageObservedAtMs, NOW - hour);
+  assert.deepEqual(alpha.usage.extraUsage, alpha.money.extraUsage);
+  assert.equal(alpha.money.extraUsage.used, 11);
+  assert.equal(beta.usage.extraUsage, null);
+  assert.equal(beta.money.extraUsage, null);
+  assert.equal(fallback.status, "unknown");
+  assert.equal(fallback.weekUsedPercent, null);
+  assert.equal(fallback.countsTowardPool, false);
+  assert.equal(fallback.money.extraUsage.disabledReason, "membership_paused");
+  const text = await runCliWithExitCode(args, deps);
+  assert.equal(text.exitCode, 1, "a spend fallback does not hide the unavailable Claude report");
+  assert.match(text.stdout, /Paid extra usage: alpha: \$11\.00 extra usage \(no limit\) · offline-only: \$3\.00 \/ \$100\.00 extra usage, now off/);
+
+  cached.usage.extraUsage = { enabled: false, disabledReason: "membership_paused" };
+  offlineOnly.usage.extraUsageObservedAtMs = NOW - 9 * DAY;
+  const after = await json();
+  assert.equal(after.accountRows[0].money.extraUsage.enabled, false, "a newer off reading replaces older enabled spend");
+  assert.equal(after.accountRows[0].money.extraUsage.disabledReason, "membership_paused");
+  assert.equal(after.accountRows.length, 2, "an expired offline-only observation is omitted");
+  assert.doesNotMatch((await runCliWithExitCode(args, deps)).stdout, /Paid extra usage:/);
+});
+
 test("cluster status names machines that did not answer, marks them in the machine grid and returns failure", async () => {
   const home = homeFor("m5");
   const result = await runCliWithExitCode(["cluster", "status", "--home", home], {

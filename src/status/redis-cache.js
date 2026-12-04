@@ -4,12 +4,12 @@ import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js"
 import { isObject, normalizeLabel } from "../core/normalize.js";
 import { ensureDirectoryMode, writeJsonFileIfChanged } from "../io/json-store.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
-import { getCodexUsageRejectionStatus, projectCodexUsageMoney } from "../pool/money.js";
+import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney } from "../pool/money.js";
 
 export const AIMGR_REDIS_CACHE_KIND = "aimgr.redis-cache.v2";
 export const AIMGR_REDIS_STATUS_CACHE_KIND = "aimgr.redis-status-fallback.v1";
 export const AIMGR_REDIS_CACHE_VERSION = 2;
-export const AIMGR_PROVIDER_USAGE_CACHE_VERSION = 2;
+export const AIMGR_PROVIDER_USAGE_CACHE_VERSION = 3;
 export const AIMGR_REDIS_CACHE_MAX_BYTES = 2 * 1024 * 1024;
 export const AIMGR_REDIS_CACHE_LOCK_STALE_MS = 30_000;
 
@@ -90,6 +90,7 @@ function normalizeCachedUsage(provider, value) {
     ok: codex ? value?.ok === true : windows.length > 0,
     windows,
     ...(codex ? projectCodexUsageMoney(value) : {}),
+    ...(provider === ANTHROPIC_PROVIDER ? projectClaudeUsageMoney(value) : {}),
     ...(rejection !== null ? { status: rejection } : {}),
     ...(codex && value?.tokenExpired === true ? { tokenExpired: true } : {}),
     ...(Number.isInteger(resetCreditsAvailable) && resetCreditsAvailable >= 0
@@ -125,7 +126,8 @@ function normalizeProviderEntries(provider, value) {
 }
 
 function normalizeProviderUsage(value) {
-  if (!isObject(value) || value.version !== AIMGR_PROVIDER_USAGE_CACHE_VERSION || !isObject(value.providers)) {
+  // Version 2 has the same windows and Codex credits, but no Claude spend.
+  if (!isObject(value) || ![2, AIMGR_PROVIDER_USAGE_CACHE_VERSION].includes(value.version) || !isObject(value.providers)) {
     return emptyProviderUsage();
   }
   const providers = {};

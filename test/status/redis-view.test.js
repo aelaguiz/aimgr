@@ -151,6 +151,7 @@ test("status JSON and text share pool capacity, counts, account details, and pac
       return { ok: true, status: 200, json: async () => ({
         seven_day: { utilization: usedPercent, resets_at: new Date(weekResetAt).toISOString() },
         seven_day_sonnet: { utilization: 100, resets_at: new Date(fableResetAt).toISOString() },
+        extra_usage: { is_enabled: true, used_credits: 4250, monthly_limit: 10_000, currency: "USD" },
       }) };
     },
   };
@@ -158,10 +159,18 @@ test("status JSON and text share pool capacity, counts, account details, and pac
   assert.doesNotMatch(await runCli(args, deps), /Pace:/);
   client.advanceTime(3 * hour);
   usedPercent = 50;
-  const { pools: { claude, codex } } = JSON.parse(await runCli([...args, "--json"], deps));
+  const { accounts, pools: { claude, codex } } = JSON.parse(await runCli([...args, "--json"], deps));
   const output = await runCli(args, deps);
 
   const [codexText, claudeText] = output.split("\nCLAUDE:");
+  const extraUsage = {
+    enabled: true, used: 42.5, limit: 100, utilization: 42.5,
+    currency: "USD", disabledReason: null, line: "$42.50 / $100.00 extra usage",
+  };
+  const claudeAccount = accounts.find(({ provider }) => provider === ANTHROPIC_PROVIDER);
+  assert.deepEqual(claudeAccount.usage.extraUsage, extraUsage);
+  assert.deepEqual(claudeAccount.money.extraUsage, extraUsage);
+  assert.match(claudeText, /Paid extra usage: claude: \$42\.50 \/ \$100\.00 extra usage/);
   for (const [pool, text] of [[claude, claudeText], [codex, codexText]]) {
     assert.ok(text.includes(`Pool: ${pool.capacity.toFixed(1)} ${pool.unit}`));
     assert.ok(text.includes(`· ${pool.used.toFixed(1)} used (50%) · ${pool.left.toFixed(1)} left (50%)`));
@@ -182,7 +191,8 @@ test("status JSON and text share pool capacity, counts, account details, and pac
     label: "claude", status: "limited", plan: "max/max_20x", weight: 1,
     weekUsedPercent: 50, weekResetAt, sessionUsedPercent: null, sessionResetAt: null,
     fableUsedPercent: 100, fableResetAt, freeAtMs: fableResetAt, observedAtMs: nowMs, resetCredits: null,
-    money: { kind: "none", state: "limited", credits: null },
+    usage: { extraUsage, extraUsageObservedAtMs: nowMs },
+    money: { kind: "none", state: "limited", credits: null, extraUsage },
   }]);
   assert.match(claudeText, /claude\s+LIMITED.*free in 12\.0h/);
   assert.deepEqual(codex.counts, { ready: 1, limited: 0, needsLogin: 0, credits: 0, blocked: 0 });
@@ -510,6 +520,7 @@ test("offline status rechecks Claude local login after logout", async () => {
     fetchJsonWithTimeoutImpl: async () => ({ ok: true, status: 200, json: async () => ({
       five_hour: { utilization: 12, resets_at: new Date(Date.now() + 3_600_000).toISOString() },
       seven_day: { utilization: 34, resets_at: new Date(Date.now() + 86_400_000).toISOString() },
+      extra_usage: { is_enabled: true, used_credits: 1100, monthly_limit: null, unlisted: "RAW_PRIVATE_USAGE" },
     }) }),
   };
   const online = await buildRedisStatusView({ ...deps, connectRedisStoreImpl: connect });
@@ -529,7 +540,19 @@ test("offline status rechecks Claude local login after logout", async () => {
   assert.equal(after.view.redis.status, "cache");
   assert.equal(after.view.accounts[0].credentials.status, "login_required");
   assert.deepEqual(after.view.accounts[0].operator, { status: "blocked", eligible: false });
-  assert.doesNotMatch(JSON.stringify(after), /ACCESS_BOSS|REFRESH_BOSS/);
+  assert.deepEqual(after.view.accounts[0].usage.extraUsage, online.view.accounts[0].usage.extraUsage);
+  assert.equal(after.view.accounts[0].usage.extraUsageObservedAtMs, online.view.accounts[0].usage.extraUsageObservedAtMs);
+  assert.deepEqual(after.view.accounts[0].money.extraUsage, online.view.accounts[0].money.extraUsage);
+  const offlineText = renderStatusText(after.view, { tables: after.tables });
+  assert.match(offlineText, /CLAUDE ACCOUNTS \(0\)/, "the signed-out local account is still hidden from allowance");
+  assert.match(offlineText, /Paid extra usage: claude: \$11\.00 extra usage \(no limit\)/);
+  assert.doesNotMatch(JSON.stringify(after), /ACCESS_BOSS|REFRESH_BOSS|RAW_PRIVATE_USAGE/);
+  const expired = await buildRedisStatusView({
+    ...deps, nowMs: online.view.nowMs + 9 * 86_400_000,
+    connectRedisStoreImpl: async () => { throw new Error("offline"); },
+  });
+  assert.equal(expired.view.accounts[0].usage.extraUsage, null);
+  assert.equal(expired.view.accounts[0].money.extraUsage, null);
 });
 
 test("ordinary Redis status routes Claude through the bounded canonical cache", async () => {

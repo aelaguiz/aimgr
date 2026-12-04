@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { OPENAI_CODEX_PROVIDER } from "../../src/core/constants.js";
+import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../../src/core/constants.js";
 import {
   AIMGR_REDIS_STATUS_CACHE_KIND,
   createEmptyRedisCacheEnvelope,
@@ -12,7 +12,7 @@ import {
 } from "../../src/status/redis-cache.js";
 import { mkTempHome } from "../helpers/files.js";
 
-test("provider cache v2 discards old stripped usage, preserves status, and allowlists Codex credit fields", (t) => {
+test("provider cache v3 discards old stripped usage, preserves status, and allowlists Codex credit fields", (t) => {
   const homeDir = mkTempHome();
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
   const cachePath = path.join(homeDir, "redis-cache.json");
@@ -47,7 +47,7 @@ test("provider cache v2 discards old stripped usage, preserves status, and allow
     },
   });
   const cache = readRedisCacheEnvelope({ cachePath }).envelope;
-  assert.equal(cache.providerUsage.version, 2);
+  assert.equal(cache.providerUsage.version, 3);
   assert.deepEqual(cache.statusView, statusView);
   assert.deepEqual(cache.providerUsage.providers[provider].team.usage, {
     provider, ok: true, windows: [{ label: "Week", usedPercent: 50 }],
@@ -56,6 +56,23 @@ test("provider cache v2 discards old stripped usage, preserves status, and allow
     spendControl,
   });
   assert.doesNotMatch(fs.readFileSync(cachePath, "utf8"), /RAW_/);
+});
+
+test("the v2 provider cache keeps Claude allowance windows with spend unreported", (t) => {
+  const homeDir = mkTempHome();
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const cachePath = path.join(homeDir, "redis-cache.json");
+  const provider = ANTHROPIC_PROVIDER;
+  const entry = {
+    identityBinding: `sha256:${"a".repeat(64)}`, usageObservedAtMs: 1, lastAttemptAtMs: 1,
+    usage: { provider, ok: true, windows: [{ label: "Week", usedPercent: 100 }] },
+  };
+  fs.writeFileSync(cachePath, JSON.stringify({
+    ...createEmptyRedisCacheEnvelope(),
+    providerUsage: { version: 2, providers: { [provider]: { team: entry } } },
+  }), { mode: 0o600 });
+  assert.deepEqual(readCachedProviderUsage({ cachePath, provider }).entries.team.usage,
+    { ...entry.usage, extraUsage: null, extraUsageObservedAtMs: null });
 });
 
 test("a delayed Codex cache writer cannot replace a newer stop with paying credits", (t) => {
