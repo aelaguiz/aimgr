@@ -2505,3 +2505,58 @@ test("Claude maintenance reports proxy failures without escalating them to accou
     assert.notEqual(record.policy.reauth?.blockedReason, "oauth_reauth_required");
   }
 });
+
+test("claude resume defaults to the session's starting cwd after Bash cd into pod-work and honors --cwd override (B-602)", async () => {
+  const home = mkTempHome();
+  const seatDir = path.join(home, "workspace", "psbrain", "pods", "feature", "lead");
+  const jobDir = path.join(home, "pod-work", "feature", "lead", "2026-12-04-job");
+  const overrideDir = path.join(home, "pod-homes", "feature", "lead");
+  fs.mkdirSync(seatDir, { recursive: true });
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.mkdirSync(overrideDir, { recursive: true });
+  const threadId = "33333333-3333-4333-8333-333333333333";
+  const projectDir = path.join(home, ".aimgr", "claude-homes", "claude", ".claude", "projects", "-tmp-seat");
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.writeFileSync(path.join(projectDir, `${threadId}.jsonl`), [
+    JSON.stringify({ type: "user", sessionId: threadId, cwd: seatDir, timestamp: "2026-12-04T12:00:00.000Z" }),
+    JSON.stringify({
+      type: "assistant",
+      sessionId: threadId,
+      cwd: jobDir,
+      message: { model: "claude-opus-4-8" },
+      effort: "xhigh",
+      timestamp: "2026-12-04T12:05:00.000Z",
+    }),
+  ].join("\n") + "\n", "utf8");
+
+  const client = new FakeRedisClient();
+  writeAimgrConfig({ homeDir: home, config: { redis: { url: "redis://fake:6379", keyPrefix: PREFIX } } });
+  const store = await connectRedisStore({ client, keyPrefix: PREFIX });
+  await importCredentialsSnapshot(store, {
+    credentials: [{
+      provider: "anthropic",
+      label: "claude",
+      credential: buildAnthropicClaudeCredential(),
+      identity: { accountUuid: "acct_boss", emailAddress: "boss@example.com", organizationUuid: "org_boss" },
+      policy: { expect: { email: "boss@example.com" }, pool: { enabled: true } },
+      health: { status: "ready", reason: null },
+    }],
+  });
+  await localClaudeFixture(home, (await readSnapshot(store)).credentials[0]);
+
+  const observedCwds = [];
+  const deps = {
+    env: { HOME: home },
+    readClaudeEnvironmentImpl: readClaudeTestEnvironment,
+    connectRedisStoreImpl: () => connectRedisStore({ client, keyPrefix: PREFIX }),
+    resolveExecutableOnPathImpl: buildTestClaudeResolver(),
+    runClaudeCliImpl: ({ cwd }) => {
+      observedCwds.push(cwd);
+      return { status: 0, signal: null };
+    },
+  };
+
+  await runCli(["claude", "resume", threadId, "--home", home], deps);
+  await runCli(["claude", "resume", threadId, "--cwd", overrideDir, "--home", home], deps);
+  assert.deepEqual(observedCwds, [seatDir, overrideDir]);
+});

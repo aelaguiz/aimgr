@@ -487,7 +487,7 @@ export async function handleClaude(context) {
   if (subcmd === "resume") {
     if (positional.length > 3) {
       throw new Error(
-        "Usage: aim claude resume [<row-or-thread-id-or-name>] [--account <label>] [--switch-account fable|opus|sonnet]",
+        "Usage: aim claude resume [<row-or-thread-id-or-name>] [--account <label>] [--switch-account fable|opus|sonnet] [--cwd <dir>]",
       );
     }
     let picked;
@@ -527,6 +527,15 @@ export async function handleClaude(context) {
         `Claude session ${session.threadId} does not record an exact model and effort; refusing to guess.`,
       );
     }
+    const launchCwd = opts.claudeResumeCwd
+      ? path.resolve(
+        opts.claudeResumeCwd === "~"
+          ? homeDir
+          : opts.claudeResumeCwd.startsWith("~/")
+            ? path.join(homeDir, opts.claudeResumeCwd.slice(2))
+            : opts.claudeResumeCwd,
+      )
+      : session.cwd;
     let unavailableReason = "busy";
     if (!requestedSwitchPreset && !requestedAccountLabel) {
       const directContext = {
@@ -543,7 +552,7 @@ export async function handleClaude(context) {
       };
       try {
         await handleRedisClaudeRun(directContext, {
-          launchCwd: session.cwd,
+          launchCwd,
           herdrName: "give back",
         });
         return;
@@ -597,7 +606,7 @@ export async function handleClaude(context) {
         ],
       },
     }, {
-      launchCwd: session.cwd,
+      launchCwd,
       sessionFork: session,
       allowOffline: Boolean(requestedAccountLabel),
       herdrName: "give back",

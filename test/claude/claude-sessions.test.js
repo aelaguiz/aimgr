@@ -641,3 +641,40 @@ test("managed Claude session fork staging leaves an existing destination transcr
   staged.cleanup();
   assert.equal(fs.readFileSync(targetPath, "utf8"), "existing destination\n");
 });
+
+test("managed Claude session keeps starting seat cwd even after later Bash cd into pod-work (B-602)", () => {
+  const home = mkTempHome();
+  const threadId = THREAD_IDS[1];
+  const seatDir = path.join(home, "workspace", "psbrain", "pods", "feature", "lead");
+  const jobDir = path.join(home, "pod-work", "feature", "lead", "2026-12-04-job");
+  fs.mkdirSync(jobDir, { recursive: true });
+  writeManagedSession({
+    home,
+    account: "pro10",
+    threadId,
+    cwd: seatDir,
+    timestamp: new Date(NOW_MS).toISOString(),
+    events: [
+      {
+        type: "assistant",
+        cwd: jobDir,
+        message: { model: "claude-opus-4-8" },
+        effort: "xhigh",
+        timestamp: new Date(NOW_MS + 5_000).toISOString(),
+      },
+      {
+        type: "custom-title",
+        customTitle: "Feature lead session",
+        cwd: jobDir,
+        timestamp: new Date(NOW_MS + 10_000).toISOString(),
+      },
+    ],
+  });
+
+  const session = resolveManagedClaudeSession({ homeDir: home, selector: threadId });
+  assert.equal(session.cwd, seatDir);
+  assert.equal(session.model, "claude-opus-4-8");
+  assert.equal(session.effort, "xhigh");
+  assert.equal(session.threadName, "Feature lead session");
+  assert.equal(session.lastUsedMs, NOW_MS + 10_000);
+});

@@ -27,6 +27,10 @@ test("Claude run and resume pass unknown native arguments through unchanged", ()
 
   const resume = parseArgs(["claude", "resume", "thread-1", "--future-resume-flag", "value"]);
   assert.deepEqual(resume.positional, ["claude", "resume", "thread-1"]);
+  const resumeWithCwd = parseArgs(["claude", "resume", "thread-1", "--cwd", "/tmp/seat"]);
+  assert.equal(resumeWithCwd.opts.claudeResumeCwd, "/tmp/seat");
+  assert.throws(() => parseArgs(["claude", "resume", "thread-1", "--cwd"]), /--cwd requires a directory path/);
+  assert.throws(() => parseArgs(["status", "--cwd", "/tmp/seat"]), /--cwd is only supported/);
   assert.deepEqual(resume.opts.afterDoubleDash, ["--future-resume-flag", "value"]);
 });
 

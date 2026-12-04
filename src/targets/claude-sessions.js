@@ -66,23 +66,31 @@ function firstUserPromptPreview(filePath) {
   return null;
 }
 
+function firstSessionCwd(filePath) {
+  for (const line of readFileLines(filePath)) {
+    if (!line.includes(SESSION_JSON_MARKERS.cwd)) continue;
+    const entry = parseJsonLine(line);
+    if (typeof entry?.cwd === "string" && path.isAbsolute(entry.cwd)) {
+      return path.normalize(entry.cwd);
+    }
+  }
+  return null;
+}
+
 function parseSessionFile({ filePath, account, threadId, fallbackTimestampMs }) {
-  let cwd = null;
   let lastUsedMs = null;
   let customTitle = null;
   let aiTitle = null;
   let runtime = null;
   try {
+    const cwd = firstSessionCwd(filePath);
+    if (!cwd) return null;
     for (const line of readFileLines(filePath, { reverse: true })) {
-      if (!((!cwd && line.includes(SESSION_JSON_MARKERS.cwd))
-        || (lastUsedMs === null && line.includes(SESSION_JSON_MARKERS.timestamp))
+      if (!((lastUsedMs === null && line.includes(SESSION_JSON_MARKERS.timestamp))
         || (!customTitle && line.includes(SESSION_JSON_MARKERS.customTitle))
         || (!customTitle && !aiTitle && line.includes(SESSION_JSON_MARKERS.aiTitle))
         || (!runtime && line.includes(SESSION_JSON_MARKERS.effort)))) continue;
       const entry = parseJsonLine(line);
-      if (!cwd && typeof entry?.cwd === "string" && path.isAbsolute(entry.cwd)) {
-        cwd = path.normalize(entry.cwd);
-      }
       if (lastUsedMs === null) {
         const timestamp = Date.parse(String(entry?.timestamp ?? ""));
         if (Number.isFinite(timestamp)) lastUsedMs = timestamp;
@@ -94,9 +102,8 @@ function parseSessionFile({ filePath, account, threadId, fallbackTimestampMs }) 
         const effort = typeof entry.effort === "string" ? entry.effort.trim().toLowerCase() : "";
         if (SESSION_MODEL_PATTERN.test(model) && SESSION_EFFORT_LEVELS.has(effort)) runtime = { model, effort };
       }
-      if (cwd && lastUsedMs !== null && customTitle && runtime) break;
+      if (lastUsedMs !== null && customTitle && runtime) break;
     }
-    if (!cwd) return null;
     const observedAtMs = lastUsedMs ?? fallbackTimestampMs;
     if (!Number.isFinite(observedAtMs)) return null;
     const threadName = customTitle ?? aiTitle;
