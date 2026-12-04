@@ -126,6 +126,7 @@ export function parseArgs(argv) {
     claudeAutoSelectPreset: expandedClaudeRun.autoSelectPreset,
     claudeResumeAccountLabel: undefined,
     claudeResumeSwitchAccountPreset: undefined,
+    claudeResumeCwd: undefined,
     codexResumeFreshLast: false,
     codexResumeFreshDryRun: false,
     codexResumeFreshArchiveSource: false,
@@ -395,6 +396,18 @@ export function parseArgs(argv) {
         throw new Error("--switch-account requires fable, opus, or sonnet.");
       }
       opts.claudeResumeSwitchAccountPreset = preset;
+      i += 1;
+      continue;
+    }
+    if (arg === "--cwd") {
+      if (argv[0] !== "claude" || argv[1] !== "resume") {
+        throw new Error("--cwd is only supported for `aim claude resume`.");
+      }
+      const dir = argv[i + 1];
+      if (!dir || dir.startsWith("--")) {
+        throw new Error("--cwd requires a directory path.");
+      }
+      opts.claudeResumeCwd = dir;
       i += 1;
       continue;
     }
