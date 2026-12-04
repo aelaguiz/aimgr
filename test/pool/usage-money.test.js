@@ -55,7 +55,7 @@ test("WHAM retains workspace credit fields without putting the balance in the pl
     assert.equal(usage.limitReached, true);
     assert.equal(usage.rateLimitReachedType, "secondary");
     assert.equal(money(usage).state, "credits");
-    assert.match(money(usage).credits.line, expected === null ? /balance not visible/ : /\$[0-9]+\.[0-9]{2}/);
+    assert.match(money(usage).credits.line, expected === null ? /balance not visible/ : /^-?[0-9,]+(?:\.[0-9]{1,2})? workspace credits$/);
   }
   assert.equal(normalizeCodexPlan(" Team "), "team");
   assert.equal(normalizeCodexPlan("team ($12.75)"), null);
@@ -83,7 +83,7 @@ test("Codex money uses allowance first and credits only once a plan window or fl
     credits: {
       hasCredits: true, unlimited: false, balance: 50, balanceVisible: true, overageLimitReached: false,
       spendControlReached: false, individualLimit: null, planLimitReached: true, rateLimitReachedType: null,
-      line: "$50.00 in workspace credits",
+      line: "50 credits",
     },
   });
   assert.equal(isCodexCreditsPaying(usage), true);

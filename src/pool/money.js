@@ -3,6 +3,8 @@ import { isObject } from "../core/normalize.js";
 
 const RATE_LIMIT_TYPE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$/;
 const CREDIT_DOLLARS = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const CREDIT_UNITS = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+const WORKSPACE_PLANS = new Set(["team", "business", "enterprise"]);
 
 function findNamedWindow(windows, names) {
   return Array.isArray(windows)
@@ -134,16 +136,19 @@ export function hasCodexUsageObservation(usage) {
     || isObject(usage?.credits) || isObject(usage?.spendControl);
 }
 
-function describeCodexCredits(credits) {
-  if (credits.overageLimitReached) return "Workspace credit limit reached";
-  if (credits.spendControlReached) return "Workspace credits stopped at member limit";
-  if (!credits.hasCredits && !credits.unlimited) return "Workspace credits off";
-  if (credits.balanceVisible) return `${CREDIT_DOLLARS.format(credits.balance)} in workspace credits`;
-  if (credits.unlimited) return "Workspace credits unlimited";
-  return "Workspace credits on, balance not visible to this login";
+function describeCodexCredits(credits, plan = "") {
+  const isWorkspace = WORKSPACE_PLANS.has(String(plan ?? "").trim().toLowerCase());
+  const noun = isWorkspace ? "workspace credits" : "credits";
+  const Noun = isWorkspace ? "Workspace credits" : "Credits";
+  if (credits.overageLimitReached) return `${isWorkspace ? "Workspace credit" : "Credit"} limit reached`;
+  if (credits.spendControlReached) return `${Noun} stopped at member limit`;
+  if (!credits.hasCredits && !credits.unlimited) return `${Noun} off`;
+  if (credits.balanceVisible) return `${CREDIT_UNITS.format(credits.balance)} ${noun}`;
+  if (credits.unlimited) return `${Noun} unlimited`;
+  return `${Noun} on, balance not visible to this login`;
 }
 
-function resolveCodexMoney(usage) {
+function resolveCodexMoney(usage, fallbackPlan = "") {
   const { credits: reportedCredits, spendControl, rateLimitReachedType } = projectCodexUsageMoney(usage);
   const planLimitReached = isCodexPlanLimitReached(usage);
   const hasWindows = hasUsageWindows(usage);
@@ -160,7 +165,7 @@ function resolveCodexMoney(usage) {
     rateLimitReachedType,
   } : null;
   if (credits) {
-    credits.line = reportedCredits || spendStopped ? describeCodexCredits(credits) : "Workspace credits not reported";
+    credits.line = reportedCredits || spendStopped ? describeCodexCredits(credits, usage?.plan ?? fallbackPlan) : "Credits not reported";
   }
 
   if (planLimitReached && usage?.ok === true && (credits?.hasCredits || credits?.unlimited) && !spendStopped) {
@@ -218,7 +223,7 @@ export function resolveBudgetMoney(record, { spendReading = record?.budget?.spen
 // Local login, locks and pool eligibility are separate from the provider reading.
 export function resolveAccountMoney(account, usage) {
   const provider = account?.provider ?? usage?.provider;
-  if (provider === OPENAI_CODEX_PROVIDER) return resolveCodexMoney(usage);
+  if (provider === OPENAI_CODEX_PROVIDER) return resolveCodexMoney(usage, account?.usage?.plan ?? account?.plan);
   const reportedMoney = provider === ANTHROPIC_PROVIDER ? { extraUsage: projectClaudeExtraUsage(usage) } : {};
   if (usage?.status === "usage_limited"
     || (hasUsageWindows(usage) && usage.windows.some((window) => window?.active !== false && Number(window?.usedPercent) >= 100))) {
