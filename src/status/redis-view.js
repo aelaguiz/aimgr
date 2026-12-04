@@ -5,8 +5,9 @@ import { readLocalClaudeCredential } from "../credentials/claude-local.js";
 import { readClaudeEnvironment } from "../privacy/claude-environment.js";
 import { redactRedisEndpoint } from "../core/sanitize.js";
 import { readAimgrConfig } from "../config/aimgr-config.js";
-import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
+import { ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER, API_BUDGET_PROVIDERS, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { normalizeCodexPlan } from "../core/codex-plan.js";
+import { isObject } from "../core/normalize.js";
 import { parseExpiresAtToMs, formatExpiresIn } from "../core/time.js";
 import { buildCoordinationView } from "../coordination/snapshot.js";
 import { localCodexRecords } from "../coordination/codex-runtime.js";
@@ -16,6 +17,7 @@ import { readHeldRedisCredentialLeaseLabels } from "../coordination/redis-creden
 import {
   closeRedisStore,
   connectRedisStore,
+  readApiBudgetMetadata,
   readSnapshot,
   readAccountNotes,
   REDIS_CONNECTION_POLICY_OBSERVE,
@@ -24,7 +26,8 @@ import { buildClaudeCredentialSummaryFromBundle } from "../credentials/claude-bu
 import { getAnthropicCredentialView } from "../credentials/anthropic.js";
 import { decodeJwtPayload } from "../credentials/jwt.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
-import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney, resolveAccountMoney } from "../pool/money.js";
+import { readAnthropicBudgetSpend } from "../pool/budget-spend.js";
+import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney, resolveAccountMoney, resolveBudgetMoney } from "../pool/money.js";
 import { collectCodexUsageSnapshots, probeUsageSnapshotsByProvider } from "../pool/usage.js";
 import { loadLocalState } from "../state/local-state.js";
 import { readClaudeCliTargetStatus } from "../targets/claude-status.js";
@@ -39,7 +42,7 @@ import { claudeBindingRequiresProxy, readClaudeOfflineBinding } from "../network
 import { CLAUDE_ROUTE_ERROR_CODES } from "../network/claude-egress-policy.js";
 import { recordStatusPoolPace } from "./pool-pace.js";
 import { buildStatusAccountTables } from "./render.js";
-import { isCodexSignedIn, previousCodexCreditBalance, readCodexCreditBalance, withCodexCreditSpend } from "./table.js";
+import { buildApiBudgetPool, isCodexSignedIn, previousCodexCreditBalance, readCodexCreditBalance, withCodexCreditSpend } from "./table.js";
 import {
   AIMGR_REDIS_STATUS_CACHE_KIND,
   acquireRedisCacheLock,
@@ -116,10 +119,56 @@ export function projectUsage(value, provider) {
   };
 }
 
+// The same allowlist handles Redis metadata, the diagnostic cache and remote
+// machine reports. Recompute state and derived amounts from the reading.
+export function projectApiBudgetAccount(value, { spendReading = value?.budget?.spend, error = null } = {}) {
+  const { provider } = value ?? {};
+  const label = safeToken(value?.label);
+  if (!label || !API_BUDGET_PROVIDERS.includes(provider)) return null;
+
+  const reportedBudget = value.money?.kind === "api_budget" ? value.money.budget : null;
+  const budget = value.budget ?? reportedBudget;
+  if (!isObject(budget)) return null;
+  const reading = reportedBudget ?? spendReading;
+  const readAt = safeTimestamp(reading?.readAt);
+  const startDate = typeof budget.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(budget.startDate)
+    ? budget.startDate : null;
+  const { money, operatorStatus } = resolveBudgetMoney({
+    budget: {
+      dollars: budget.dollars,
+      startDate,
+      providerLimit: budget.providerLimit,
+      mayGoPast: budget.mayGoPast,
+    },
+  }, {
+    spendReading: readAt ? {
+      spent: reading.spent,
+      currency: reading.currency,
+      spendPerDay: reading.spendPerDay,
+      readAt,
+      readOn: safeToken(reading.readOn),
+    } : null,
+    error,
+  });
+  const scopeType = budget.scopeType ?? value.scopeType;
+  return {
+    label,
+    provider,
+    scopeType: scopeType === "workspace" || scopeType === "project" ? scopeType : null,
+    scopeId: safeToken(budget.scopeId ?? value.scopeId),
+    keyHint: typeof value.keyHint === "string" && /^\*{3}[a-zA-Z0-9_-]{4}$/.test(value.keyHint) ? value.keyHint : null,
+    error: money.state !== "unavailable" ? null
+      : provider === ANTHROPIC_API_PROVIDER ? "spend_unavailable" : "openai_spend_unavailable",
+    operator: { status: operatorStatus },
+    money,
+  };
+}
+
 function projectStatusAccount(value) {
   const label = safeToken(value?.label);
   const provider = safeToken(value?.provider);
   if (!label || !provider) return null;
+  if (API_BUDGET_PROVIDERS.includes(provider)) return projectApiBudgetAccount(value);
   const expiresAt = safeTimestamp(value?.credentials?.expiresAt);
   const account = {
     label,
@@ -430,6 +479,7 @@ export async function buildRedisStatusView({
   env = {},
   probeUsageSnapshotsByProviderImpl = probeUsageSnapshotsByProvider,
   fetchJsonWithTimeoutImpl,
+  fetchImpl,
   nowMs = Date.now(),
   connectRedisStoreImpl = connectRedisStore,
   readHeldRedisCredentialLeaseLabelsImpl = readHeldRedisCredentialLeaseLabels,
@@ -458,6 +508,9 @@ export async function buildRedisStatusView({
     const pools = {
       claude: tables.claude.pool,
       codex: tables.codex.pool,
+      // The spend reader can reuse a recent shared Redis reading. Its
+      // readOn identifies where the amount was collected.
+      apiKeys: buildApiBudgetPool(view.accounts, "this machine"),
       agy: {
         readings: "this machine",
         accountRows: agy?.connections.map(({ observation, ...connection }) => ({
@@ -549,6 +602,16 @@ export async function buildRedisStatusView({
     }
 
     const cachedAccounts = readCachedRedisStatusView({ homeDir, cachePath }).view?.accounts;
+    const apiBudgetMetadata = await readApiBudgetMetadata(store).catch(() => null);
+    const apiBudgetAccounts = await Promise.all((apiBudgetMetadata ?? []).map(async (record) => {
+      if (record.provider !== ANTHROPIC_API_PROVIDER) return projectApiBudgetAccount(record);
+      try {
+        const spendReading = await readAnthropicBudgetSpend(store, record, { fetchImpl, nowMs });
+        return projectApiBudgetAccount(record, { spendReading });
+      } catch {
+        return projectApiBudgetAccount(record, { error: "spend_unavailable" });
+      }
+    }));
     const accounts = [
       ...buildCodexAccounts({
         snapshot,
@@ -561,6 +624,7 @@ export async function buildRedisStatusView({
           .map((account) => [account.label, account])),
       }),
       ...buildClaudeAccounts(claudeUsageStatus),
+      ...apiBudgetAccounts.filter(Boolean),
     ].sort((left, right) => left.label.localeCompare(right.label));
     const agy = includeAgyRoster(await localAgyStatus, agyRoster);
     const knownAccounts = new Set(snapshot.credentials.map((record) => `${record.provider}:${record.label}`));
@@ -580,6 +644,7 @@ export async function buildRedisStatusView({
       warnings: [
         ...(claudeUsageStatus.source === "unavailable" ? [{ kind: "claude_status_unavailable" }] : []),
         ...(codexLockSource === "unavailable" ? [{ kind: "codex_lock_status_unavailable" }] : []),
+        ...(apiBudgetMetadata === null ? [{ kind: "api_budget_status_unavailable" }] : []),
       ],
     };
 

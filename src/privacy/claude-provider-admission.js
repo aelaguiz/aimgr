@@ -91,6 +91,33 @@ export function claudeStoredOAuthEnvironment({ emptyProfiles, subscriptionType }
   };
 }
 
+export function claudeBudgetProviderEnvironment({ emptyProfiles }) {
+  const environment = claudeStoredOAuthEnvironment({ emptyProfiles });
+  // An empty settings value would overwrite the key carried in the private
+  // launch environment. All other provider pins remain identical.
+  delete environment.ANTHROPIC_API_KEY;
+  return environment;
+}
+
+export function assertClaudeBudgetSettings(settings) {
+  if (settings?.apiKeyHelper != null && settings.apiKeyHelper !== "") {
+    fail("the Claude budget launch has an API key helper configured");
+  }
+  if (object(settings?.env) && Object.hasOwn(settings.env, "ANTHROPIC_API_KEY")) {
+    fail("the Claude budget launch has ANTHROPIC_API_KEY in settings or app state");
+  }
+}
+
+export function assertClaudeBudgetHome({ credentialDocument, appState }) {
+  if (credentialDocument?.claudeAiOauth != null || appState?.oauthAccount != null) {
+    fail("the Claude budget home contains a Claude OAuth login");
+  }
+  if (nonempty(appState?.primaryApiKey) || credentialDocument?.enterpriseGateway != null) {
+    fail("the Claude budget home contains competing provider authentication");
+  }
+  assertClaudeBudgetSettings(appState);
+}
+
 /** Verify the already selected credential; never infer eligibility from rate
  * limits, caller env, an empty cache or a failed remote-policy request. Expiry
  * alone is supported: native refresh retains its exact existing provenance.

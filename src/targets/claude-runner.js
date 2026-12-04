@@ -951,6 +951,7 @@ export async function runClaudeCli({
   prepareClaudeNativeRouteImpl = prepareClaudeNativeRoute,
   prepareClaudeNativeInvocationImpl = prepareClaudeNativeInvocation,
   expectedIdentity,
+  budgetApiKey,
   requiredHooks = {},
   modelOnly = false,
   prepareClaudeCliLaunchImpl = prepareClaudeCliLaunch,
@@ -1000,7 +1001,8 @@ export async function runClaudeCli({
     : buildClaudeArgs(prepared, args, figmaMcpConfigPath);
   const native = await prepareClaudeNativeInvocationImpl({ preparedLaunch: prepared, args: launchArgs,
     env: egressProfile ? nativeProxyEnvironment(containedEnv) : containedEnv, cwd: resolvedCwd,
-    protectedAccount: true, expectedIdentity, requiredHooks: modelOnly ? {} : requiredHooks, modelOnly });
+    protectedAccount: true, expectedIdentity, requiredHooks: modelOnly ? {} : requiredHooks, modelOnly,
+    ...(budgetApiKey === undefined ? {} : { budgetApiKey }) });
   let child;
   try {
     const invocation = await prepareSupervisedNativeInvocation({ native, egressProfile, signal,
@@ -1010,9 +1012,13 @@ export async function runClaudeCli({
     // vendor just to terminate it immediately afterward.
     if (signal?.aborted) throw signal.reason ?? new Error("Claude launch was cancelled before start.");
     assignmentLock?.assertOwned();
+    // The native entry restores the full environment from its private FD.
+    // Keep the budget key out of the supervising Node process.
+    const supervisorEnv = budgetApiKey === undefined ? native.environment
+      : { ...native.environment, ANTHROPIC_API_KEY: undefined };
     child = spawnClaude(invocation, {
       stdio: ["inherit", "inherit", "inherit", "ipc", assignmentLock?.fd ?? "ignore", native.environmentFd],
-      env: native.environment, cwd: native.cwd ?? resolvedCwd, shell: false,
+      env: supervisorEnv, cwd: native.cwd ?? resolvedCwd, shell: false,
     }, spawnImpl, egressProfile);
     native.markStarted();
   } catch (error) { native.disposeBeforeStart(); throw error; }

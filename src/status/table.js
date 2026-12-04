@@ -1,5 +1,5 @@
 import { normalizeBrowserBindingMode, normalizeInteractiveOAuthMode } from "../browser/bindings.js";
-import { BROWSER_MODE_AGENT_BROWSER, BROWSER_MODE_AIM_PROFILE, BROWSER_MODE_CHROME_PROFILE, OPENAI_CODEX_PROVIDER, REAUTH_MODE_BROWSER_MANAGED, REAUTH_MODE_MANUAL_CALLBACK, REAUTH_MODE_NATIVE_CLAUDE } from "../core/constants.js";
+import { ANTHROPIC_API_PROVIDER, BROWSER_MODE_AGENT_BROWSER, BROWSER_MODE_AIM_PROFILE, BROWSER_MODE_CHROME_PROFILE, OPENAI_CODEX_PROVIDER, REAUTH_MODE_BROWSER_MANAGED, REAUTH_MODE_MANUAL_CALLBACK, REAUTH_MODE_NATIVE_CLAUDE } from "../core/constants.js";
 import { normalizeLabel } from "../core/normalize.js";
 import { formatDurationRough, parseExpiresAtToMs } from "../core/time.js";
 import { findCodexSessionWindow, findCodexWeekWindow } from "../pool/money.js";
@@ -401,6 +401,74 @@ export function formatStatusTable(rows) {
       .join("  ")
       .trimEnd()
   ));
+}
+
+export function buildApiBudgetPool(accounts, readings) {
+  const accountRows = accounts.filter(({ money }) => money?.kind === "api_budget").map((account) => {
+    const { label, provider, scopeType, scopeId, keyHint, error, money } = account;
+    const { dollars: budget, ...spend } = money.budget;
+    return {
+      label,
+      provider,
+      target: provider === ANTHROPIC_API_PROVIDER ? "claude" : "codex",
+      status: money.state,
+      operatorStatus: account.operator.status,
+      budget,
+      ...spend,
+      scopeType,
+      scopeId,
+      keyHint,
+      error,
+      money: structuredClone(money),
+    };
+  });
+  const count = (state) => accountRows.filter(({ status }) => status === state).length;
+  const sum = (field) => {
+    const amounts = accountRows.map((row) => row[field]).filter(Number.isFinite);
+    if (amounts.length === 0 && accountRows.length > 0) return null;
+    return amounts.reduce((total, amount) => total + amount, 0);
+  };
+  return {
+    unit: "USD",
+    readings,
+    accounts: accountRows.length,
+    ready: count("ready"),
+    budgetSpent: count("budget_spent"),
+    unavailable: count("unavailable"),
+    totalBudget: sum("budget"),
+    totalSpent: sum("spent"),
+    totalLeft: sum("left"),
+    totalSpendPerDay: sum("spendPerDay"),
+    accountRows,
+  };
+}
+
+const API_BUDGET_DOLLARS = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+
+export function renderApiBudgetStatusLines(pool, now) {
+  if (!pool?.accounts) return [];
+  const usd = (amount) => Number.isFinite(amount) ? API_BUDGET_DOLLARS.format(amount) : "--";
+  return [
+    `API KEYS (${pool.accounts})`,
+    ...formatStatusTable([
+      ["account", "provider", "budget", "spent", "left", "spend/day", "provider limit", "may go past", "state", "updated"],
+      ...pool.accountRows.map((row) => {
+        const readAt = parseExpiresAtToMs(row.readAt);
+        return [
+          row.label,
+          row.provider === ANTHROPIC_API_PROVIDER ? "Anthropic" : "OpenAI",
+          usd(row.budget),
+          usd(row.spent),
+          usd(row.left),
+          usd(row.spendPerDay),
+          usd(row.providerLimit) + (row.providerLimitWarning ? " (above remaining budget)" : ""),
+          row.mayGoPast ? "yes" : "no",
+          row.operatorStatus,
+          readAt === null ? "--" : `${formatDurationRough(Math.max(0, now - readAt))} ago`,
+        ];
+      }),
+    ]),
+  ];
 }
 
 const AGY_AVAILABILITY_TEXT = {

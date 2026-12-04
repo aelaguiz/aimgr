@@ -110,14 +110,81 @@ export class FakeRedisClient {
     }
     if (script.includes("AIMGR_OTHER_PROVIDER_RECORDS_V1")) {
       const result = [];
+      const [prefix, ...excluded] = args;
       for (const recordKey of this.sets.get(key) ?? []) {
+        if (excluded.some((provider) => recordKey.startsWith(`${prefix}${provider}:`))) continue;
         const raw = this.values.get(recordKey);
-        if (raw) {
-          const record = JSON.parse(raw);
-          if (!(args[0] === "1" && record.provider === "openai-codex") && !(args[1] === "1" && record.provider === "anthropic")) result.push(record);
+        if (raw && !excluded.includes(JSON.parse(raw).provider)) result.push(raw);
+      }
+      return result;
+    }
+    if (script.includes("AIMGR_API_BUDGET_METADATA_V1")) {
+      return keys.flatMap((index, i) => [...(this.sets.get(index) ?? [])].flatMap((recordKey) => {
+        const raw = this.values.get(recordKey);
+        if (!raw) return [];
+        const { provider, label, createdAt, identity, budget } = JSON.parse(raw);
+        if (provider !== args[i] || recordKey !== `${args.at(-1)}${provider}:${label}`) throw new Error("Invalid API budget index.");
+        return [JSON.stringify({ provider, label, createdAt, keyHint: identity.keyHint, budget })];
+      }));
+    }
+    if (script.includes("AIMGR_API_ADMIN_STATUS_V1")) {
+      return keys.map((recordKey) => {
+        const apiKey = JSON.parse(this.values.get(recordKey) ?? "null")?.credential?.apiKey;
+        return typeof apiKey === "string" && apiKey.length ? 1 : 0;
+      });
+    }
+    if (script.includes("AIMGR_API_CREDENTIAL_WRITE_V1")) {
+      const [action, payload, createdAt, observedAt] = args;
+      const value = JSON.parse(payload);
+      const current = JSON.parse(this.values.get(key) ?? "null");
+      const [recordKey, globalIndex, providerIndex, agyIndex] = keys;
+      if (action === "create") {
+        if (current || this.sets.get(agyIndex)?.has(value.label) || [...(this.sets.get(globalIndex) ?? [])]
+          .some((other) => other.endsWith(`:${value.label}`) && this.values.has(other))) return "duplicate_label";
+      } else if (action === "admin") {
+        if (current) {
+          current.credential = value.credential;
+          current.identity = value.identity;
+        }
+      } else {
+        if (!current) return "missing";
+        if (current.createdAt !== createdAt) return "scope_changed";
+        const { budget } = current;
+        switch (action) {
+          case "remove":
+            this.values.delete(recordKey);
+            this.sets.get(globalIndex)?.delete(recordKey);
+            this.sets.get(providerIndex)?.delete(recordKey);
+            return "written";
+          case "rotate":
+            current.credential.apiKey = value.apiKey;
+            current.identity.keyFingerprint = value.keyFingerprint;
+            current.identity.keyHint = value.keyHint;
+            break;
+          case "budget": budget.dollars = value; break;
+          case "limit":
+            budget.providerLimit = value;
+            budget.providerLimitCheckedAt = observedAt;
+            break;
+          case "may-go-past": budget.mayGoPast = value; break;
+          case "spend":
+            if (["scopeType", "scopeId", "startDate", "currency"].some((field) => budget[field] !== value[field])) {
+              return "scope_changed";
+            }
+            if (budget.spend?.readAt >= value.spend.readAt) return ["newer_spend", JSON.stringify(budget.spend)];
+            budget.spend = value.spend;
+            break;
+          default: throw new Error("Invalid API key operation.");
         }
       }
-      return JSON.stringify(result);
+      const record = current ?? value;
+      if (!record.updatedAt || record.updatedAt < observedAt) record.updatedAt = observedAt;
+      record.updatedBy = "aimgr-cli";
+      record.version = (current?.version ?? 0) + 1;
+      this.values.set(recordKey, JSON.stringify(record));
+      this.sAdd(globalIndex, recordKey);
+      this.sAdd(providerIndex, recordKey);
+      return "written";
     }
     if (script.includes("AIMGR_CLAUDE_METADATA_READ_V1")) {
       const result=[];

@@ -159,6 +159,13 @@ export function claudeNativeSettingsFiles({ parsed, cwd, configDir, userHomeDir,
   return sources;
 }
 
+export function readClaudeNativeSettingsSource(file) {
+  const stat = optional(file);
+  if (!stat?.isFile() || stat.size > 2 * 1024 * 1024) return null;
+  try { return JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")); }
+  catch (error) { if (error instanceof SyntaxError) return null; throw error; }
+}
+
 /** Pin the initially effective complete string below immutable machine policy.
  * Later tiers replace, never concatenate, header strings. Empty wins. Only the
  * exact uppercase key matters in ordinary POSIX settings. App-state env uses
@@ -176,11 +183,7 @@ export async function resolveClaudeSessionHeaders({ args, cwd, configDir, userHo
   const sources = claudeNativeSettingsFiles({ parsed: inspectClaudeArguments(args), cwd, configDir,
     userHomeDir, env, stdoutIsTTY });
   for (const file of sources.reverse()) {
-    const stat = optional(file);
-    if (!stat?.isFile() || stat.size > 2 * 1024 * 1024) continue;
-    let source;
-    try { source = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")); }
-    catch (error) { if (error instanceof SyntaxError) continue; throw error; }
+    const source = readClaudeNativeSettingsSource(file);
     if (has(source) && await sourceAccepted(source)) {
       const value = String(source.env[KEY]);
       // Native applies a per-key NUL filter after schema coercion. Promoting

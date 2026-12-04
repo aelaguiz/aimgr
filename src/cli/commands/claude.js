@@ -4,7 +4,9 @@ import { handleLocalClaudeAuth } from "./claude-local-auth.js";
 import { loadClaudeRuntime } from "../../coordination/claude-runtime.js";
 import { updateClaudeEgressMetadata, readClaudeAccountMetadata } from "../../coordination/claude-metadata.js";
 import { closeRedisRuntime, isRedisConfigured, writeRedisLocalStateFromView } from "../../coordination/runtime.js";
+import { readApiCredentialRecord } from "../../coordination/redis-store.js";
 import { readLocalClaudeCredential } from "../../credentials/claude-local.js";
+import { ensureSafeManagedClaudeDirectories } from "../../credentials/claude-native-storage.js";
 import { maintainLocalClaudeCredential } from "../../credentials/claude-local-maintenance.js";
 import { claudeOwnerBinding } from "../../privacy/claude-environment.js";
 import { acquireClaudeStateGuard } from "../../privacy/claude-state-migration.js";
@@ -15,11 +17,15 @@ import { inspectClaudePrivacyStatus, formatClaudePrivacyStatus } from "../../pri
 import { readAimgrConfig } from "../../config/aimgr-config.js";
 import { normalizeEgressPolicy, resolveClaudeEgressProfile } from "../../network/claude-egress-policy.js";
 import { normalizeLabel } from "../../core/normalize.js";
-import { AIMGR_REDIS_PRIMARY_HOST, AIMGR_REDIS_PRIMARY_URL, ANTHROPIC_PROVIDER } from "../../core/constants.js";
+import { AIMGR_REDIS_PRIMARY_HOST, AIMGR_REDIS_PRIMARY_URL, ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER } from "../../core/constants.js";
+import { readAnthropicBudgetSpend } from "../../pool/budget-spend.js";
+import { resolveBudgetMoney } from "../../pool/money.js";
+import { normalizeApiBudget, normalizeApiKey } from "../../providers/api-budget.js";
+import { resolveAimgrClaudeLabelHomeDir, resolveAimgrRoutineLogsDir, resolveAimgrStateDir, resolveManagedClaudeDir } from "../../io/paths.js";
 import { rankClaudeSwitchAccounts } from "../../pool/claude-switch.js";
 import { accountNoteFor, readNotesForCommand, notesForAccounts, renderAccountNotes, formatAccountNote } from "../../status/account-notes.js";
 import { pickClaudeSession } from "../claude-session-picker.js";
-import { claudeRunPresetArgs } from "../args.js";
+import { claudeRunPresetArgs, isClaudePodMember } from "../args.js";
 import { readMachineClaudeSessionCounts, joinLocalClaudeSessions } from "../../targets/claude-machine-lease.js";
 import { prepareClaudeCliLaunch, runClaudeCli } from "../../targets/claude-runner.js";
 import { inheritClaudeProjectConsent } from "../../targets/claude-project-consent.js";
@@ -301,6 +307,81 @@ async function selectClaudeSwitchAccount(context, { preset, sourceLabel }) {
   throw new Error(`No other Claude account is eligible for ${preset}.`);
 }
 
+function logBudgetRefusal(homeDir, { timestamp, label, member, spent, budget, currency }) {
+  const directory = resolveAimgrRoutineLogsDir({ homeDir });
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  fs.appendFileSync(path.join(directory, "budget-refusals.jsonl"),
+    JSON.stringify({ timestamp, label, member, spent, budget, currency }) + "\n",
+    { flag: fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, mode: 0o600 });
+}
+
+async function runBoundClaudeBudgetAccount(context, runtime, record, { launchCwd, sessionFork, herdrName }) {
+  const { homeDir, opts, env, setExitCode, resolveExecutableOnPathImpl } = context;
+  const { label, provider } = record;
+  const member = opts.claudeMember;
+  if (!isClaudePodMember(member)) {
+    throw new Error(`Budget account "${label}" starts only through its pod (pass --member <pod>/<member>).`);
+  }
+  const nowMs = context.nowImpl?.() ?? Date.now();
+  let current;
+  let budget;
+  try {
+    await readAnthropicBudgetSpend(runtime.store, record, { fresh: true, fetchImpl: context.fetchImpl, nowMs });
+    current = await readApiCredentialRecord(runtime.store, { provider, label });
+    if (current?.createdAt !== record.createdAt || !current?.budget?.spend) {
+      throw new Error("The API budget account changed while reading spend.");
+    }
+    budget = normalizeApiBudget(current.budget);
+  } catch (error) {
+    throw new Error(`Budget account "${label}" could not read spend. ${error.message}`);
+  }
+  const { money } = resolveBudgetMoney({ budget });
+  const { spent } = money.budget;
+  if (money.state === "budget_spent") {
+    const message = `Budget account "${label}" is spent ($${spent.toFixed(2)} of $${budget.dollars.toFixed(2)} budget).`;
+    try {
+      logBudgetRefusal(homeDir, { timestamp: new Date(nowMs).toISOString(), label, member, spent,
+        budget: budget.dollars, currency: budget.currency });
+    } catch {
+      throw new Error(`${message} Could not write the budget refusal log.`);
+    }
+    throw new Error(message);
+  }
+  const budgetApiKey = normalizeApiKey(current.credential?.apiKey, provider);
+  await closeRedisRuntime(runtime);
+  runtime.store = null;
+
+  const claudeHome = resolveAimgrClaudeLabelHomeDir({ homeDir, label });
+  const configDir = resolveManagedClaudeDir({ homeDir: claudeHome });
+  ensureSafeManagedClaudeDirectories({ managedRootDir: resolveAimgrStateDir({ homeDir }), configDir });
+  const assignmentLock = await acquireClaudeAssignmentLock(homeDir, label, { waitForTransition: true });
+  let stagedSessionFork, leaveSessions, paneName;
+  try {
+    const discovered = resolveExecutableOnPathImpl?.("claude");
+    const prepare = resolveExecutableOnPathImpl?.prepareClaudeCliLaunchImpl ?? prepareClaudeCliLaunch;
+    const prepared = await prepare({ command: discovered, userHomeDir: homeDir, homeDir: claudeHome, configDir });
+    const plan = planCrossAccountClaudeResume({ homeDir, label, configDir, cwd: launchCwd, args: opts.afterDoubleDash, sessionFork });
+    if (plan.sessionFork) stagedSessionFork = stageManagedClaudeSessionFork({ session: plan.sessionFork, targetConfigDir: configDir });
+    leaveSessions = await joinLocalClaudeSessions({ homeDir, label });
+    if (herdrName) {
+      paneName = (context.keepHerdrPaneNameImpl ?? keepHerdrPaneName)({ env: env ?? {}, homeDir, cwd: launchCwd,
+        kind: "claude", giveBack: herdrName === "give back" });
+      if (paneName.note) context.stderr?.write?.(`${paneName.note}\n`);
+    }
+    const launched = await (context.runClaudeCliImpl ?? runClaudeCli)({
+      assignmentLock, budgetApiKey, command: prepared.command, preparedLaunch: prepared,
+      userHomeDir: homeDir, homeDir: claudeHome, configDir, cwd: launchCwd,
+      args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork),
+      modelOnly: Boolean(opts.modelOnly),
+    });
+    if (launched?.signal) process.kill(process.pid, launched.signal);
+    else if (launched?.status !== 0) setExitCode(Number.isInteger(launched?.status) ? launched.status : 1);
+  } finally {
+    try { paneName?.stop(); await leaveSessions?.(); stagedSessionFork?.cleanup(); }
+    finally { await assignmentLock.release(); }
+  }
+}
+
 // herdrName: "keep" notes the Herdr name of this pane's agent while Claude runs; "give back"
 // also puts the name the pane last carried on a resumed session (targets/herdr-pane-name.js).
 async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessionFork = null, allowOffline = true, herdrName = null } = {}) {
@@ -311,6 +392,10 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
   let assignmentLock, stagedSessionFork, leaveSessions, paneName;
   try {
     let metadata = runtime.snapshot.credentials.find(item => item.label === label);
+    if (!metadata && runtime.store) {
+      const budgetAccount = await readApiCredentialRecord(runtime.store, { provider: ANTHROPIC_API_PROVIDER, label });
+      if (budgetAccount) return await runBoundClaudeBudgetAccount(context, runtime, budgetAccount, { launchCwd, sessionFork, herdrName });
+    }
     if (!metadata) throw new Error(`Unknown Claude account ${label}; use \`aim claude login ${label}\`.`);
     const localOptions = { homeDir, label, metadata, environment: runtime.environment };
     let local = readLocalClaudeCredential(localOptions);
