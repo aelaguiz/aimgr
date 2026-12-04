@@ -103,6 +103,19 @@ These hold on every invocation.
   needing a browser and a person. If every account is `NEEDS YOU`, stop and say
   so.
 
+- **Workspace credits (`on credits`) and API-key budget accounts (`budget spent`).**
+  - A Codex account showing `on credits` has hit its plan allowance and is
+    spending workspace credits. `aim` picks accounts with plan allowance first
+    and falls back to workspace credits only when none has allowance; do not
+    pick an `on credits` account by hand while allowance accounts have room.
+  - API-key budget accounts (`API KEYS` in `aim status` and `aim cluster status`)
+    are never picked automatically and **start only through their pod** (the pod
+    launcher passes `--member <pod>/<member>` for a seat bound to that account
+    in its roster). Do not pass a budget account label to `aim claude run` or
+    `aim codex run` by hand — `aim` will refuse it. `budget spent` means the
+    account reached its dollar budget and will refuse new launches (and the pod
+    watcher stops running seats on it) unless `may go past` is enabled.
+
 - **Never run credential, enrollment, or Redis-admin commands.** Not
   `aim login`, `aim claude capture-native`, `aim claude import-native`,
   `aim claude export-live`, `aim redis configure|import|export`,
