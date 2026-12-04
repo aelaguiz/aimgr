@@ -385,7 +385,7 @@ export function formatCodexCreditsLine({ usage, money }) {
   const line = money?.credits?.line ?? (usage?.ok || usage?.observedAtMs > 0 ? "credits not reported" : null);
   const { spendPerDay, spendObservedHours } = money?.credits ?? {};
   return line && Number.isFinite(spendPerDay) && Number.isFinite(spendObservedHours)
-    ? `${line} · $${spendPerDay.toFixed(2)}/day over ${Number(spendObservedHours.toFixed(1))}h`
+    ? `${line} · ${Math.round(spendPerDay).toLocaleString("en-US")} credits/day over ${Number(spendObservedHours.toFixed(1))}h`
     : line;
 }
 

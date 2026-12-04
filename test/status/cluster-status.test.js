@@ -209,7 +209,7 @@ test("cluster uses the newest Codex money and windows, independently of each mac
   assert.equal(row(text(), "cratejoy").wk_used, "57%");
   assert.equal(row(text(), "cratejoy")["5h_used"], "100%");
   assert.equal(row(text(), "cratejoy").flags, "5h_full");
-  assert.match(text(), /cratejoy: \$12\.00 in workspace credits · \$48\.00\/day over 1h/);
+  assert.match(text(), /cratejoy: 12 workspace credits · 48 credits\/day over 1h/);
   assert.doesNotMatch(text(), /^signed-out\s+blocked/m);
 
   signedOut.usage = teamReading(NOW - 2 * hour, null, 58);
@@ -250,7 +250,7 @@ test("cluster text shows a workspace credit reading even when every local login 
   const reports = [{ name: "m5", view: { accounts: [account] } }];
   const text = renderClusterStatusText(reports, { nowMs: NOW });
   assert.match(text, /cratejoy\s+blocked\s+0\/1.*last reading on credits/);
-  assert.match(text, /cratejoy: Workspace credits on, balance not visible to this login/);
+  assert.match(text, /cratejoy: Credits on, balance not visible to this login/);
   assert.match(text, /0 on credits · 0 at a limit · 1 not signed in anywhere/);
   assert.match(text, /Pool: no weekly usage readings/);
 });

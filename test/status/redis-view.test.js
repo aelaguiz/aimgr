@@ -408,7 +408,7 @@ test("status carries real Codex credit readings through both caches and keeps th
   assert.equal(falling.pools.codex.accountRows[0].weekUsedPercent, 56);
   assert.equal(falling.pools.codex.accountRows[0].sessionUsedPercent, 100);
   assert.equal(falling.pools.codex.pace, null, "nothing on credits enters the weekly pace");
-  assert.match(await text(), /boss: \$12\.00 in workspace credits · \$24\.00\/day over 3h/);
+  assert.match(await text(), /boss: 12 workspace credits · 24 credits\/day over 3h/);
   const fallback = await json(offline);
   assert.equal(fallback.redis.status, "cache");
   assert.deepEqual(fallback.accounts[0].money, falling.accounts[0].money);
