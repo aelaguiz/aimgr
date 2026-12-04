@@ -17,7 +17,7 @@ import {
   releaseRedisCacheLock,
   writeCachedProviderUsage,
 } from "../status/redis-cache.js";
-import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, projectCodexUsageMoney } from "./money.js";
+import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, projectClaudeExtraUsage, projectCodexUsageMoney } from "./money.js";
 
 export async function fetchXaiUsageSnapshot({
   accessToken,
@@ -379,11 +379,13 @@ async function fetchClaudeUsageWithTransport({
     };
   }
   const windows = buildClaudeUsageWindows(data);
+  const extraUsage = projectClaudeExtraUsage(data);
   if (windows.length === 0) {
     return {
       provider: ANTHROPIC_PROVIDER,
       ok: false,
       status: "malformed",
+      extraUsage,
     };
   }
   const opusUnavailable =
@@ -393,6 +395,7 @@ async function fetchClaudeUsageWithTransport({
     provider: ANTHROPIC_PROVIDER,
     ok: true,
     windows,
+    extraUsage,
     ...(opusUnavailable ? { opusUnavailable: true } : {}),
   };
 }

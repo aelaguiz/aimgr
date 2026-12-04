@@ -24,12 +24,12 @@ import { buildClaudeCredentialSummaryFromBundle } from "../credentials/claude-bu
 import { getAnthropicCredentialView } from "../credentials/anthropic.js";
 import { decodeJwtPayload } from "../credentials/jwt.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
-import { getCodexUsageRejectionStatus, projectCodexUsageMoney, resolveAccountMoney } from "../pool/money.js";
+import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney, resolveAccountMoney } from "../pool/money.js";
 import { collectCodexUsageSnapshots, probeUsageSnapshotsByProvider } from "../pool/usage.js";
 import { loadLocalState } from "../state/local-state.js";
 import { readClaudeCliTargetStatus } from "../targets/claude-status.js";
 import { readCodexCliTargetStatus } from "../targets/codex-cli.js";
-import { collectClaudeRedisAccountUsageStatus, formatClaudePlan } from "./claude-redis-view.js";
+import { collectClaudeRedisAccountUsageStatus, formatClaudePlan, recentClaudeUsageMoney } from "./claude-redis-view.js";
 import { describeClaudeEgress, projectClaudeEgress, claudeProxyHealthProblem, hasNoLocalClaudeRoute } from "./claude-egress.js";
 import { includeAgyRoster, parseAgyStatusReport } from "./agy-view.js";
 import { collectAgyUsageStatus } from "./agy-usage.js";
@@ -107,6 +107,7 @@ export function projectUsage(value, provider) {
     source: safeToken(value?.source) ?? "unavailable",
     stale: value?.stale === true,
     ...(codex ? projectCodexUsageMoney(value) : {}),
+    ...(provider === ANTHROPIC_PROVIDER ? projectClaudeUsageMoney(value) : {}),
     ...(Number.isInteger(resetCreditsAvailable) && resetCreditsAvailable >= 0
       ? { resetCreditsAvailable }
       : {}),
@@ -453,11 +454,6 @@ export async function buildRedisStatusView({
   // The whole pool is `aim cluster status --json`.
   const withPools = (view, claudeUsageStatus) => {
     const tables = buildStatusAccountTables(view, { claudeUsageStatus, includeBlocked });
-    const byLabel = new Map(view.accounts.filter((account) => account.provider === ANTHROPIC_PROVIDER)
-      .map((account) => [account.label, account.money]));
-    for (const row of tables.claude.pool.accountRows) {
-      if (byLabel.has(row.label)) row.money = structuredClone(byLabel.get(row.label));
-    }
     const agy = parseAgyStatusReport(view.agy);
     const pools = {
       claude: tables.claude.pool,
@@ -646,6 +642,10 @@ export async function buildRedisStatusView({
     } catch { /* Missing local setup or metadata cannot establish readiness. */ }
     for (const account of cached.accounts) {
       if (account.provider !== ANTHROPIC_PROVIDER) continue;
+      // Offline status retains this machine's last spend observation, not a
+      // fresh one. A diagnostic cache read cannot extend its lifetime.
+      Object.assign(account.usage, recentClaudeUsageMoney(account.usage, nowMs));
+      account.money = resolveAccountMoney(account, account.usage);
       let local = { status: claudeEnvironment ? "login_required" : "runtime_required" };
       const metadata = claudeMetadata.find(record => record.label === account.label);
       if (claudeEnvironment && metadata) {

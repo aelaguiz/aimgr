@@ -164,6 +164,12 @@ code: the same `pools`, built from every machine's freshest reading of each acco
 is in `readings` (`"this machine"` or `"every machine"`), and `stale` and `oldestAgeMs` count readings over
 an hour old. One machine's status stays the right read for what can launch on that machine now.
 
+Claude status lists paid extra usage by seat separately from Max 20x weeks.
+JSON reports the last known spending and monthly limit in `usage.extraUsage`
+and `money.extraUsage`. A `null` reading means no paid usage state was reported,
+not that it was reported off. Paid extra usage does not change the weeks left,
+the runs-out forecast, or which accounts AI Manager picks for new Claude work.
+
 Codex accounts blocked on every responding machine stay out of the pool. The table hides them unless
 there is a credit or limit reading to show. Each row shows its usage, how many machines have it signed in (`on`), and
 one `machines` cell naming only the exceptions: `all`, `all but mini-4, mini-5`, or the few machines

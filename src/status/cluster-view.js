@@ -1,16 +1,17 @@
 import { weeklyWindow } from "./agy-pace.js";
 import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { normalizeCodexPlan } from "../core/codex-plan.js";
-import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, resolveAccountMoney } from "../pool/money.js";
+import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, projectClaudeUsageMoney, resolveAccountMoney } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_STATUS_STALE_MS, parseAgyStatusReport } from "./agy-view.js";
-import { buildClaudeStatusAccountTable, describeClaudeOperatorState, formatClaudePlan, usageColumns } from "./claude-redis-view.js";
+import { buildClaudeStatusAccountTable, describeClaudeOperatorState, formatClaudePlan, recentClaudeUsageMoney, usageColumns } from "./claude-redis-view.js";
 import { buildStatusAccountTable } from "./render.js";
 import { projectUsage } from "./redis-view.js";
 import {
   agyUsageColumns,
   buildStatusAccountFlags,
   formatAgyAvailability,
+  formatClaudeExtraUsageLines,
   formatCodexCreditsLine,
   formatCodexStatus,
   formatPoolCapacityLines,
@@ -87,7 +88,7 @@ function collectByLabel(machines, accountsOf) {
 }
 
 function coverageLine(rows, answered) {
-  const all = rows.filter((row) => row.on === answered).length;
+  const all = answered > 0 ? rows.filter((row) => row.on === answered).length : 0;
   const none = rows.filter((row) => row.on === 0).length;
   return `Signed in on all ${answered} machines: ${all} · on some: ${rows.length - all - none} · on none: ${none}`;
 }
@@ -145,8 +146,33 @@ function dropEmptyColumns(table, from) {
   return table.map((row) => row.filter((_, index) => keep[index]));
 }
 
+// Spend is an account-wide observation from any machine. The general status
+// can still have its cached reading when the dedicated Claude status failed.
+function claudeExtraUsageByLabel(machines, nowMs) {
+  const readings = new Map();
+  for (const machine of machines) {
+    if (machine.error) continue;
+    const general = machine.view?.accounts?.filter((account) => account.provider === ANTHROPIC_PROVIDER) ?? [];
+    for (const account of [...(machine.claude?.accounts ?? []), ...general]) {
+      const usage = recentClaudeUsageMoney({
+        ...account.usage,
+        extraUsageObservedAtMs: account.usage?.extraUsageObservedAtMs ?? observedAt(account.usage, account),
+      }, nowMs);
+      if (account.label && usage.extraUsage && usage.extraUsageObservedAtMs > (readings.get(account.label)?.extraUsageObservedAtMs ?? 0)) {
+        readings.set(account.label, usage);
+      }
+    }
+  }
+  return readings;
+}
+
 function claudeRows(machines, nowMs) {
-  return collectByLabel(machines, (machine) => machine.claude?.accounts ?? []).map(([label, byMachine]) => {
+  const extraUsageByLabel = claudeExtraUsageByLabel(machines, nowMs);
+  const labels = new Map(collectByLabel(machines, (machine) => machine.claude?.accounts ?? []));
+  for (const label of extraUsageByLabel.keys()) {
+    if (!labels.has(label)) labels.set(label, new Map());
+  }
+  return [...labels.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([label, byMachine]) => {
     const entries = [...byMachine.entries()].map(([machine, account]) => ({
       machine,
       account: withWindows(account),
@@ -163,7 +189,16 @@ function claudeRows(machines, nowMs) {
       machine.name,
       machine.error ? NO_ANSWER : byMachine.has(machine.name) ? claudeCell(entries.find((entry) => entry.machine === machine.name).status) : "-",
     ]));
-    return { label, status, on: signedIn.length, account: best.account, cells };
+    const account = best?.account ?? {
+      label, countsTowardPool: false, usage: { provider: ANTHROPIC_PROVIDER, ok: false, windows: [] },
+    };
+    return {
+      label, status, on: signedIn.length, cells,
+      account: {
+        ...account,
+        usage: { ...account.usage, ...(extraUsageByLabel.get(label) ?? projectClaudeUsageMoney(null)) },
+      },
+    };
   });
 }
 
@@ -191,6 +226,10 @@ function renderClaude(machines, rows, answered, nowMs, columns) {
     coverageLine(rows, answered),
     ...formatStatusTable(dropEmptyColumns(table, 4)),
     ...formatPoolCapacityLines(pool, columns.poolOptions),
+    ...formatClaudeExtraUsageLines(rows.map(({ account }) => ({
+      label: account.label,
+      money: resolveAccountMoney({ provider: ANTHROPIC_PROVIDER }, account.usage),
+    }))),
   ];
 }
 
@@ -333,9 +372,6 @@ export function buildClusterPools(machines, { nowMs = Date.now() } = {}) {
   const claudeAccounts = claudeRows(machines, nowMs).map((row) => row.account);
   const codex = codexRows(machines);
   const claudePool = buildClaudeStatusAccountTable({ accounts: claudeAccounts, checkedAtMs: nowMs }).pool;
-  claudePool.accountRows.forEach((row, index) => {
-    row.money = resolveAccountMoney({ provider: ANTHROPIC_PROVIDER }, claudeAccounts[index].usage);
-  });
   const codexPool = buildStatusAccountTable(codex.map(({ account }) => account), nowMs, { codex: true }).pool;
   codexPool.accountRows.forEach((row, index) => {
     row.usage = codex[index].account.usage;
@@ -414,7 +450,7 @@ export function renderClusterStatusText(reports, { nowMs = Date.now() } = {}) {
   const claudeMachines = answered.filter((machine) => machine.claude);
   const claudeUnavailable = answered.filter((machine) => !machine.claude);
   const reportingAgy = answered.filter((machine) => machine.agy);
-  const claude = claudeRows(claudeMachines, nowMs);
+  const claude = claudeRows(machines, nowMs);
   const codex = codexRows(machines).filter(({ account, status }) =>
     status !== "blocked" || account.money.credits || account.money.state === "limited");
   const columns = usageColumns(claude.map((row) => row.account), nowMs);

@@ -1,4 +1,4 @@
-import { OPENAI_CODEX_PROVIDER } from "../core/constants.js";
+import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { isObject } from "../core/normalize.js";
 
 const RATE_LIMIT_TYPE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$/;
@@ -22,6 +22,55 @@ function reportedNumber(value) {
   if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
+}
+
+function describeClaudeExtraUsage({ enabled, used, limit, currency }) {
+  if (!enabled && !used) return "extra usage off";
+  if (used === null) return "extra usage on";
+  const format = currency === "USD" ? CREDIT_DOLLARS : new Intl.NumberFormat("en-US", {
+    style: "currency", currency, currencyDisplay: "code",
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
+  });
+  const spent = format.format(used);
+  const line = limit === null
+    ? `${spent} extra usage (no limit)`
+    : `${spent} / ${format.format(limit)} extra usage`;
+  return enabled ? line : `${line}, now off`;
+}
+
+// Only the provider fields are in cents. Re-projecting a status or cache
+// reading uses the same allowlist without converting those amounts again.
+export function projectClaudeExtraUsage(usage) {
+  const raw = isObject(usage?.extra_usage) ? usage.extra_usage : null;
+  const value = usage?.extraUsage;
+  const enabled = raw ? raw.is_enabled : value?.enabled;
+  if (typeof enabled !== "boolean") return null;
+  const amount = (input) => {
+    const number = reportedNumber(input);
+    return number === null ? null : raw ? number / 100 : number;
+  };
+  const rawCurrency = raw ? raw.currency : value?.currency;
+  const currency = typeof rawCurrency === "string" ? rawCurrency.trim().toUpperCase() : "";
+  const reason = raw ? raw.disabled_reason : value?.disabledReason;
+  const used = amount(raw ? raw.used_credits : value.used);
+  const limit = amount(raw ? raw.monthly_limit : value.limit);
+  const extraUsage = {
+    enabled,
+    used,
+    limit,
+    utilization: reportedNumber(raw ? raw.utilization : value.utilization)
+      ?? (used !== null && limit > 0 ? (used / limit) * 100 : null),
+    currency: /^[A-Z]{3}$/.test(currency) ? currency : "USD",
+    disabledReason: typeof reason === "string" && /^[A-Za-z0-9][A-Za-z0-9_. -]{0,79}$/.test(reason.trim())
+      ? reason.trim() : null,
+  };
+  return { ...extraUsage, line: describeClaudeExtraUsage(extraUsage) };
+}
+
+export function projectClaudeUsageMoney(usage) {
+  const extraUsage = projectClaudeExtraUsage(usage);
+  const at = reportedNumber(usage?.extraUsageObservedAtMs);
+  return { extraUsage, extraUsageObservedAtMs: extraUsage && at > 0 ? at : null };
 }
 
 // Use the same allowlist in the provider and diagnostic caches.
@@ -130,12 +179,14 @@ export function isCodexCreditsPaying(usage) {
 
 // Local login, locks and pool eligibility are separate from the provider reading.
 export function resolveAccountMoney(account, usage) {
-  if ((account?.provider ?? usage?.provider) === OPENAI_CODEX_PROVIDER) return resolveCodexMoney(usage);
+  const provider = account?.provider ?? usage?.provider;
+  if (provider === OPENAI_CODEX_PROVIDER) return resolveCodexMoney(usage);
+  const reportedMoney = provider === ANTHROPIC_PROVIDER ? { extraUsage: projectClaudeExtraUsage(usage) } : {};
   if (usage?.status === "usage_limited"
     || (hasUsageWindows(usage) && usage.windows.some((window) => window?.active !== false && Number(window?.usedPercent) >= 100))) {
-    return { kind: "none", state: "limited", credits: null };
+    return { kind: "none", state: "limited", credits: null, ...reportedMoney };
   }
   return hasUsageWindows(usage)
-    ? { kind: "allowance", state: "ready", credits: null }
-    : { kind: "none", state: "unavailable", credits: null };
+    ? { kind: "allowance", state: "ready", credits: null, ...reportedMoney }
+    : { kind: "none", state: "unavailable", credits: null, ...reportedMoney };
 }

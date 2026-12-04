@@ -22,6 +22,7 @@ import {
 import { getAnthropicCredentialView } from "../credentials/anthropic.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
 import { fetchClaudeUsageSnapshot } from "../pool/usage.js";
+import { projectClaudeUsageMoney, resolveAccountMoney } from "../pool/money.js";
 import { readClaudeSessionUsage } from "./claude-session-usage.js";
 import { describeClaudeEgress, formatClaudeEgress, formatClaudeProxyHealth, claudeProxyHealthProblem, hasNoLocalClaudeRoute } from "./claude-egress.js";
 import { readClaudeProxyHealth } from "./claude-proxy-health.js";
@@ -32,6 +33,7 @@ import {
   averageStatusNumbers,
   buildPoolAccountRow,
   buildStatusPool,
+  formatClaudeExtraUsageLines,
   formatPoolCapacityLines,
   formatStatusDeltaMsCell,
   formatStatusTable,
@@ -107,7 +109,7 @@ const PLAN_TOKEN_MAP = new Map([
 ]);
 
 function emptyUsage() {
-  return { provider: ANTHROPIC_PROVIDER, ok: false, windows: [] };
+  return { provider: ANTHROPIC_PROVIDER, ok: false, windows: [], ...projectClaudeUsageMoney(null) };
 }
 
 function normalizePlan(value) {
@@ -167,6 +169,7 @@ function normalizeUsage(value) {
     provider: ANTHROPIC_PROVIDER,
     ok: windows.length > 0,
     windows,
+    ...projectClaudeUsageMoney(value),
   };
 }
 
@@ -176,27 +179,20 @@ function filterUnexpiredUsage(value, nowMs) {
     const resetAt = Number(window.resetAt);
     return !Number.isFinite(resetAt) || resetAt > nowMs;
   });
-  return {
-    provider: ANTHROPIC_PROVIDER,
-    ok: windows.length > 0,
-    windows,
-  };
+  return { ...normalized, ok: windows.length > 0, windows };
 }
 
 // Last-known usage projected to now: a window whose reset time has passed has
 // started over at zero, so it reads 0% with no pending reset.
 function projectLastKnownUsage(value, nowMs) {
-  const windows = normalizeUsage(value).windows.map((window) => {
+  const normalized = normalizeUsage(value);
+  const windows = normalized.windows.map((window) => {
     const resetAt = Number(window.resetAt);
     if (!Number.isFinite(resetAt) || resetAt > nowMs) return window;
     const { resetAt: _resetAt, severity: _severity, ...rest } = window;
     return { ...rest, usedPercent: 0, active: false };
   });
-  return {
-    provider: ANTHROPIC_PROVIDER,
-    ok: windows.length > 0,
-    windows,
-  };
+  return { ...normalized, ok: windows.length > 0, windows };
 }
 
 function hasExpiredActiveWindow(entry, nowMs) {
@@ -223,6 +219,16 @@ function ageFrom(nowMs, timestamp) {
   return normalized === null ? Number.POSITIVE_INFINITY : nowMs - normalized;
 }
 
+// A live session can update allowance windows, but only this machine's
+// provider reading can update the spend timestamp. Use the latter even if
+// those windows have expired or have been replaced in the meantime.
+export function recentClaudeUsageMoney(usage, nowMs) {
+  const projected = projectClaudeUsageMoney(usage);
+  return projected.extraUsageObservedAtMs !== null
+    && nowMs - projected.extraUsageObservedAtMs <= CLAUDE_REDIS_USAGE_STALE_MAX_MS
+    ? projected : projectClaudeUsageMoney(null);
+}
+
 function normalizeCachedEntry(label, value, nowMs) {
   if (!isCanonicalLabel(label) || !isObject(value)) return null;
   const identityBinding = typeof value.identityBinding === "string" && IDENTITY_BINDING_PATTERN.test(value.identityBinding)
@@ -232,6 +238,7 @@ function normalizeCachedEntry(label, value, nowMs) {
   if (!identityBinding || lastAttemptAtMs === null) return null;
   const usageObservedAtMs = normalizeTimestamp(value.usageObservedAtMs, nowMs);
   const usage = usageObservedAtMs === null ? emptyUsage() : normalizeUsage(value.usage);
+  Object.assign(usage, recentClaudeUsageMoney(value.usage, nowMs));
   const rawAuthState = typeof value.authState === "string" ? value.authState.trim() : "";
   const authState = CACHEABLE_AUTH_STATES.has(rawAuthState)
     ? rawAuthState
@@ -571,6 +578,7 @@ function foldSessionUsage(cacheEntries, facts, sessionUsage) {
     if (cached?.errorKind && cached.lastAttemptAtMs >= reading.observedAtMs) continue;
     const reported = new Set(reading.windows.map(windowSlot));
     const usage = normalizeUsage({
+      ...projectClaudeUsageMoney(cached?.usage),
       windows: [
         ...reading.windows,
         ...(cached?.usage?.windows ?? []).filter((window) => !reported.has(windowSlot(window))),
@@ -597,14 +605,11 @@ function shouldUseCachedEntry(entry, { fresh, nowMs }) {
 }
 
 function usableStaleUsage(entry, nowMs) {
-  if (!entry || entry.usage?.ok !== true) return { usage: emptyUsage(), observedAtMs: null };
-  if (ageFrom(nowMs, entry.usageObservedAtMs) > CLAUDE_REDIS_USAGE_STALE_MAX_MS) {
-    return { usage: emptyUsage(), observedAtMs: null };
+  const money = recentClaudeUsageMoney(entry?.usage, nowMs);
+  if (entry?.usage?.ok !== true || ageFrom(nowMs, entry.usageObservedAtMs) > CLAUDE_REDIS_USAGE_STALE_MAX_MS) {
+    return { usage: { ...emptyUsage(), ...money }, observedAtMs: null };
   }
-  const usage = projectLastKnownUsage(entry.usage, nowMs);
-  return usage.ok
-    ? { usage, observedAtMs: entry.usageObservedAtMs }
-    : { usage: emptyUsage(), observedAtMs: null };
+  return { usage: { ...projectLastKnownUsage(entry.usage, nowMs), ...money }, observedAtMs: entry.usageObservedAtMs };
 }
 
 function buildStaticAccount(facts, state = facts.state) {
@@ -664,8 +669,8 @@ function classifyUsageFailure(snapshot) {
 }
 
 function buildLiveAccount(facts, snapshot, cachedEntry, nowMs, { forAccountSwitch = false } = {}) {
+  const normalizedSnapshot = normalizeUsage({ ...snapshot, extraUsageObservedAtMs: nowMs });
   if (snapshot?.ok === true) {
-    const normalizedSnapshot = normalizeUsage(snapshot);
     // The recovery picker checks each window against the requested model and
     // the clock. Keep the reset timestamp so it can distinguish an elapsed
     // applicable window from one that never applied to this switch.
@@ -701,7 +706,9 @@ function buildLiveAccount(facts, snapshot, cachedEntry, nowMs, { forAccountSwitc
     errorKind,
     usageObservedAtMs: staleUsage.observedAtMs,
     lastAttemptAtMs: nowMs,
-    usage: staleUsage.usage,
+    usage: normalizedSnapshot.extraUsage === null
+      ? staleUsage.usage
+      : { ...staleUsage.usage, ...projectClaudeUsageMoney(normalizedSnapshot) },
     stale: staleUsage.usage.ok,
     source: staleUsage.usage.ok ? "stale-cache" : "live",
     ageMs: staleUsage.observedAtMs === null ? null : ageFrom(nowMs, staleUsage.observedAtMs),
@@ -795,7 +802,10 @@ function buildStatusResult({
     cacheWriteFailed: cacheWriteFailed === true,
     cacheState,
     missingAccounts,
-    accounts,
+    accounts: accounts.map((account) => ({
+      ...account,
+      money: resolveAccountMoney(null, { ...account.usage, status: account.authState }),
+    })),
   };
 }
 
@@ -1017,7 +1027,7 @@ export async function collectClaudeRedisAccountUsageStatus({
       const cachedUsage = cachedEntry ? usableStaleUsage(cachedEntry, nowMs) : null;
       accountsByLabel.set(
         entry.record.label,
-        (forAccountSwitch && cachedEntry) || cachedUsage?.usage?.ok === true
+        (forAccountSwitch && cachedEntry) || cachedUsage?.usage?.ok === true || cachedUsage?.usage?.extraUsage
           ? buildCachedAccount(entry, cachedEntry, nowMs)
           : buildStaticAccount(entry),
       );
@@ -1524,6 +1534,7 @@ function renderVerboseClaudeRedisAccountUsageStatus(result) {
     `CLAUDE ACCOUNT USAGE (${accounts.length})`,
     ...formatStatusTable(rows),
     ...formatPoolCapacityLines(pool, columns.poolOptions),
+    ...formatClaudeExtraUsageLines(accounts),
   ];
   lines.push(
     `requests=${Number(result?.requestCount ?? 0)}  cache_ttl=${Number(result?.cacheTtlSeconds ?? 0)}s  stale_max=${Number(result?.staleMaxSeconds ?? 0)}s`,
@@ -1555,12 +1566,17 @@ export function buildClaudeStatusAccountTable(result) {
   const countsByStatus = new Map();
   const accountRows = describedAccounts.map(({ account, operator }, index) => {
     countsByStatus.set(operator.status, (countsByStatus.get(operator.status) ?? 0) + 1);
-    return buildPoolAccountRow(columns.entries[index], {
-      label: account.label,
-      status: operator.status.toLowerCase(),
-      plan: formatClaudePlan(account),
-      freeAtMs: operator.freeAtMs,
-    });
+    return {
+      ...buildPoolAccountRow(columns.entries[index], {
+        label: account.label,
+        status: operator.status.toLowerCase(),
+        plan: formatClaudePlan(account),
+        freeAtMs: operator.freeAtMs,
+      }),
+      usage: projectClaudeUsageMoney(account.usage),
+      money: resolveAccountMoney({ provider: ANTHROPIC_PROVIDER }, { ...account.usage, status: account.authState }),
+      ...(account.countsTowardPool === false ? { countsTowardPool: false } : {}),
+    };
   });
   const pool = buildStatusPool(columns.entries, accountRows, nowMs, {
     ...columns.poolOptions,
@@ -1574,7 +1590,10 @@ export function buildClaudeStatusAccountTable(result) {
   return { ...pool, columns, describedAccounts, countsByStatus };
 }
 
-export function renderClaudeStatusAccountTable({ pool, poolOptions, columns, describedAccounts, countsByStatus }) {
+export function renderClaudeStatusAccountTable(
+  { pool, poolOptions, columns, describedAccounts, countsByStatus },
+  { extraUsageAccounts = pool.accountRows } = {},
+) {
   const countStatus = (status) => countsByStatus.get(status) ?? 0;
   const rows = [["account", "status", "plan", ...columns.headers, "updated", "proxy", "health", "next"]];
   for (const [index, { account, operator }] of describedAccounts.entries()) {
@@ -1606,6 +1625,7 @@ export function renderClaudeStatusAccountTable({ pool, poolOptions, columns, des
     `CLAUDE: ${countStatus("NO ROUTE") ? `${countStatus("NO ROUTE")} without a local route · ` : ""}${["PROXY DOWN", "PROXY STARTING", "PROXY UNKNOWN", "PROXY ERROR"].filter(status => countStatus(status)).map(status => `${countStatus(status)} ${status.toLowerCase()} · `).join("")}${ready} ready · ${limited} limited · ${countStatus("IN USE")} in use · ${countStatus("NOT SIGNED IN") ? `${countStatus("NOT SIGNED IN")} not signed in · ` : ""}${needsLogin} needs you · ${countStatus("UNKNOWN")} unknown`,
     ...formatStatusTable(rows),
     ...formatPoolCapacityLines(pool, poolOptions),
+    ...formatClaudeExtraUsageLines(extraUsageAccounts),
   ].join("\n")}\n`;
 }
 

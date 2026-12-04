@@ -22,6 +22,7 @@ import {
 import { fetchClaudeUsageSnapshot } from "../../src/pool/usage.js";
 import {
   CLAUDE_REDIS_USAGE_FRESH_MS,
+  CLAUDE_REDIS_USAGE_STALE_MAX_MS,
   collectClaudeRedisAccountInventory as collectInventory,
   collectClaudeRedisAccountUsageStatus as collectUsageStatus,
   renderClaudeRedisAccountInventory,
@@ -39,6 +40,7 @@ import {
 } from "../../src/status/redis-cache.js";
 import { FakeRedisClient } from "../helpers/fake-redis.js";
 import { buildAnthropicClaudeCredential } from "../helpers/claude.js";
+import { runCliWithExitCode } from "../helpers/cli-runner.js";
 import { mkTempHome, writeJson } from "../helpers/files.js";
 import { localClaudeFixture, readClaudeTestEnvironment, CLAUDE_TEST_ENVIRONMENT } from "../helpers/claude-local.js";
 import { readLocalClaudeCredential, markLocalClaudeGrantRejected } from "../../src/credentials/claude-local.js";
@@ -107,6 +109,127 @@ function successSnapshot(percent = 12, resetAt = NOW_MS + 60 * 60_000) {
     ],
   };
 }
+
+const paidExtraUsage = {
+  enabled: true, used: 42.50, limit: 100, utilization: 42.5,
+  currency: "USD", disabledReason: null, line: "$42.50 / $100.00 extra usage",
+};
+
+test("Claude's OAuth usage snapshot preserves all four extra usage states", async (t) => {
+  const homeDir = mkTempHome();
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const record = anthropicRecord("paid");
+  const cases = [
+    [{ extra_usage: { is_enabled: true, used_credits: 4250, monthly_limit: 10000, utilization: 42.5, currency: "USD" } }, paidExtraUsage],
+    [{ extra_usage: { is_enabled: true, used_credits: 1100, monthly_limit: null } }, {
+      enabled: true, used: 11, limit: null, utilization: null,
+      currency: "USD", disabledReason: null, line: "$11.00 extra usage (no limit)",
+    }],
+    [{ extra_usage: { is_enabled: false, disabled_reason: "organization_disabled" } }, {
+      enabled: false, used: null, limit: null, utilization: null,
+      currency: "USD", disabledReason: "organization_disabled", line: "extra usage off",
+    }],
+    [{}, null],
+  ];
+  for (const [fields, expected] of cases) {
+    const usage = await fetchClaudeUsageSnapshot({
+      homeDir, record, profiles: {},
+      fetchJsonWithTimeoutImpl: async (url) => {
+        assert.equal(url, "https://api.anthropic.com/api/oauth/usage");
+        return { ok: true, status: 200, json: async () => ({ seven_day: { utilization: 31 }, ...fields }) };
+      },
+    });
+    assert.equal(usage.ok, true);
+    assert.deepEqual(usage.extraUsage, expected);
+  }
+});
+
+test("Claude status shows OAuth extra usage in text and JSON without paying for a new launch", async (t) => {
+  const { homeDir, connectRedisStoreImpl } = await setup([anthropicRecord("paid"), anthropicRecord("unreported")]);
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  let requests = 0;
+  const args = ["claude", "status", "--home", homeDir];
+  const deps = {
+    nowImpl: () => NOW_MS, connectRedisStoreImpl, readClaudeEnvironmentImpl: readClaudeTestEnvironment,
+    fetchJsonWithTimeoutImpl: async (url, { headers }) => {
+      requests++;
+      assert.equal(url, "https://api.anthropic.com/api/oauth/usage");
+      const paid = headers.Authorization.endsWith("_paid");
+      return { ok: true, status: 200, json: async () => ({
+        five_hour: { utilization: paid ? 100 : 30, resets_at: new Date(NOW_MS + 60 * 60_000).toISOString() },
+        seven_day: { utilization: 31, resets_at: new Date(NOW_MS + 86_400_000).toISOString() },
+        ...(paid ? { extra_usage: {
+          is_enabled: true, used_credits: 4250, monthly_limit: 10000, utilization: 42.5, currency: "usd",
+          unlisted: "RAW_PRIVATE_USAGE",
+        } } : {}),
+      }) };
+    },
+  };
+  const result = await runCliWithExitCode([...args, "--json"], deps);
+  assert.equal(result.exitCode, 0);
+  assert.doesNotMatch(result.stdout, /RAW_PRIVATE_USAGE/);
+  const status = JSON.parse(result.stdout);
+  assert.deepEqual(status.accounts[0].usage.extraUsage, paidExtraUsage);
+  assert.deepEqual(status.accounts[0].money.extraUsage, paidExtraUsage);
+  assert.equal(status.accounts[0].money.state, "limited");
+  assert.equal(status.accounts[1].usage.extraUsage, null);
+  assert.equal(status.accounts[1].money.extraUsage, null);
+  assert.equal(selectLeastUsedUnlockedClaudeAccount(status, { preset: "opus" })?.label, "unreported");
+  assert.equal(selectLeastUsedUnlockedClaudeAccount({ ...status, accounts: [status.accounts[0]] }, { preset: "opus" }), null);
+
+  const summary = /Paid extra usage: paid: \$42\.50 \/ \$100\.00 extra usage\n/;
+  for (const flags of [[], ["--verbose"]]) {
+    const text = await runCliWithExitCode([...args, ...flags], deps);
+    assert.match(text.stdout, /Pool: 2\.0 Max 20x weeks/);
+    assert.match(text.stdout, summary);
+  }
+  assert.equal(requests, 2, "text reads the same cached projection without another provider request");
+});
+
+test("spend survives when a fresh response has no usable Claude allowance windows", async (t) => {
+  const { homeDir, connectRedisStoreImpl } = await setup([anthropicRecord("paid")]);
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  for (const [offset, windows] of [[0, {}], [1000, {
+    five_hour: { utilization: 100, resets_at: new Date(NOW_MS - 60_000).toISOString() },
+  }]]) {
+    const status = await collectClaudeRedisAccountUsageStatus({
+      homeDir, connectRedisStoreImpl, fresh: true, nowMs: NOW_MS + offset,
+      fetchJsonWithTimeoutImpl: async () => ({ ok: true, status: 200, json: async () => ({
+        ...windows, extra_usage: { is_enabled: true, used_credits: 1100, monthly_limit: null },
+      }) }),
+    });
+    const account = status.accounts[0];
+    assert.equal(account.usage.ok, false);
+    assert.equal(account.usageObservedAtMs, null);
+    assert.equal(account.usage.extraUsageObservedAtMs, NOW_MS + offset);
+    assert.equal(account.money.kind, "none");
+    assert.equal(account.money.extraUsage.line, "$11.00 extra usage (no limit)");
+    const usageNotReported = { ...status, accounts: [{ ...account, usage: { ...account.usage, extraUsage: null }, money: null }] };
+    assert.deepEqual(selectLeastUsedUnlockedClaudeAccount(status, { preset: "opus" }),
+      selectLeastUsedUnlockedClaudeAccount(usageNotReported, { preset: "opus" }));
+  }
+  const cached = await collectClaudeRedisAccountUsageStatus({ homeDir, connectRedisStoreImpl, nowMs: NOW_MS + 2000 });
+  assert.equal(cached.requestCount, 0);
+  assert.equal(cached.accounts[0].money.extraUsage.used, 11);
+  assert.equal(cached.accounts[0].usage.extraUsageObservedAtMs, NOW_MS + 1000);
+
+  await collectClaudeRedisAccountUsageStatus({
+    homeDir, connectRedisStoreImpl, fresh: true, nowMs: NOW_MS + 3000,
+    fetchClaudeUsageSnapshotImpl: async () => successSnapshot(100),
+  });
+  const stillExhausted = await collectClaudeRedisAccountUsageStatus({
+    homeDir, connectRedisStoreImpl, fresh: true, nowMs: NOW_MS + 4000,
+    fetchJsonWithTimeoutImpl: async () => ({ ok: true, status: 200, json: async () => ({
+      extra_usage: { is_enabled: true, used_credits: 1200, monthly_limit: null },
+    }) }),
+  });
+  assert.equal(stillExhausted.accounts[0].usage.windows[0].usedPercent, 100);
+  assert.equal(stillExhausted.accounts[0].usageObservedAtMs, NOW_MS + 3000);
+  assert.equal(stillExhausted.accounts[0].usage.extraUsageObservedAtMs, NOW_MS + 4000);
+  assert.equal(stillExhausted.accounts[0].money.extraUsage.used, 12);
+  assert.equal(stillExhausted.accounts[0].money.state, "limited");
+  assert.equal(selectLeastUsedUnlockedClaudeAccount(stillExhausted, { preset: "opus" }), null);
+});
 
 test("Claude automatic selection prioritizes five-hour usage for every model preset", () => {
   const account = (label, fiveHourUsedPercent, fableUsedPercent, options = {}) => ({
@@ -469,7 +592,7 @@ test("Claude status ignores legacy credential leases, avoids web fallback, and r
   assert.deepEqual(first.missingAccounts, ["candidate"]);
   assert.deepEqual(Object.keys(first.accounts[1]).sort(), [
     "ageMs", "authState", "credentialExpiresAt", "credentialReady", "credentialState", "egress", "errorKind", "label",
-    "lastAttemptAtMs", "lock", "locked", "poolEnabled", "rateLimitTier", "source", "stale", "subscriptionType",
+    "lastAttemptAtMs", "lock", "locked", "money", "poolEnabled", "rateLimitTier", "source", "stale", "subscriptionType",
     "usage", "usageObservedAtMs",
   ]);
 
@@ -690,7 +813,7 @@ test("failed refresh keeps last-known usage and caches provider backoff without 
     connectRedisStoreImpl,
     fetchClaudeUsageSnapshotImpl: async () => {
       calls += 1;
-      return successSnapshot();
+      return { ...successSnapshot(), extraUsage: paidExtraUsage };
     },
   });
   assert.equal(success.accounts[0].usageObservedAtMs, NOW_MS);
@@ -711,6 +834,8 @@ test("failed refresh keeps last-known usage and caches provider backoff without 
   assert.equal(failed.accounts[0].usageObservedAtMs, NOW_MS);
   assert.equal(failed.accounts[0].lastAttemptAtMs, failedAt);
   assert.equal(failed.accounts[0].source, "stale-cache");
+  assert.deepEqual(failed.accounts[0].money.extraUsage, paidExtraUsage);
+  assert.equal(failed.accounts[0].usage.extraUsageObservedAtMs, NOW_MS);
 
   const repeat = await collectClaudeRedisAccountUsageStatus({
     homeDir,
@@ -748,6 +873,7 @@ test("failed refresh keeps last-known usage and caches provider backoff without 
   });
   assert.equal(afterReset.accounts[0].usage.ok, true);
   assert.equal(afterReset.accounts[0].usageObservedAtMs, NOW_MS);
+  assert.deepEqual(afterReset.accounts[0].usage.extraUsage, paidExtraUsage);
   assert.deepEqual(afterReset.accounts[0].usage.windows.map((window) => [
     window.label,
     window.usedPercent,
@@ -766,6 +892,7 @@ test("failed refresh keeps last-known usage and caches provider backoff without 
   });
   assert.equal(tooOld.accounts[0].usage.ok, false);
   assert.equal(tooOld.accounts[0].usageObservedAtMs, null);
+  assert.equal(tooOld.accounts[0].usage.extraUsage, null);
 });
 
 test("fresh and an expired active window each force one bounded refresh", async () => {
@@ -1375,7 +1502,7 @@ test("Redis cache envelope writers preserve each other's sections in both orders
       errorKind: null,
       usageObservedAtMs: NOW_MS,
       lastAttemptAtMs: NOW_MS,
-      usage: successSnapshot(),
+      usage: { ...successSnapshot(), extraUsage: paidExtraUsage, extraUsageObservedAtMs: NOW_MS },
     },
   };
 
@@ -1645,7 +1772,7 @@ test("a running session's own usage reading replaces the provider request and ke
     connectRedisStoreImpl,
     fetchClaudeUsageSnapshotImpl: async () => {
       calls += 1;
-      return { ...successSnapshot(12), windows: [...successSnapshot(12).windows, fableWindow] };
+      return { ...successSnapshot(12), windows: [...successSnapshot(12).windows, fableWindow], extraUsage: paidExtraUsage };
     },
   });
 
@@ -1673,11 +1800,23 @@ test("a running session's own usage reading replaces the provider request and ke
   assert.equal(fromSession.requestCount, 0);
   assert.equal(fromSession.accounts[0].source, "session");
   assert.equal(fromSession.accounts[0].usageObservedAtMs, readAtMs);
+  assert.deepEqual(fromSession.accounts[0].money.extraUsage, paidExtraUsage);
+  assert.equal(fromSession.accounts[0].usage.extraUsageObservedAtMs, NOW_MS);
   assert.deepEqual(fromSession.accounts[0].usage.windows.map((window) => [window.label, window.usedPercent]), [
     ["5h", 60],
     ["Week", 40],
     ["Fable", 50],
   ]);
+
+  const afterSpendExpiresAt = NOW_MS + CLAUDE_REDIS_USAGE_STALE_MAX_MS + 1;
+  const laterSession = await collectClaudeRedisAccountUsageStatus({
+    homeDir, connectRedisStoreImpl, nowMs: afterSpendExpiresAt, cachePath: resolveAimgrRedisCachePath({ homeDir }),
+    readClaudeSessionUsageImpl: () => new Map([["busy", {
+      observedAtMs: afterSpendExpiresAt, windows: [{ label: "Week", usedPercent: 20 }],
+    }]]),
+  });
+  assert.equal(laterSession.requestCount, 0);
+  assert.equal(laterSession.accounts[0].usage.extraUsage, null, "a new session allowance cannot re-age paid spend");
 
   // Once the session reading is older than the cache window, one request
   // refreshes the account, and the newer provider reading then wins.

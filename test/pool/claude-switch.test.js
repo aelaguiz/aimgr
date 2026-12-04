@@ -30,6 +30,12 @@ function rank(accounts, preset = "opus") {
   return rankClaudeSwitchAccounts(accounts, { preset, nowMs: NOW_MS });
 }
 
+test("Claude recovery does not send new work to exhausted allowance even with paid extra usage enabled", () => {
+  const exhausted = account("exhausted", [{ label: "Week", usedPercent: 100, resetAt: WEEK_RESET }], { authState: "usage_limited" });
+  exhausted.usage.extraUsage = { enabled: true, used: 11, limit: null };
+  assert.deepEqual(rank([exhausted]), { candidates: [], blocked: [{ account: exhausted, resetAt: WEEK_RESET }] });
+});
+
 test("Claude recovery ranks a nearly full Team seat below a Max seat with a recent weekly-only reading", () => {
   const team = account("team", [
     { label: "5h", usedPercent: 98, resetAt: HOUR_RESET },
