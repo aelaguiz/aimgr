@@ -38,6 +38,8 @@ export function buildRedisKeys(keyPrefix) {
     accountNote: ({ provider, label }) => `${prefix}accountNote:${provider}:${label}`,
     poolUsage: ({ pool, label }) => `${prefix}poolUsage:${pool}:${label}`,
     apiConsoleBalance: () => `${prefix}api-console-balance:anthropic`,
+    apiSpendRead: ({ provider, label, window }) => `${prefix}api-spend-read:${provider}:${label}:${window}`,
+    apiSpendHold: ({ provider, label }) => `${prefix}api-spend-hold:${provider}:${label}`,
     agyAccountLabels: () => `${prefix}agy:accountLabels`,
   };
 }

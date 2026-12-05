@@ -98,7 +98,7 @@ test("a concurrent OpenAI spend refresh preserves a newer Redis reading and an e
     ...options,
     async fetchImpl() {
       await readOpenAiBudgetSpend(store, before, {
-        ...options, nowMs: nowMs + 1000, fetchImpl: async () => reply([bucket(budget.startDate, cost(23))]),
+        ...options, nowMs: nowMs + 1000, fresh: true, fetchImpl: async () => reply([bucket(budget.startDate, cost(23))]),
       });
       await updateApiBudgetCredential(store, { ...account, createdAt: before.createdAt, action: "budget", value: 400 });
       return reply([bucket(budget.startDate, cost(12))]);
