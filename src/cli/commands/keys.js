@@ -33,13 +33,15 @@ async function readKeyStdin(stdin) {
   return readTextFromStream(stdin);
 }
 
-function budgetFromOptions(opts, observedAt) {
-  const workspace = normalizeApiScopeId(opts.apiKeyWorkspace, "--workspace ID");
-  const project = opts.apiKeyProject;
+function budgetFromOptions(opts, observedAt, providerApi) {
+  const isOpenAi = providerApi === OPENAI_API_PROVIDER;
+  const scopeType = isOpenAi ? "project" : "workspace";
+  const rawScope = isOpenAi ? (opts.apiKeyProject ?? opts.apiKeyWorkspace) : opts.apiKeyWorkspace;
+  const scopeId = normalizeApiScopeId(rawScope, isOpenAi ? "--project ID" : "--workspace ID");
   return normalizeApiBudget({
     dollars: opts.apiKeyBudget,
-    scopeType: project ? "project" : "workspace",
-    scopeId: project ?? workspace,
+    scopeType,
+    scopeId,
     startDate: opts.apiKeyStartDate,
     currency: opts.apiKeyCurrency,
     providerLimit: opts.apiKeyProviderLimit,
@@ -78,7 +80,7 @@ export async function handleKeys(context) {
   const label = action === "add" ? normalizeLabel(second) : enrolling || action === "list" ? null : normalizeLabel(first);
   const providers = enrolling ? KEY_PROVIDERS.get(first) : null;
   if (enrolling && !providers) throw new Error("Choose the anthropic or openai key provider.");
-  const budget = action === "add" ? budgetFromOptions(opts, observedAt) : undefined;
+  const budget = action === "add" ? budgetFromOptions(opts, observedAt, providers.api) : undefined;
   let value = second;
   if (action === "budget") value = normalizeApiDollars(second);
   if (action === "limit") value = normalizeApiDollars(second, "Provider limit");

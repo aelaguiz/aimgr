@@ -210,3 +210,12 @@ test("API key record errors conceal malformed data and Redis errors with key mat
     ...scope, apiKey: ANTHROPIC_KEY, budget: { dollars: 50, scopeType: "workspace", scopeId: "ws_123" }, observedAt: NOW,
   }), { message: "Could not write the API key record safely." });
 });
+
+test("keys add openai accepts --project without --workspace and stores project scope", async (t) => {
+  const { store, run } = await fixture(t);
+  const res = await run(["keys", "add", "openai", "oai_proj", "--budget", "5", "--project", "proj_12345"], OPENAI_KEY);
+  assert.match(res, /Added API key oai_proj/);
+  const rec = await readApiCredentialRecord(store, { provider: OPENAI_API_PROVIDER, label: "oai_proj" });
+  assert.equal(rec.budget.scopeType, "project");
+  assert.equal(rec.budget.scopeId, "proj_12345");
+});
