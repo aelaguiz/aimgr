@@ -180,7 +180,8 @@ export function renderStatusText(view, {
     }
     if (view.agy) lines.push("", ...renderLocalAgyStatusLines(view.agy, now));
     const apiKeys = view.pools?.apiKeys ?? buildApiBudgetPool(view.accounts ?? [], "this machine");
-    if (apiKeys.accounts > 0) lines.push("", ...renderApiBudgetStatusLines(apiKeys, now));
+    const apiKeyLines = renderApiBudgetStatusLines(apiKeys, now);
+    if (apiKeyLines.length) lines.push("", ...apiKeyLines);
     if (view.warnings?.some(({ kind }) => kind === "api_budget_status_unavailable")) {
       lines.push("", "API key budgets unavailable.");
     }

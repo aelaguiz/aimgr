@@ -11,6 +11,7 @@ export async function admitBudgetLaunch({ homeDir, store, record, member, readSp
   if (!isPodMember(member)) {
     throw new Error(`Budget account "${label}" starts only through its pod (pass --member <pod>/<member>).`);
   }
+  if (record.budget.dollars === null) return normalizeApiKey(record.credential?.apiKey, provider);
   let current;
   let budget;
   try {

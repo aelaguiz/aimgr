@@ -1,6 +1,7 @@
 import { weeklyWindow } from "./agy-pace.js";
 import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { normalizeCodexPlan } from "../core/codex-plan.js";
+import { projectConsoleBalance } from "../pool/console-balance.js";
 import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, projectClaudeUsageMoney, resolveAccountMoney } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_STATUS_STALE_MS, parseAgyStatusReport } from "./agy-view.js";
@@ -373,7 +374,10 @@ function clusterApiBudgetPool(machines) {
     Number(b.view?.redis?.status === "live") - Number(a.view?.redis?.status === "live")
       || (b.view?.nowMs ?? 0) - (a.view?.nowMs ?? 0));
   const byAccount = new Map();
+  let consoleBalance = null;
   for (const { view } of reporting) {
+    const reading = projectConsoleBalance(view?.pools?.apiKeys?.console?.anthropic);
+    if (reading && (!consoleBalance || reading.readAt > consoleBalance.readAt)) consoleBalance = reading;
     for (const value of view?.accounts ?? []) {
       const account = projectApiBudgetAccount(value);
       if (!account) continue;
@@ -385,7 +389,7 @@ function clusterApiBudgetPool(machines) {
     }
   }
   return buildApiBudgetPool([...byAccount.values()].sort((a, b) =>
-    a.label.localeCompare(b.label) || a.provider.localeCompare(b.provider)), "every machine");
+    a.label.localeCompare(b.label) || a.provider.localeCompare(b.provider)), "every machine", consoleBalance);
 }
 
 // The pools `aim status --json` reports for one machine, built here from every

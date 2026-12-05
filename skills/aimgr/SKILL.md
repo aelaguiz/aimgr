@@ -115,6 +115,8 @@ These hold on every invocation.
     `aim codex run` by hand — `aim` will refuse it. `budget spent` means the
     account reached its dollar budget and will refuse new launches (and the pod
     watcher stops running seats on it) unless `may go past` is enabled.
+    Set `--budget` only when Amir names a figure. `aim keys budget <label> none` clears it, and the key runs until provider credit runs out.
+    `aim keys balance anthropic` reads Console credit through BrowserOS neo's Work profile on the M5, where a scheduled reader refreshes it every 15 minutes.
 
 - **Never run credential, enrollment, or Redis-admin commands.** Not
   `aim login`, `aim claude capture-native`, `aim claude import-native`,

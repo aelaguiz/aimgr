@@ -17,13 +17,14 @@ const NOW = Date.parse("2026-12-04T21:15:00.000Z");
 const MINUTE_MS = 60_000;
 const START_DATE = "2026-12-03";
 
-function spendReading(spent, { age = 0, readOn = "mini-4" } = {}) {
+function spendReading(spent, { age = 0, readOn = "mini-4", spentLast24h } = {}) {
   return {
     spent,
     currency: "USD",
     readAt: new Date(NOW - age).toISOString(),
     readOn,
     spendPerDay: spent / 2,
+    ...(spentLast24h === undefined ? {} : { spentLast24h }),
   };
 }
 
@@ -34,7 +35,7 @@ test("API budget money reports the provider limit warning and the enforcement st
   assert.deepEqual(resolve(spendReading(50)), {
     operatorStatus: "ready",
     money: { kind: "api_budget", state: "ready", budget: {
-      dollars: 100, spent: 50, left: 50, currency: "USD", spendPerDay: 25, startDate: START_DATE,
+      dollars: 100, spent: 50, left: 50, currency: "USD", spendPerDay: 25, spentLast24h: null, startDate: START_DATE,
       providerLimit: 50, providerLimitWarning: false, mayGoPast: false,
       readAt: new Date(NOW).toISOString(), readOn: "mini-4",
     } },
@@ -48,10 +49,15 @@ test("API budget money reports the provider limit warning and the enforcement st
   assert.equal(resolve(spendReading(130)).money.budget.left, 0);
   assert.equal(resolve(spendReading(130), { mayGoPast: true }).operatorStatus, "ready");
   assert.equal(resolve(spendReading(0)).money.budget.spent, 0);
+  const unbudgeted = resolve(spendReading(130), { dollars: null }).money;
+  assert.equal(unbudgeted.state, "ready");
+  assert.equal(unbudgeted.budget.spent, 130);
+  assert.equal(unbudgeted.budget.left, null);
+  assert.equal(resolve(null, { dollars: null }).money.state, "unavailable");
   assert.deepEqual(resolve(spendReading(50), {}, "spend_unavailable"), {
     operatorStatus: "unavailable",
     money: { kind: "api_budget", state: "unavailable", budget: {
-      dollars: 100, spent: null, left: null, currency: "USD", spendPerDay: null, startDate: START_DATE,
+      dollars: 100, spent: null, left: null, currency: "USD", spendPerDay: null, spentLast24h: null, startDate: START_DATE,
       providerLimit: 50, providerLimitWarning: false, mayGoPast: false, readAt: null, readOn: null,
     } },
   });
@@ -60,8 +66,7 @@ test("API budget money reports the provider limit warning and the enforcement st
 test("aim status refreshes Anthropic cost readings, shows the same budget in text and JSON, and caches safe facts", async (t) => {
   const homeDir = mkTempHome();
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
-  const nowMs = Date.parse("2026-12-05T00:00:00Z");
-  const client = new FakeRedisClient({ nowMs });
+  const client = new FakeRedisClient({ nowMs: NOW });
   const keyPrefix = "aimgr:api-budget-status";
   writeAimgrConfig({ homeDir, config: { redis: { url: "redis://fake:6379", keyPrefix } } });
   const connectRedisStoreImpl = () => connectRedisStore({ client, keyPrefix });
@@ -75,24 +80,31 @@ test("aim status refreshes Anthropic cost readings, shows the same budget in tex
     connectRedisStoreImpl,
     nowImpl: () => client.nowMs,
     fetchImpl: async (url, { headers }) => {
-      assert.equal(new URL(url).pathname, "/v1/organizations/cost_report");
+      const pathname = new URL(url).pathname;
       assert.equal(headers["x-api-key"], adminKey);
       requests += 1;
       if (failed) throw new Error(`HTTP request failed for ${adminKey}`);
+      if (pathname === "/v1/organizations/usage_report/messages") {
+        const results = ["wrkspc_ready", "wrkspc_spent"].map((workspace_id, index) => ({
+          workspace_id, model: "claude-fable-5-2", speed: "standard",
+          uncached_input_tokens: 781_250 * (index + 1), cache_read_input_tokens: 0, output_tokens: 0,
+        }));
+        return { ok: true, json: async () => ({ has_more: false, data: [{ starting_at: "2026-12-04T00:00:00Z", results }] }) };
+      }
+      assert.equal(pathname, "/v1/organizations/cost_report");
       return {
         ok: true,
         status: 200,
         json: async () => ({
           has_more: false,
-          data: [[START_DATE, "2026-12-04"], ["2026-12-04", "2026-12-05"]].map(([start, end]) => ({
-            starting_at: `${start}T00:00:00Z`,
-            ending_at: `${end}T00:00:00Z`,
+          data: [{
+            starting_at: `${START_DATE}T00:00:00Z`,
             results: [
               { workspace_id: "wrkspc_ready", currency: "USD", amount: "625" },
               { workspace_id: "wrkspc_spent", currency: "USD", amount: "1250" },
               { workspace_id: "wrkspc_unrelated", currency: "USD", amount: "100000" },
             ],
-          })),
+          }],
         }),
       };
     },
@@ -113,7 +125,7 @@ test("aim status refreshes Anthropic cost readings, shows the same budget in tex
   const { accountRows, ...summary } = apiKeys;
   assert.deepEqual(summary, {
     unit: "USD", readings: "this machine", accounts: 3, ready: 1, budgetSpent: 1, unavailable: 1,
-    totalBudget: 175, totalSpent: 37.5, totalLeft: 87.5, totalSpendPerDay: 18.75,
+    totalBudget: 175, totalSpent: 37.5, totalLeft: 87.5, totalSpendPerDay: 18.75, totalSpentLast24h: 18.75, console: {},
   });
   assert.equal(pools.claude.accounts, 0);
   assert.equal(pools.codex.accounts, 0);
@@ -122,13 +134,14 @@ test("aim status refreshes Anthropic cost readings, shows the same budget in tex
   assert.equal(future.target, "codex");
   assert.equal(future.mayGoPast, true);
   assert.equal(future.spent, null);
+  assert.equal(future.spentLast24h, null);
   assert.equal(future.left, null);
   assert.equal(future.error, "openai_spend_unavailable");
   assert.deepEqual(ready, {
     label: "ready-budget", provider: ANTHROPIC_API_PROVIDER, target: "claude", status: "ready", operatorStatus: "ready",
-    budget: 100, spent: 12.5, left: 87.5, currency: "USD", spendPerDay: 6.25, startDate: START_DATE,
+    budget: 100, spent: 12.5, left: 87.5, currency: "USD", spendPerDay: 6.25, spentLast24h: 6.25, startDate: START_DATE,
     scopeType: "workspace", scopeId: "wrkspc_ready", providerLimit: 90, providerLimitWarning: true,
-    mayGoPast: false, keyHint: "***Ab12", readAt: new Date(nowMs).toISOString(), readOn: ready.readOn,
+    mayGoPast: false, keyHint: "***Ab12", readAt: new Date(NOW).toISOString(), readOn: ready.readOn,
     error: null, money: ready.money,
   });
   assert.ok(ready.readOn);
@@ -144,10 +157,12 @@ test("aim status refreshes Anthropic cost readings, shows the same budget in tex
   client.advanceTime(2 * MINUTE_MS);
   const output = await status([]);
   const [, apiTable] = output.split("API KEYS (3)\n");
-  assert.match(apiTable, /ready-budget\s+Anthropic\s+\$100\.00\s+\$12\.50\s+\$87\.50\s+\$6\.25\s+\$90\.00 \(above remaining budget\)\s+no\s+ready\s+2m ago/);
+  assert.match(apiTable, /^Anthropic credit \(Console\): unread\n/);
+  assert.match(apiTable, /spend\/day\s+last 24h/);
+  assert.match(apiTable, /ready-budget\s+Anthropic\s+\$100\.00\s+\$12\.50\s+\$87\.50\s+\$6\.25\s+\$6\.25\s+\$90\.00 \(above remaining budget\)\s+no\s+ready\s+2m ago/);
   assert.match(apiTable, /spent-budget.*budget spent/);
   assert.doesNotMatch(apiTable, /Pace:|runs out|lasts until/);
-  assert.equal(requests, 2, "a second status call uses the shared five-minute spend cache");
+  assert.equal(requests, 4, "a second status call uses the shared five-minute spend cache");
 
   const cached = JSON.parse(await status(["--json"], { connectRedisStoreImpl: async () => { throw new Error("Redis unavailable"); } }));
   assert.equal(cached.redis.status, "cache");
@@ -161,11 +176,12 @@ test("aim status refreshes Anthropic cost readings, shows the same budget in tex
   const failedJson = await status(["--json"]);
   assert.doesNotMatch(failedJson, /statusPrivate/);
   const failedPool = JSON.parse(failedJson).pools.apiKeys;
-  assert.equal(requests, 4, "a reading exactly five minutes old is refreshed");
+  assert.equal(requests, 6, "a reading exactly five minutes old is refreshed");
   assert.equal(failedPool.unavailable, 3);
   assert.equal(failedPool.totalBudget, 175);
   assert.equal(failedPool.totalSpent, null);
   assert.equal(failedPool.totalLeft, null);
+  assert.equal(failedPool.totalSpentLast24h, null);
   assert.equal(failedPool.accountRows.find(({ label }) => label === "ready-budget").error, "spend_unavailable");
 });
 
@@ -235,10 +251,12 @@ test("OpenAI cost readings are live in local status and shared with cluster stat
   assert.equal(cluster.totalSpent, 25);
   assert.equal(cluster.totalLeft, 15);
   assert.equal(cluster.totalSpendPerDay, 12.5);
+  assert.equal(cluster.totalSpentLast24h, null);
   const [row] = cluster.accountRows;
   assert.equal(row.label, label);
   assert.equal(row.target, "codex");
   assert.equal(row.scopeId, "proj_codex");
+  assert.equal(row.spentLast24h, null);
   assert.equal(row.readAt, new Date(NOW).toISOString());
   assert.ok(row.readOn);
   assert.equal(row.error, null);
@@ -248,7 +266,7 @@ test("OpenAI cost readings are live in local status and shared with cluster stat
   const local = await readStatus("status", "--json");
   assert.deepEqual(JSON.parse(local).pools.apiKeys, { ...cluster, readings: "this machine" });
   const human = await readStatus("cluster", "status");
-  assert.match(human, /codex-project\s+OpenAI\s+\$40\.00\s+\$25\.00\s+\$15\.00\s+\$12\.50.*ready\s+2m ago/);
+  assert.match(human, /codex-project\s+OpenAI\s+\$40\.00\s+\$25\.00\s+\$15\.00\s+\$12\.50\s+--.*ready\s+2m ago/);
   assert.equal(requests, 1);
   for (const contents of [live, local, human, fs.readFileSync(resolveAimgrRedisCachePath({ homeDir }), "utf8")]) {
     assert.doesNotMatch(contents, /statusPrivate|sha256:|"apiKey"|"daily"/);
@@ -270,18 +288,28 @@ test("aim cluster status deduplicates API accounts and keeps the newest successf
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(homeDir, ".devcluster"));
   fs.writeFileSync(path.join(homeDir, ".devcluster", "machine"), "mini-3\n");
-  const older = remoteAccount({ reading: spendReading(10, { age: 7 * MINUTE_MS, readOn: "mini-3" }) });
-  const newer = remoteAccount({ reading: spendReading(25, { age: 2 * MINUTE_MS, readOn: "mini-4" }) });
+  const older = remoteAccount({ reading: spendReading(10, { age: 7 * MINUTE_MS, readOn: "mini-3", spentLast24h: 8 }) });
+  const newer = remoteAccount({ reading: spendReading(25, { age: 2 * MINUTE_MS, readOn: "mini-4", spentLast24h: 20 }) });
   newer.money.budget.left = 9876;
   newer.money.budget.secret = "RAW_SECRET";
   newer.error = "RAW_SECRET";
   const openAi = remoteAccount({ label: "future-budget", provider: OPENAI_API_PROVIDER });
+  const credit = {
+    provider: "anthropic", organizationId: "00000000-0000-4000-8000-000000000001", organizationName: "Fun Country",
+    balance: 10144.54, currency: "USD", grants: [], readAt: new Date(NOW - 4 * MINUTE_MS).toISOString(), readOn: "Amir-M5",
+  };
+  const consolePool = (anthropic) => ({ apiKeys: { console: { anthropic } } });
   const deps = {
     nowImpl: () => NOW,
-    clusterLocalStatusImpl: async () => ({ view: { accounts: [older, openAi] }, claude: { accounts: [] } }),
+    clusterLocalStatusImpl: async () => ({
+      view: { accounts: [older, openAi], nowMs: NOW,
+        pools: consolePool({ ...credit, balance: 10500, readAt: new Date(NOW - 9 * MINUTE_MS).toISOString() }) },
+      claude: { accounts: [] },
+    }),
     clusterRemoteStatusImpl: async (target) => {
       const accounts = target.includes("mini-4") ? [newer] : [remoteAccount()];
-      return `${JSON.stringify({ accounts })}\n${CLAUDE_STATUS_SEPARATOR}\n{"accounts":[]}\n`;
+      const pools = target.includes("amir-m5") ? consolePool({ ...credit, rawPage: "RAW_SECRET" }) : {};
+      return `${JSON.stringify({ accounts, pools })}\n${CLAUDE_STATUS_SEPARATOR}\n{"accounts":[]}\n`;
     },
   };
   const args = ["cluster", "status", "--home", homeDir];
@@ -296,13 +324,16 @@ test("aim cluster status deduplicates API accounts and keeps the newest successf
   assert.equal(apiKeys.totalSpent, 25);
   assert.equal(apiKeys.totalLeft, 75);
   assert.equal(apiKeys.totalSpendPerDay, 12.5);
-  const { readAt, readOn, providerLimitWarning, operatorStatus } = apiKeys.accountRows[1];
+  assert.equal(apiKeys.totalSpentLast24h, 20);
+  assert.deepEqual(apiKeys.console, { anthropic: credit });
+  const { readAt, readOn, providerLimitWarning, operatorStatus, spentLast24h } = apiKeys.accountRows[1];
   assert.equal(readAt, newer.money.budget.readAt);
   assert.equal(readOn, "mini-4");
   assert.equal(providerLimitWarning, true);
   assert.equal(operatorStatus, "ready");
+  assert.equal(spentLast24h, 20);
   const text = await runCli(args, deps);
-  assert.match(text, /API KEYS \(2\)/);
-  assert.match(text, /team-budget.*\$25\.00.*\$75\.00.*\$12\.50.*\$80\.00 \(above remaining budget\).*2m ago/);
+  assert.match(text, /API KEYS \(2\)\nAnthropic credit \(Console\): \$10,144\.54 left, read 4m ago on Amir-M5/);
+  assert.match(text, /team-budget.*\$25\.00.*\$75\.00.*\$12\.50\s+\$20\.00.*\$80\.00 \(above remaining budget\).*2m ago/);
   assert.doesNotMatch(text, /RAW_SECRET|9876/);
 });

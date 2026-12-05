@@ -474,12 +474,12 @@ upgrade playbook defines review, testing and rollback for later Claude updates.
 Bound pod members can use Anthropic workspace keys with Claude or OpenAI project keys
 with Codex. Give each member a dedicated workspace or project so its cost report reflects
 that member's spend. Enroll the launch key and the organization admin key from standard
-input. AIM uses the admin key to read cost reports.
+input. AIM uses the admin key to read cost reports and price Anthropic usage
+for UTC days the cost report has yet to cover.
 
 ```bash
 aim keys admin anthropic < /path/to/admin-key
-aim keys add anthropic atlas --budget 500 --workspace wrkspc_… --start-date 2026-12-04 < /path/to/workspace-key
-aim keys limit atlas 500
+aim keys add anthropic atlas --workspace wrkspc_… --start-date 2026-12-04 < /path/to/workspace-key
 aim keys admin openai < /path/to/openai-admin-key
 aim keys add openai scribe --budget 500 --workspace org-… --project proj_… --start-date 2026-12-04 < /path/to/project-key
 aim keys list
@@ -493,9 +493,11 @@ to `codex:scribe` and use `aim codex run scribe --member <pod>/<member>` or
 and its threads in `~/.aimgr/codex-homes/scribe`. Those threads resume only on their
 original account, and `aim codex resume-fresh` is reserved for ChatGPT accounts.
 
-AIM refreshes spend since the budget start date before every start and resume. It refuses
-when spend is unavailable or reaches the budget. `aim keys may-go-past atlas on` allows
-launches beyond the AIM budget while any provider limit still applies.
+A budget is optional. Pass `--budget <dollars>` only when Amir sets a figure.
+Without a budget, the key runs until the provider's credit runs out. With a budget,
+AIM refreshes spend before each start and resume and refuses when spend is unavailable
+or the budget is spent. `aim keys may-go-past atlas on` allows launches beyond the AIM
+budget while any provider limit still applies.
 
 Across monthly resets, the pod watcher's
 five-minute pass uses AIM's budget status to stop a member whose budget is spent.
@@ -503,9 +505,14 @@ five-minute pass uses AIM's budget status to stop a member whose budget is spent
 and the recorded provider limit. A warning appears when dollars left falls below that limit.
 `aim keys limit` records the value you set in the provider console.
 
+`aim keys balance anthropic` reads the credit balance and grants through BrowserOS neo's
+signed-in Work profile on the M5. On the M5, `npm run console-balance:install` installs a
+reader that refreshes the shared balance every 15 minutes. Local and cluster status show
+the balance with its reading age and machine.
+
 `aim keys rotate atlas` reads the replacement key from standard input and keeps the budget and
-spend history. Use `aim keys budget atlas <dollars>` to change the budget and `aim keys remove atlas`
-to remove the account.
+spend history. Use `aim keys budget atlas <dollars>` to set a budget,
+`aim keys budget atlas none` to clear it, and `aim keys remove atlas` to remove the account.
 
 ### Claude detached sessions and existing daemons
 
