@@ -164,7 +164,7 @@ export class FakeRedisClient {
           case "budget": budget.dollars = value; break;
           case "limit":
             budget.providerLimit = value;
-            budget.providerLimitCheckedAt = observedAt;
+            budget.providerLimitCheckedAt = value === null ? null : observedAt;
             break;
           case "may-go-past": budget.mayGoPast = value; break;
           case "spend":
