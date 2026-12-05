@@ -83,7 +83,7 @@ export async function handleKeys(context) {
   const budget = action === "add" ? budgetFromOptions(opts, observedAt, providers.api) : undefined;
   let value = second;
   if (action === "budget") value = normalizeApiDollars(second);
-  if (action === "limit") value = normalizeApiDollars(second, "Provider limit");
+  if (action === "limit") value = second === "none" ? null : normalizeApiDollars(second, "Provider limit");
   if (action === "may-go-past") {
     if (second !== "on" && second !== "off") throw new Error("May go past budget must be on or off.");
     value = second === "on";

@@ -22,7 +22,7 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "  aim redis import --in <file>  # policy-only Claude records and no API or admin key records",
     "  aim keys add anthropic|openai <label> --budget <dollars> --workspace <id> [--project <id>] [--start-date YYYY-MM-DD] [--provider-limit <dollars>] [--may-go-past] [--currency USD]",
     "  aim keys rotate <label> | aim keys admin anthropic|openai  # add, rotate, and admin read the key from stdin",
-    "  aim keys budget <label> <dollars> | aim keys limit <label> <dollars> | aim keys may-go-past <label> on|off",
+    "  aim keys budget <label> <dollars> | aim keys limit <label> <dollars|none> | aim keys may-go-past <label> on|off",
     "  aim keys list [--json] | aim keys remove <label>",
     "  aim label rebind <label> --provider <provider> --confirm",
     "  aim login <label> --provider xai  # attach SuperGrok OAuth onto a label (device-code)",

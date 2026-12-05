@@ -219,3 +219,17 @@ test("keys add openai accepts --project without --workspace and stores project s
   assert.equal(rec.budget.scopeType, "project");
   assert.equal(rec.budget.scopeId, "proj_12345");
 });
+
+test("keys limit <label> none clears providerLimit and providerLimitCheckedAt to null", async (t) => {
+  const { store, run } = await fixture(t);
+  await run(["keys", "add", "anthropic", "clr_lim", "--workspace", "ws_1", "--budget", "500", "--provider-limit", "2000"], ANTHROPIC_KEY);
+  let rec = await readApiCredentialRecord(store, { provider: ANTHROPIC_API_PROVIDER, label: "clr_lim" });
+  assert.equal(rec.budget.providerLimit, 2000);
+  assert.ok(rec.budget.providerLimitCheckedAt);
+
+  const out = await run(["keys", "limit", "clr_lim", "none"]);
+  assert.match(out, /Updated API key clr_lim/);
+  rec = await readApiCredentialRecord(store, { provider: ANTHROPIC_API_PROVIDER, label: "clr_lim" });
+  assert.equal(rec.budget.providerLimit, null);
+  assert.equal(rec.budget.providerLimitCheckedAt, null);
+});

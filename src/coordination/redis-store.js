@@ -392,7 +392,11 @@ elseif action~='admin' then
     current.budget.dollars=value
   elseif action=='limit' then
     current.budget.providerLimit=value
-    current.budget.providerLimitCheckedAt=observedAt
+    if value==cjson.null or value==nil then
+      current.budget.providerLimitCheckedAt=cjson.null
+    else
+      current.budget.providerLimitCheckedAt=observedAt
+    end
   elseif action=='may-go-past' then
     current.budget.mayGoPast=value
   elseif action=='spend' then
@@ -454,7 +458,7 @@ export async function updateApiBudgetCredential(store, { provider, label, create
   switch (action) {
     case "rotate": value = apiKeyMaterial(value, provider); break;
     case "budget": value = normalizeApiDollars(value); break;
-    case "limit": value = normalizeApiDollars(value, "Provider limit"); break;
+    case "limit": value = value === null ? null : normalizeApiDollars(value, "Provider limit"); break;
     case "may-go-past":
       if (typeof value !== "boolean") throw new Error("May go past budget must be on or off.");
       break;
