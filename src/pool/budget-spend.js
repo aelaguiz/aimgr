@@ -10,7 +10,26 @@ import { API_ADMIN_LABEL, normalizeApiBudget, normalizeApiKey } from "../provide
 
 const SPEND_CACHE_MS = 5 * 60_000;
 const ANTHROPIC_COST_REPORT_URL = "https://api.anthropic.com/v1/organizations/cost_report";
+const ANTHROPIC_USAGE_REPORT_URL = "https://api.anthropic.com/v1/organizations/usage_report/messages";
 const OPENAI_COST_REPORT_URL = "https://api.openai.com/v1/organization/costs";
+// USD per million tokens: input, output, 5-minute cache write, 1-hour cache write, cache read.
+const ANTHROPIC_RATES = {
+  "claude-fable-5-2": [10, 50, 12.5, 20, 0.25],
+  "claude-fable-5-1": [10, 50, 12.5, 20, 0.25],
+  "claude-mythos-5-1": [10, 50, 12.5, 20, 0.25],
+  "claude-fable-5": [10, 50, 12.5, 20, 1],
+  "claude-opus-5-5": [4, 20, 5, 8, 0.20],
+  "claude-opus-5": [5, 25, 6.25, 10, 0.50],
+  "claude-opus-4-8": [5, 25, 6.25, 10, 0.50],
+  "claude-opus-4-7": [5, 25, 6.25, 10, 0.50],
+  "claude-opus-4-6": [5, 25, 6.25, 10, 0.50],
+  "claude-sonnet-5-5": [2, 10, 2.50, 4, 0.20],
+  "claude-sonnet-5": [2, 10, 2.50, 4, 0.20],
+  "claude-sonnet-4-6": [3, 15, 3.75, 6, 0.30],
+  "claude-haiku-5-5": [0.10, 0.50, 0.125, 0.20, 0.01],
+  "claude-haiku-4-5": [1, 5, 1.25, 2, 0.10],
+};
+const ANTHROPIC_MODELS = Object.keys(ANTHROPIC_RATES).sort((a, b) => b.length - a.length);
 
 async function readCostPage(url, headers, report, fetchImpl) {
   let response;
@@ -54,38 +73,82 @@ async function* readCostBuckets(url, headers, report, fetchImpl) {
   }
 }
 
-function summarizeCostBuckets(dailyTotals, unitsPerDollar = 1) {
+function summarizeCostBuckets(dailyTotals, unitsPerDollar = 1, { startMs, nowMs } = {}) {
   const daily = [...dailyTotals.keys()].sort().map(date => ({ date, spent: dailyTotals.get(date) / unitsPerDollar }));
   const spent = [...dailyTotals.values()].reduce((sum, amount) => sum + amount, 0) / unitsPerDollar;
-  return { daily, spent, spendPerDay: daily.length ? spent / daily.length : 0 };
+  let days = daily.length;
+  if (Number.isFinite(startMs) && Number.isFinite(nowMs) && nowMs > startMs) {
+    const elapsedDays = Math.max(1 / 24, (nowMs - startMs) / 86_400_000);
+    const today = new Date(nowMs).toISOString().slice(0, 10);
+    days = dailyTotals.has(today) ? elapsedDays : Math.min(days, elapsedDays);
+  }
+  return { daily, spent, spendPerDay: days ? spent / days : 0 };
 }
 
-async function readWorkspaceCosts({ budget, adminKey, fetchImpl }) {
-  const url = new URL(ANTHROPIC_COST_REPORT_URL);
-  url.searchParams.set("starting_at", `${budget.startDate}T00:00:00Z`);
-  url.searchParams.set("bucket_width", "1d");
-  url.searchParams.set("group_by[]", "workspace_id");
+async function readWorkspaceCosts({ budget, adminKey, fetchImpl, nowMs = Date.now() }) {
+  const startMs = Date.parse(`${budget.startDate}T00:00:00Z`);
+  const now = new Date(nowMs);
+  const todayUtcStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   const dailyCents = new Map();
   const headers = { "x-api-key": adminKey, "anthropic-version": "2023-06-01" };
-  for await (const bucket of readCostBuckets(url, headers, "Anthropic's cost report", fetchImpl)) {
-    if (!Number.isFinite(Date.parse(bucket?.starting_at)) || !Array.isArray(bucket.results)) {
-      throw new Error("Anthropic's cost report returned an invalid daily bucket.");
-    }
-    const date = new Date(bucket.starting_at).toISOString().slice(0, 10);
-    let cents = dailyCents.get(date) ?? 0;
-    for (const result of bucket.results) {
-      if (result?.workspace_id !== budget.scopeId) continue;
-      const amount = result.amount;
-      const numeric = typeof amount === "number" || (typeof amount === "string" && amount.trim())
-        ? Number(amount) : NaN;
-      if (result.currency !== "USD" || !Number.isFinite(numeric) || numeric < 0) {
-        throw new Error("Anthropic's cost report returned an invalid USD amount.");
+  let settledUntilMs = startMs;
+  if (startMs < todayUtcStartMs) {
+    const url = new URL(ANTHROPIC_COST_REPORT_URL);
+    url.searchParams.set("starting_at", `${budget.startDate}T00:00:00Z`);
+    url.searchParams.set("ending_at", new Date(todayUtcStartMs).toISOString());
+    url.searchParams.set("bucket_width", "1d");
+    url.searchParams.set("group_by[]", "workspace_id");
+    for await (const bucket of readCostBuckets(url, headers, "Anthropic's cost report", fetchImpl)) {
+      const endingMs = Date.parse(bucket?.ending_at);
+      if (!Number.isFinite(Date.parse(bucket?.starting_at)) || !Number.isFinite(endingMs) || !Array.isArray(bucket.results)) {
+        throw new Error("Anthropic's cost report returned an invalid daily bucket.");
       }
-      cents += numeric;
+      settledUntilMs = Math.max(settledUntilMs, endingMs);
+      const date = new Date(bucket.starting_at).toISOString().slice(0, 10);
+      let cents = dailyCents.get(date) ?? 0;
+      for (const result of bucket.results) {
+        if (result?.workspace_id !== budget.scopeId) continue;
+        const amount = result.amount;
+        const numeric = typeof amount === "number" || (typeof amount === "string" && amount.trim())
+          ? Number(amount) : NaN;
+        if (result.currency !== "USD" || !Number.isFinite(numeric) || numeric < 0) {
+          throw new Error("Anthropic's cost report returned an invalid USD amount.");
+        }
+        cents += numeric;
+      }
+      dailyCents.set(date, cents);
     }
-    dailyCents.set(date, cents);
   }
-  return summarizeCostBuckets(dailyCents, 100);
+  if (settledUntilMs < nowMs) {
+    const usageUrl = new URL(ANTHROPIC_USAGE_REPORT_URL);
+    usageUrl.searchParams.set("starting_at", new Date(settledUntilMs).toISOString());
+    usageUrl.searchParams.set("ending_at", new Date(Math.ceil(nowMs / 3_600_000) * 3_600_000).toISOString());
+    usageUrl.searchParams.set("bucket_width", "1h");
+    usageUrl.searchParams.append("group_by[]", "workspace_id");
+    usageUrl.searchParams.append("group_by[]", "model");
+    for await (const bucket of readCostBuckets(usageUrl, headers, "Anthropic's usage report", fetchImpl)) {
+      if (!Number.isFinite(Date.parse(bucket?.starting_at)) || !Array.isArray(bucket.results)) {
+        throw new Error("Anthropic's usage report returned an invalid hourly bucket.");
+      }
+      const date = new Date(bucket.starting_at).toISOString().slice(0, 10);
+      let cents = dailyCents.get(date) ?? 0;
+      for (const result of bucket.results) {
+        if (result?.workspace_id !== budget.scopeId) continue;
+        const model = ANTHROPIC_MODELS.find(name => result.model === name || result.model?.startsWith(`${name}-`));
+        if (!model) throw new Error("Anthropic's usage report returned an unknown model.");
+        const tokens = [result.uncached_input_tokens, result.output_tokens,
+          result.cache_creation?.ephemeral_5m_input_tokens, result.cache_creation?.ephemeral_1h_input_tokens,
+          result.cache_read_input_tokens].map(value => value ?? 0);
+        if (tokens.some(value => !Number.isFinite(value) || value < 0)) {
+          throw new Error("Anthropic's usage report returned an invalid token count.");
+        }
+        const usd = tokens.reduce((sum, value, i) => sum + value * ANTHROPIC_RATES[model][i], 0) / 1_000_000;
+        cents += usd * 100;
+      }
+      dailyCents.set(date, cents);
+    }
+  }
+  return summarizeCostBuckets(dailyCents, 100, { startMs, nowMs });
 }
 
 async function readProjectCosts({ budget, adminKey, fetchImpl }) {
@@ -125,7 +188,7 @@ async function readBudgetSpend(store, record, budget, { adminProvider, missingAd
   const admin = await readApiCredentialRecord(store, { provider: adminProvider, label: API_ADMIN_LABEL });
   if (!admin?.credential?.apiKey) throw new Error(missingAdminMessage);
   const adminKey = normalizeApiKey(admin.credential.apiKey, adminProvider);
-  const costs = await readCosts({ budget, adminKey, fetchImpl });
+  const costs = await readCosts({ budget, adminKey, fetchImpl, nowMs });
   const spend = { ...costs, currency: "USD", readAt: new Date(nowMs).toISOString(), readOn: hostname };
   const outcome = await writeApiBudgetSpend(store, {
     provider: record.provider, label: record.label, createdAt: record.createdAt, budget, spend,

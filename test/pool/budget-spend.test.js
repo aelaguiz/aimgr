@@ -12,12 +12,12 @@ const account = { provider: ANTHROPIC_API_PROVIDER, label: "atlas" };
 const budget = { dollars: 500, scopeType: "workspace", scopeId: "wrkspc_atlas", startDate: "2026-12-01" };
 const fresh = { nowMs: now, hostname: "mini-4" };
 const reply = (data, extra = {}) => ({ ok: true, async json() { return { data, has_more: false, ...extra }; } });
-const bucket = (day, ...results) => ({ starting_at: `2026-12-0${day}T00:00:00Z`, results });
+const bucket = (day, ...results) => ({ starting_at: `2026-12-0${day}T00:00:00Z`, ending_at: `2026-12-0${day + 1}T00:00:00Z`, results });
 const cost = (amount, workspace_id = budget.scopeId) => ({ amount, workspace_id, currency: "USD" });
 
-async function fixture({ admin = true } = {}) {
+async function fixture({ admin = true, accountBudget = budget } = {}) {
   const store = { client: new FakeRedisClient(), keys: buildRedisKeys("test-budget:") };
-  await createApiCredential(store, { ...account, budget, apiKey: "sk-ant-api03-synthetic-inference-key" });
+  await createApiCredential(store, { ...account, budget: accountBudget, apiKey: "sk-ant-api03-synthetic-inference-key" });
   if (admin) await createApiCredential(store, { provider: ANTHROPIC_ADMIN_PROVIDER, apiKey: adminKey });
   return { store, record: () => readApiCredentialRecord(store, account) };
 }
@@ -30,9 +30,11 @@ test("cost report pages are read with admin auth and matching workspace costs co
     ...fresh,
     async fetchImpl(url, request) {
       const parsed = new URL(url);
+      if (parsed.pathname.endsWith("/usage_report/messages")) return reply([]);
       urls.push(parsed);
       assert.equal(parsed.origin + parsed.pathname, "https://api.anthropic.com/v1/organizations/cost_report");
       assert.equal(parsed.searchParams.get("starting_at"), "2026-12-01T00:00:00Z");
+      assert.equal(parsed.searchParams.get("ending_at"), "2026-12-04T00:00:00.000Z");
       assert.equal(parsed.searchParams.get("bucket_width"), "1d");
       assert.deepEqual(parsed.searchParams.getAll("group_by[]"), ["workspace_id"]);
       assert.deepEqual(request.headers, { "x-api-key": adminKey, "anthropic-version": "2023-06-01" });
@@ -53,7 +55,8 @@ test("cost report pages are read with admin auth and matching workspace costs co
 test("Redis spend is shared for five minutes and fresh reads always call Anthropic", async () => {
   const { store, record } = await fixture();
   let reads = 0;
-  const fetchImpl = async () => reply([bucket(1, cost(++reads * 100))]);
+  const fetchImpl = async url => new URL(url).pathname.endsWith("/cost_report")
+    ? reply([bucket(1, cost(++reads * 100))]) : reply([]);
   const first = await readAnthropicBudgetSpend(store, await record(), { ...fresh, fetchImpl });
   const cached = await readAnthropicBudgetSpend(store, await record(), { ...fresh, nowMs: now + 299_999, fetchImpl, hostname: "mini-2" });
   assert.deepEqual(cached, first);
@@ -71,8 +74,10 @@ test("stale fetch completion preserves the newest reading and concurrent budget 
   const before = await record();
   const first = await readAnthropicBudgetSpend(store, before, {
     ...fresh,
-    async fetchImpl() {
-      await readAnthropicBudgetSpend(store, before, { ...fresh, nowMs: now + 1_000, fetchImpl: async () => reply([bucket(1, cost(700))]) });
+    async fetchImpl(url) {
+      if (new URL(url).pathname.endsWith("/usage_report/messages")) return reply([]);
+      await readAnthropicBudgetSpend(store, before, { ...fresh, nowMs: now + 1_000,
+        fetchImpl: async nestedUrl => new URL(nestedUrl).pathname.endsWith("/cost_report") ? reply([bucket(1, cost(700))]) : reply([]) });
       await updateApiBudgetCredential(store, { ...account, createdAt: before.createdAt, action: "budget", value: 400 });
       return reply([bucket(1, cost(500))]);
     },
@@ -81,6 +86,63 @@ test("stale fetch completion preserves the newest reading and concurrent budget 
   assert.equal(first.spent, 7);
   assert.deepEqual(after.budget.spend, first);
   assert.equal(after.budget.dollars, 400);
+});
+
+test("settled costs and paginated hourly usage combine without overlapping and use elapsed days", async () => {
+  const { store, record } = await fixture({ accountBudget: { ...budget, startDate: "2026-12-04" } });
+  const urls = [];
+  const nowMs = Date.parse("2026-12-05T12:00:00Z");
+  const spend = await readAnthropicBudgetSpend(store, await record(), {
+    ...fresh, nowMs,
+    async fetchImpl(url, request) {
+      const parsed = new URL(url);
+      urls.push(parsed);
+      assert.deepEqual(request.headers, { "x-api-key": adminKey, "anthropic-version": "2023-06-01" });
+      if (parsed.pathname.endsWith("/cost_report")) {
+        assert.equal(parsed.searchParams.get("ending_at"), "2026-12-05T00:00:00.000Z");
+        return reply([bucket(4, cost("77.5404"))]);
+      }
+      assert.equal(parsed.pathname, "/v1/organizations/usage_report/messages");
+      assert.equal(parsed.searchParams.get("starting_at"), "2026-12-05T00:00:00.000Z");
+      assert.equal(parsed.searchParams.get("ending_at"), "2026-12-05T12:00:00.000Z");
+      assert.equal(parsed.searchParams.get("bucket_width"), "1h");
+      assert.deepEqual(parsed.searchParams.getAll("group_by[]"), ["workspace_id", "model"]);
+      if (!parsed.searchParams.has("page")) return reply([{ starting_at: "2026-12-05T01:00:00Z", results: [
+        { workspace_id: budget.scopeId, model: "claude-opus-5-5-20261101", uncached_input_tokens: 1_000_000,
+          output_tokens: 100_000, cache_creation: { ephemeral_5m_input_tokens: 200_000, ephemeral_1h_input_tokens: 100_000 }, cache_read_input_tokens: 500_000 },
+        { workspace_id: "other", model: "unknown", uncached_input_tokens: 99_000_000 },
+      ] }], { has_more: true, next_page: "next" });
+      return reply([{ starting_at: "2026-12-05T02:00:00Z", results: [
+        { workspace_id: budget.scopeId, model: "claude-haiku-5-5", uncached_input_tokens: 1_000_000 },
+      ] }]);
+    },
+  });
+  assert.equal(urls.length, 3);
+  assert.equal(urls[2].searchParams.get("page"), "next");
+  assert.equal(spend.daily[0].date, "2026-12-04");
+  assert.equal(spend.daily[0].spent.toFixed(6), "0.775404");
+  assert.deepEqual(spend.daily[1], { date: "2026-12-05", spent: 8 });
+  assert.equal(spend.spent, 8.775404);
+  assert.equal(spend.spendPerDay, 8.775404 / 1.5);
+});
+
+test("a budget starting today requests only hourly usage", async () => {
+  const { store, record } = await fixture({ accountBudget: { ...budget, startDate: "2026-12-04" } });
+  const spend = await readAnthropicBudgetSpend(store, await record(), {
+    ...fresh,
+    async fetchImpl(url) {
+      const parsed = new URL(url);
+      assert.equal(parsed.pathname, "/v1/organizations/usage_report/messages");
+      assert.equal(parsed.searchParams.get("starting_at"), "2026-12-04T00:00:00.000Z");
+      assert.equal(parsed.searchParams.get("ending_at"), "2026-12-04T22:00:00.000Z");
+      return reply([{ starting_at: "2026-12-04T01:00:00Z", results: [
+        { workspace_id: budget.scopeId, model: "claude-sonnet-5", output_tokens: 100_000 },
+        { workspace_id: "other", model: "claude-sonnet-5", output_tokens: 10_000_000 },
+      ] }]);
+    },
+  });
+  assert.equal(spend.spent, 1);
+  assert.equal(spend.spendPerDay, 1 / (21.25 / 24));
 });
 
 test("cost-report failures are specific, redacted, and leave previously saved spend intact", async () => {

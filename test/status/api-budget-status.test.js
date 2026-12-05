@@ -60,7 +60,8 @@ test("API budget money reports the provider limit warning and the enforcement st
 test("aim status refreshes Anthropic cost readings, shows the same budget in text and JSON, and caches safe facts", async (t) => {
   const homeDir = mkTempHome();
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
-  const client = new FakeRedisClient({ nowMs: NOW });
+  const nowMs = Date.parse("2026-12-05T00:00:00Z");
+  const client = new FakeRedisClient({ nowMs });
   const keyPrefix = "aimgr:api-budget-status";
   writeAimgrConfig({ homeDir, config: { redis: { url: "redis://fake:6379", keyPrefix } } });
   const connectRedisStoreImpl = () => connectRedisStore({ client, keyPrefix });
@@ -83,8 +84,9 @@ test("aim status refreshes Anthropic cost readings, shows the same budget in tex
         status: 200,
         json: async () => ({
           has_more: false,
-          data: [START_DATE, "2026-12-04"].map((date) => ({
-            starting_at: `${date}T00:00:00Z`,
+          data: [[START_DATE, "2026-12-04"], ["2026-12-04", "2026-12-05"]].map(([start, end]) => ({
+            starting_at: `${start}T00:00:00Z`,
+            ending_at: `${end}T00:00:00Z`,
             results: [
               { workspace_id: "wrkspc_ready", currency: "USD", amount: "625" },
               { workspace_id: "wrkspc_spent", currency: "USD", amount: "1250" },
@@ -126,7 +128,7 @@ test("aim status refreshes Anthropic cost readings, shows the same budget in tex
     label: "ready-budget", provider: ANTHROPIC_API_PROVIDER, target: "claude", status: "ready", operatorStatus: "ready",
     budget: 100, spent: 12.5, left: 87.5, currency: "USD", spendPerDay: 6.25, startDate: START_DATE,
     scopeType: "workspace", scopeId: "wrkspc_ready", providerLimit: 90, providerLimitWarning: true,
-    mayGoPast: false, keyHint: "***Ab12", readAt: new Date(NOW).toISOString(), readOn: ready.readOn,
+    mayGoPast: false, keyHint: "***Ab12", readAt: new Date(nowMs).toISOString(), readOn: ready.readOn,
     error: null, money: ready.money,
   });
   assert.ok(ready.readOn);

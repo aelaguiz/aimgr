@@ -40,10 +40,13 @@ async function fixture(t, { admin = true } = {}) {
       return { status: 0 };
     },
     keepHerdrPaneNameImpl: () => ({ stop() {} }),
-    fetchImpl: async () => {
+    fetchImpl: async (url) => {
+      assert.equal(new URL(url).pathname, "/v1/organizations/usage_report/messages");
       claims.fetches++;
       return { ok: true, async json() { return { has_more: false, data: [
-        { starting_at: "2026-12-04T00:00:00Z", results: [{ workspace_id: budget.scopeId, amount: claims.cents, currency: "USD" }] },
+        { starting_at: "2026-12-04T00:00:00Z", results: [
+          { workspace_id: budget.scopeId, model: "claude-opus-5-5", output_tokens: claims.cents * 500 },
+        ] },
       ] }; } };
     },
   };
