@@ -37,6 +37,7 @@ export function buildRedisKeys(keyPrefix) {
     accountNotes: () => `${prefix}accountNotes`,
     accountNote: ({ provider, label }) => `${prefix}accountNote:${provider}:${label}`,
     poolUsage: ({ pool, label }) => `${prefix}poolUsage:${pool}:${label}`,
+    apiConsoleBalance: () => `${prefix}api-console-balance:anthropic`,
     agyAccountLabels: () => `${prefix}agy:accountLabels`,
   };
 }
@@ -389,7 +390,7 @@ elseif action~='admin' then
     current.identity.keyFingerprint=value.keyFingerprint
     current.identity.keyHint=value.keyHint
   elseif action=='budget' then
-    current.budget.dollars=value
+    current.budget.dollars=value or cjson.null
   elseif action=='limit' then
     current.budget.providerLimit=value
     if value==cjson.null or value==nil then
@@ -457,7 +458,7 @@ export async function updateApiBudgetCredential(store, { provider, label, create
   if (!createdAt) throw new Error("Missing API key enrollment time.");
   switch (action) {
     case "rotate": value = apiKeyMaterial(value, provider); break;
-    case "budget": value = normalizeApiDollars(value); break;
+    case "budget": value = value === null ? null : normalizeApiDollars(value); break;
     case "limit": value = value === null ? null : normalizeApiDollars(value, "Provider limit"); break;
     case "may-go-past":
       if (typeof value !== "boolean") throw new Error("May go past budget must be on or off.");

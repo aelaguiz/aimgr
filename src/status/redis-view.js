@@ -27,6 +27,7 @@ import { getAnthropicCredentialView } from "../credentials/anthropic.js";
 import { decodeJwtPayload } from "../credentials/jwt.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
 import { readAnthropicBudgetSpend, readOpenAiBudgetSpend } from "../pool/budget-spend.js";
+import { projectConsoleBalance, readConsoleBalance } from "../pool/console-balance.js";
 import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney, resolveAccountMoney, resolveBudgetMoney } from "../pool/money.js";
 import { collectCodexUsageSnapshots, probeUsageSnapshotsByProvider } from "../pool/usage.js";
 import { loadLocalState } from "../state/local-state.js";
@@ -145,6 +146,7 @@ export function projectApiBudgetAccount(value, { spendReading = value?.budget?.s
       spent: reading.spent,
       currency: reading.currency,
       spendPerDay: reading.spendPerDay,
+      spentLast24h: provider === ANTHROPIC_API_PROVIDER ? reading.spentLast24h : null,
       readAt,
       readOn: safeToken(reading.readOn),
     } : null,
@@ -261,6 +263,7 @@ export function buildRedisDiagnosticCacheView(view) {
     nowMs: Number.isFinite(nowMs) ? nowMs : generatedAt ? Date.parse(generatedAt) : null,
     statePath: safeText(view?.statePath) ?? "redis:unavailable",
     accounts: (Array.isArray(view?.accounts) ? view.accounts : []).slice(0, 512).map(projectStatusAccount).filter(Boolean),
+    consoleBalance: projectConsoleBalance(view?.consoleBalance),
     codexCli: projectTarget(view?.codexCli, "codex"),
     claudeCli: projectTarget(view?.claudeCli, "claude"),
     redis: projectRedisSummary(view?.redis),
@@ -503,14 +506,15 @@ export async function buildRedisStatusView({
   // These pools hold this machine's own readings only (see buildStatusPool).
   // The whole pool is `aim cluster status --json`.
   const withPools = (view, claudeUsageStatus) => {
+    const { consoleBalance, ...statusView } = view;
     const tables = buildStatusAccountTables(view, { claudeUsageStatus, includeBlocked });
     const agy = parseAgyStatusReport(view.agy);
     const pools = {
       claude: tables.claude.pool,
       codex: tables.codex.pool,
-      // The spend reader can reuse a recent shared Redis reading. Its
-      // readOn identifies where the amount was collected.
-      apiKeys: buildApiBudgetPool(view.accounts, "this machine"),
+      // API key spend, including the last 24 hours, and Console credit can come from shared Redis readings.
+      // Each reading's readOn identifies the machine that took it.
+      apiKeys: buildApiBudgetPool(view.accounts, "this machine", consoleBalance),
       agy: {
         readings: "this machine",
         accountRows: agy?.connections.map(({ observation, ...connection }) => ({
@@ -518,7 +522,7 @@ export async function buildRedisStatusView({
         })) ?? [],
       },
     };
-    return { used: true, view: { ...view, pools }, claudeUsageStatus, tables };
+    return { used: true, view: { ...statusView, pools }, claudeUsageStatus, tables };
   };
   if (!redisConfig.url) {
     return withPools(
@@ -602,7 +606,10 @@ export async function buildRedisStatusView({
     }
 
     const cachedAccounts = readCachedRedisStatusView({ homeDir, cachePath }).view?.accounts;
-    const apiBudgetMetadata = await readApiBudgetMetadata(store).catch(() => null);
+    const [apiBudgetMetadata, consoleBalance] = await Promise.all([
+      readApiBudgetMetadata(store).catch(() => null),
+      readConsoleBalance(store).catch(() => null),
+    ]);
     const apiBudgetAccounts = await Promise.all((apiBudgetMetadata ?? []).map(async (record) => {
       const readSpend = record.provider === ANTHROPIC_API_PROVIDER ? readAnthropicBudgetSpend : readOpenAiBudgetSpend;
       try {
@@ -636,6 +643,7 @@ export async function buildRedisStatusView({
       nowMs,
       statePath: `redis:${snapshot.keyPrefix}`,
       accounts,
+      consoleBalance,
       accountNotes,
       agy,
       ...targets,

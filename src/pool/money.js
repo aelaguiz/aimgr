@@ -197,7 +197,7 @@ export function resolveBudgetMoney(record, { spendReading = record?.budget?.spen
   if (left > 0 && providerLimit > 0 && Math.abs(left - providerLimit) <= Number.EPSILON * dollars) {
     left = providerLimit;
   }
-  const state = left === null ? "unavailable" : left === 0 && !mayGoPast ? "budget_spent" : "ready";
+  const state = spent === null ? "unavailable" : left === 0 && !mayGoPast ? "budget_spent" : "ready";
   return {
     money: {
       kind: "api_budget",
@@ -208,6 +208,7 @@ export function resolveBudgetMoney(record, { spendReading = record?.budget?.spen
         left,
         currency: "USD",
         spendPerDay: amount(reading?.spendPerDay),
+        spentLast24h: amount(reading?.spentLast24h),
         startDate: configured?.startDate ?? null,
         providerLimit,
         providerLimitWarning: providerLimit !== null && left !== null && left < providerLimit,

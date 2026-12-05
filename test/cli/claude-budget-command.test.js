@@ -44,9 +44,10 @@ async function fixture(t, { admin = true } = {}) {
       assert.equal(new URL(url).pathname, "/v1/organizations/usage_report/messages");
       claims.fetches++;
       return { ok: true, async json() { return { has_more: false, data: [
-        { starting_at: "2026-12-04T00:00:00Z", results: [
-          { workspace_id: budget.scopeId, model: "claude-opus-5-5", output_tokens: claims.cents * 500 },
-        ] },
+        { starting_at: "2026-12-04T00:00:00Z", results: [{
+          workspace_id: budget.scopeId, model: "claude-opus-5", speed: "standard",
+          uncached_input_tokens: claims.cents * 2_000, cache_read_input_tokens: 0, output_tokens: 0,
+        }] },
       ] }; } };
     },
   };
@@ -90,6 +91,17 @@ test("missing spend refuses bound launch with the reason", async t => {
   await assert.rejects(runCli(f.argv([...runArgs, ...memberArgs]), f.deps), /Budget account "atlas" could not read spend.*aim keys admin anthropic/);
   assert.equal(f.claims.fetches, 0);
   assert.equal(f.claims.launches.length, 0);
+});
+
+test("a key with no budget starts through its pod without reading spend", async t => {
+  const f = await fixture(t, { admin: false });
+  await updateApiBudgetCredential(f.store, { ...account, createdAt: now, action: "budget", value: null });
+  await assert.rejects(runCli(f.argv(runArgs), f.deps), /starts only through its pod/);
+  assert.equal((await runCliWithExitCode(f.argv([...runArgs, ...memberArgs]), f.deps)).exitCode, 0);
+  assert.equal(f.claims.fetches, 0);
+  assert.equal(f.claims.launches.length, 1);
+  assert.equal(f.claims.launches[0].budgetApiKey, apiKey);
+  assert.ok(!fs.existsSync(f.log));
 });
 
 test("fresh spend overrides cached headroom and logs only the refusal figures", async t => {

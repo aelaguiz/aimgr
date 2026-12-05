@@ -403,7 +403,7 @@ export function formatStatusTable(rows) {
   ));
 }
 
-export function buildApiBudgetPool(accounts, readings) {
+export function buildApiBudgetPool(accounts, readings, consoleBalance) {
   const accountRows = accounts.filter(({ money }) => money?.kind === "api_budget").map((account) => {
     const { label, provider, scopeType, scopeId, keyHint, error, money } = account;
     const { dollars: budget, ...spend } = money.budget;
@@ -435,39 +435,50 @@ export function buildApiBudgetPool(accounts, readings) {
     ready: count("ready"),
     budgetSpent: count("budget_spent"),
     unavailable: count("unavailable"),
-    totalBudget: sum("budget"),
+    totalBudget: accountRows.length ? sum("budget") : null,
     totalSpent: sum("spent"),
-    totalLeft: sum("left"),
+    totalLeft: accountRows.length ? sum("left") : null,
     totalSpendPerDay: sum("spendPerDay"),
+    totalSpentLast24h: accountRows.length ? sum("spentLast24h") : null,
     accountRows,
+    console: consoleBalance ? { anthropic: consoleBalance } : {},
   };
 }
 
 const API_BUDGET_DOLLARS = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 export function renderApiBudgetStatusLines(pool, now) {
-  if (!pool?.accounts) return [];
+  const consoleBalance = pool?.console?.anthropic;
+  if (!pool?.accounts && !consoleBalance) return [];
   const usd = (amount) => Number.isFinite(amount) ? API_BUDGET_DOLLARS.format(amount) : "--";
+  const credit = consoleBalance
+    ? `${usd(consoleBalance.balance)} left, read ${formatDurationRough(Math.max(0, now - Date.parse(consoleBalance.readAt)))} ago on ${consoleBalance.readOn}`
+    : "unread";
+  const showProviderLimit = pool.accountRows.some((row) => Number.isFinite(row.providerLimit));
+  const showMayGoPast = pool.accountRows.some((row) => row.mayGoPast);
   return [
     `API KEYS (${pool.accounts})`,
-    ...formatStatusTable([
-      ["account", "provider", "budget", "spent", "left", "spend/day", "provider limit", "may go past", "state", "updated"],
+    `Anthropic credit (Console): ${credit}`,
+    ...(pool.accounts ? formatStatusTable([
+      ["account", "provider", "budget", "spent", "left", "spend/day", "last 24h",
+        ...(showProviderLimit ? ["provider limit"] : []), ...(showMayGoPast ? ["may go past"] : []), "state", "updated"],
       ...pool.accountRows.map((row) => {
         const readAt = parseExpiresAtToMs(row.readAt);
         return [
           row.label,
           row.provider === ANTHROPIC_API_PROVIDER ? "Anthropic" : "OpenAI",
-          usd(row.budget),
+          row.budget === null ? "none" : usd(row.budget),
           usd(row.spent),
           usd(row.left),
           usd(row.spendPerDay),
-          usd(row.providerLimit) + (row.providerLimitWarning ? " (above remaining budget)" : ""),
-          row.mayGoPast ? "yes" : "no",
+          usd(row.spentLast24h),
+          ...(showProviderLimit ? [usd(row.providerLimit) + (row.providerLimitWarning ? " (above remaining budget)" : "")] : []),
+          ...(showMayGoPast ? [row.mayGoPast ? "yes" : "no"] : []),
           row.operatorStatus,
           readAt === null ? "--" : `${formatDurationRough(Math.max(0, now - readAt))} ago`,
         ];
       }),
-    ]),
+    ]) : []),
   ];
 }
 

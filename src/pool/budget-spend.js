@@ -7,29 +7,14 @@ import {
 } from "../core/constants.js";
 import { readApiCredentialRecord, writeApiBudgetSpend } from "../coordination/redis-store.js";
 import { API_ADMIN_LABEL, normalizeApiBudget, normalizeApiKey } from "../providers/api-budget.js";
+import { ANTHROPIC_PRICES } from "./anthropic-prices.js";
 
 const SPEND_CACHE_MS = 5 * 60_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
 const ANTHROPIC_COST_REPORT_URL = "https://api.anthropic.com/v1/organizations/cost_report";
 const ANTHROPIC_USAGE_REPORT_URL = "https://api.anthropic.com/v1/organizations/usage_report/messages";
 const OPENAI_COST_REPORT_URL = "https://api.openai.com/v1/organization/costs";
-// USD per million tokens: input, output, 5-minute cache write, 1-hour cache write, cache read.
-const ANTHROPIC_RATES = {
-  "claude-fable-5-2": [10, 50, 12.5, 20, 0.25],
-  "claude-fable-5-1": [10, 50, 12.5, 20, 0.25],
-  "claude-mythos-5-1": [10, 50, 12.5, 20, 0.25],
-  "claude-fable-5": [10, 50, 12.5, 20, 1],
-  "claude-opus-5-5": [4, 20, 5, 8, 0.20],
-  "claude-opus-5": [5, 25, 6.25, 10, 0.50],
-  "claude-opus-4-8": [5, 25, 6.25, 10, 0.50],
-  "claude-opus-4-7": [5, 25, 6.25, 10, 0.50],
-  "claude-opus-4-6": [5, 25, 6.25, 10, 0.50],
-  "claude-sonnet-5-5": [2, 10, 2.50, 4, 0.20],
-  "claude-sonnet-5": [2, 10, 2.50, 4, 0.20],
-  "claude-sonnet-4-6": [3, 15, 3.75, 6, 0.30],
-  "claude-haiku-5-5": [0.10, 0.50, 0.125, 0.20, 0.01],
-  "claude-haiku-4-5": [1, 5, 1.25, 2, 0.10],
-};
-const ANTHROPIC_MODELS = Object.keys(ANTHROPIC_RATES).sort((a, b) => b.length - a.length);
 
 async function readCostPage(url, headers, report, fetchImpl) {
   let response;
@@ -73,37 +58,40 @@ async function* readCostBuckets(url, headers, report, fetchImpl) {
   }
 }
 
-function summarizeCostBuckets(dailyTotals, unitsPerDollar = 1, { startMs, nowMs } = {}) {
+function summarizeCostBuckets(dailyTotals, unitsPerDollar = 1) {
   const daily = [...dailyTotals.keys()].sort().map(date => ({ date, spent: dailyTotals.get(date) / unitsPerDollar }));
   const spent = [...dailyTotals.values()].reduce((sum, amount) => sum + amount, 0) / unitsPerDollar;
-  let days = daily.length;
-  if (Number.isFinite(startMs) && Number.isFinite(nowMs) && nowMs > startMs) {
-    const elapsedDays = Math.max(1 / 24, (nowMs - startMs) / 86_400_000);
-    const today = new Date(nowMs).toISOString().slice(0, 10);
-    days = dailyTotals.has(today) ? elapsedDays : Math.min(days, elapsedDays);
-  }
-  return { daily, spent, spendPerDay: days ? spent / days : 0 };
+  return { daily, spent, spendPerDay: daily.length ? spent / daily.length : 0 };
 }
 
-async function readWorkspaceCosts({ budget, adminKey, fetchImpl, nowMs = Date.now() }) {
-  const startMs = Date.parse(`${budget.startDate}T00:00:00Z`);
-  const now = new Date(nowMs);
-  const todayUtcStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+function priceAnthropicUsage(result) {
+  const { model, speed, cache_creation, server_tool_use } = result;
+  if (!Object.hasOwn(ANTHROPIC_PRICES, model) || (speed !== "standard" && speed !== null)) {
+    throw new Error(`Anthropic's usage report has usage on ${model} (${speed}), which AI Manager has no price for.`);
+  }
+  const [input, output, read, write5m, write1h] = ANTHROPIC_PRICES[model];
+  const tokenCost = result.uncached_input_tokens * input
+    + result.output_tokens * output
+    + result.cache_read_input_tokens * read
+    + (cache_creation?.ephemeral_5m_input_tokens ?? 0) * write5m
+    + (cache_creation?.ephemeral_1h_input_tokens ?? 0) * write1h;
+  return tokenCost / 1_000_000 + (server_tool_use?.web_search_requests ?? 0) * 0.01;
+}
+
+async function readWorkspaceCosts({ budget, adminKey, fetchImpl, nowMs }) {
+  const start = Date.parse(budget.startDate);
+  const today = Date.parse(new Date(nowMs).toISOString().slice(0, 10));
   const dailyCents = new Map();
   const headers = { "x-api-key": adminKey, "anthropic-version": "2023-06-01" };
-  let settledUntilMs = startMs;
-  if (startMs < todayUtcStartMs) {
+  if (start < today) {
     const url = new URL(ANTHROPIC_COST_REPORT_URL);
     url.searchParams.set("starting_at", `${budget.startDate}T00:00:00Z`);
-    url.searchParams.set("ending_at", new Date(todayUtcStartMs).toISOString());
     url.searchParams.set("bucket_width", "1d");
     url.searchParams.set("group_by[]", "workspace_id");
     for await (const bucket of readCostBuckets(url, headers, "Anthropic's cost report", fetchImpl)) {
-      const endingMs = Date.parse(bucket?.ending_at);
-      if (!Number.isFinite(Date.parse(bucket?.starting_at)) || !Number.isFinite(endingMs) || !Array.isArray(bucket.results)) {
+      if (!Number.isFinite(Date.parse(bucket?.starting_at)) || !Array.isArray(bucket.results)) {
         throw new Error("Anthropic's cost report returned an invalid daily bucket.");
       }
-      settledUntilMs = Math.max(settledUntilMs, endingMs);
       const date = new Date(bucket.starting_at).toISOString().slice(0, 10);
       let cents = dailyCents.get(date) ?? 0;
       for (const result of bucket.results) {
@@ -119,36 +107,41 @@ async function readWorkspaceCosts({ budget, adminKey, fetchImpl, nowMs = Date.no
       dailyCents.set(date, cents);
     }
   }
-  if (settledUntilMs < nowMs) {
-    const usageUrl = new URL(ANTHROPIC_USAGE_REPORT_URL);
-    usageUrl.searchParams.set("starting_at", new Date(settledUntilMs).toISOString());
-    usageUrl.searchParams.set("ending_at", new Date(Math.ceil(nowMs / 3_600_000) * 3_600_000).toISOString());
-    usageUrl.searchParams.set("bucket_width", "1h");
-    usageUrl.searchParams.append("group_by[]", "workspace_id");
-    usageUrl.searchParams.append("group_by[]", "model");
-    for await (const bucket of readCostBuckets(usageUrl, headers, "Anthropic's usage report", fetchImpl)) {
-      if (!Number.isFinite(Date.parse(bucket?.starting_at)) || !Array.isArray(bucket.results)) {
-        throw new Error("Anthropic's usage report returned an invalid hourly bucket.");
-      }
-      const date = new Date(bucket.starting_at).toISOString().slice(0, 10);
-      let cents = dailyCents.get(date) ?? 0;
-      for (const result of bucket.results) {
-        if (result?.workspace_id !== budget.scopeId) continue;
-        const model = ANTHROPIC_MODELS.find(name => result.model === name || result.model?.startsWith(`${name}-`));
-        if (!model) throw new Error("Anthropic's usage report returned an unknown model.");
-        const tokens = [result.uncached_input_tokens, result.output_tokens,
-          result.cache_creation?.ephemeral_5m_input_tokens, result.cache_creation?.ephemeral_1h_input_tokens,
-          result.cache_read_input_tokens].map(value => value ?? 0);
-        if (tokens.some(value => !Number.isFinite(value) || value < 0)) {
-          throw new Error("Anthropic's usage report returned an invalid token count.");
-        }
-        const usd = tokens.reduce((sum, value, i) => sum + value * ANTHROPIC_RATES[model][i], 0) / 1_000_000;
-        cents += usd * 100;
-      }
-      dailyCents.set(date, cents);
+
+  const last24hStart = Math.floor((nowMs - DAY_MS) / HOUR_MS) * HOUR_MS;
+  let usageStart = last24hStart;
+  const uncovered = new Set();
+  for (let day = start; day <= today; day += DAY_MS) {
+    const date = new Date(day).toISOString().slice(0, 10);
+    if (dailyCents.has(date)) continue;
+    uncovered.add(date);
+    dailyCents.set(date, 0);
+    usageStart = Math.min(usageStart, day);
+  }
+
+  const usageUrl = new URL(ANTHROPIC_USAGE_REPORT_URL);
+  usageUrl.searchParams.set("starting_at", `${new Date(usageStart).toISOString().slice(0, 19)}Z`);
+  usageUrl.searchParams.set("bucket_width", "1h");
+  for (const group of ["workspace_id", "model", "speed"]) usageUrl.searchParams.append("group_by[]", group);
+  usageUrl.searchParams.set("limit", "168");
+  let spentLast24h = 0;
+  for await (const bucket of readCostBuckets(usageUrl, headers, "Anthropic's usage report", fetchImpl)) {
+    const hour = Date.parse(bucket?.starting_at);
+    if (!Number.isFinite(hour) || !Array.isArray(bucket.results)) {
+      throw new Error("Anthropic's usage report returned an invalid hourly bucket.");
+    }
+    const date = new Date(hour).toISOString().slice(0, 10);
+    const needsDailyCost = uncovered.has(date);
+    const inLast24h = hour >= last24hStart;
+    if (!needsDailyCost && !inLast24h) continue;
+    for (const result of bucket.results) {
+      if (result?.workspace_id !== budget.scopeId) continue;
+      const dollars = priceAnthropicUsage(result);
+      if (needsDailyCost) dailyCents.set(date, dailyCents.get(date) + dollars * 100);
+      if (inLast24h) spentLast24h += dollars;
     }
   }
-  return summarizeCostBuckets(dailyCents, 100, { startMs, nowMs });
+  return { ...summarizeCostBuckets(dailyCents, 100), spentLast24h };
 }
 
 async function readProjectCosts({ budget, adminKey, fetchImpl }) {

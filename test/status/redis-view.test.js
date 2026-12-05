@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { connectRedisStore, importCredentialsSnapshot } from "../../src/coordination/redis-store.js";
+import { connectRedisStore, createApiCredential, importCredentialsSnapshot, writeApiBudgetSpend } from "../../src/coordination/redis-store.js";
 import { acquireRedisCredentialLease } from "../../src/coordination/redis-credential-lease.js";
 import { writeAimgrConfig } from "../../src/config/aimgr-config.js";
-import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../../src/core/constants.js";
+import { ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../../src/core/constants.js";
 import { resolveAimgrRedisCachePath } from "../../src/io/paths.js";
 import { writeLocalState } from "../../src/state/local-state.js";
 import {
@@ -215,10 +215,56 @@ test("status JSON and text share pool capacity, counts, account details, and pac
     codex: { ...codex, pace: null },
     apiKeys: {
       unit: "USD", readings: "this machine", accounts: 0, ready: 0, budgetSpent: 0, unavailable: 0,
-      totalBudget: 0, totalSpent: 0, totalLeft: 0, totalSpendPerDay: 0, accountRows: [],
+      totalBudget: null, totalSpent: 0, totalLeft: null, totalSpendPerDay: 0, totalSpentLast24h: null, accountRows: [], console: {},
     },
     agy: { readings: "this machine", accountRows: [] },
   });
+});
+
+test("status shows shared Console credit above spend for a key with no budget", async (t) => {
+  const home = mkTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const keyPrefix = "aimgr:console-status";
+  const nowMs = Date.parse("2026-12-05T12:44:00Z");
+  const client = new FakeRedisClient({ nowMs });
+  const store = await connectRedisStore({ client, keyPrefix });
+  writeAimgrConfig({ homeDir: home, config: { redis: { url: "redis://fake:6379", keyPrefix } } });
+  const reading = {
+    provider: "anthropic", organizationId: "00000000-0000-4000-8000-000000000001",
+    organizationName: "Fun Country", balance: 10144.54, currency: "USD", grants: [],
+    readAt: "2026-12-05T12:40:00.000Z", readOn: "Amir-M5",
+  };
+  await client.set(store.keys.apiConsoleBalance(), JSON.stringify({ ...reading, rawPage: "PRIVATE_PAGE" }));
+  const budget = { dollars: null, scopeType: "workspace", scopeId: "wrkspc_team", startDate: "2026-12-05" };
+  const account = { provider: ANTHROPIC_API_PROVIDER, label: "team-credit" };
+  await createApiCredential(store, { ...account, budget,
+    apiKey: "sk-ant-api03-synthetic-credit-key", observedAt: reading.readAt });
+  await writeApiBudgetSpend(store, {
+    ...account, budget, createdAt: reading.readAt,
+    spend: { spent: 24, currency: "USD", daily: [{ date: budget.startDate, spent: 24 }], spendPerDay: 24, spentLast24h: 24,
+      readAt: reading.readAt, readOn: "mini-3" },
+  });
+  const deps = { connectRedisStoreImpl: async () => store, nowImpl: () => nowMs,
+    fetchImpl: async () => assert.fail("the stored spend reading is current") };
+  const args = ["status", "--home", home];
+  const { apiKeys } = JSON.parse(await runCli([...args, "--json"], deps)).pools;
+  assert.deepEqual(apiKeys.console, { anthropic: reading });
+  assert.equal(apiKeys.totalBudget, null);
+  assert.equal(apiKeys.totalLeft, null);
+  assert.equal(apiKeys.totalSpent, 24);
+  assert.equal(apiKeys.totalSpentLast24h, 24);
+  assert.equal(apiKeys.ready, 1);
+  assert.equal(apiKeys.accountRows[0].budget, null);
+  assert.equal(apiKeys.accountRows[0].left, null);
+  const text = await runCli(args, deps);
+  assert.match(text, /API KEYS \(1\)\nAnthropic credit \(Console\): \$10,144\.54 left, read 4m ago on Amir-M5/);
+  assert.match(text, /team-credit\s+Anthropic\s+none\s+\$24\.00\s+--\s+\$24\.00\s+\$24\.00\s+ready/);
+  assert.doesNotMatch(text, /provider limit|may go past|PRIVATE_PAGE/);
+  const cached = JSON.parse(await runCli([...args, "--json"], { ...deps,
+    connectRedisStoreImpl: async () => { throw new Error("Redis unavailable"); },
+  }));
+  assert.equal(cached.redis.status, "cache");
+  assert.deepEqual(cached.pools.apiKeys.console, { anthropic: reading });
 });
 
 test("Redis status view uses local Codex credentials, writes redacted cache, and has no session matrix", async () => {

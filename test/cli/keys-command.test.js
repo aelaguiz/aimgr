@@ -15,6 +15,7 @@ import {
 import { ANTHROPIC_API_PROVIDER, OPENAI_API_PROVIDER } from "../../src/core/constants.js";
 import { runCli } from "../helpers/cli-runner.js";
 import { mkTempHome, writeJson } from "../helpers/files.js";
+import { FakeRedisClient } from "../helpers/fake-redis.js";
 import { assertNoRedisSecrets, recordingRedisServer } from "../helpers/recording-redis-server.js";
 
 const ANTHROPIC_KEY = "sk-ant-api03-fake-inference-7812";
@@ -232,4 +233,31 @@ test("keys limit <label> none clears providerLimit and providerLimitCheckedAt to
   rec = await readApiCredentialRecord(store, { provider: ANTHROPIC_API_PROVIDER, label: "clr_lim" });
   assert.equal(rec.budget.providerLimit, null);
   assert.equal(rec.budget.providerLimitCheckedAt, null);
+});
+
+test("keys add defaults to no budget and keys budget none clears a set budget", async (t) => {
+  const home = mkTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const client = new FakeRedisClient();
+  const keyPrefix = "aimgr:test:optional-budget";
+  writeAimgrConfig({ homeDir: home, config: { redis: { url: "redis://fake:6379", keyPrefix } } });
+  const store = await connectRedisStore({ client, keyPrefix });
+  const run = (args, key) => runCli(["keys", ...args, "--home", home], {
+    connectRedisStoreImpl: async () => store,
+    nowImpl: () => Date.parse(NOW),
+    stdin: Readable.from(key ? [key] : []),
+  });
+  const account = () => readApiCredentialRecord(store, { provider: ANTHROPIC_API_PROVIDER, label: "credits" });
+  await run(["add", "anthropic", "credits", "--workspace", "ws_123"], ANTHROPIC_KEY);
+  assert.equal((await account()).budget.dollars, null);
+  assert.match(await run(["list"]), /credits.*spend unread, no budget since 2026-12-04/);
+
+  await run(["budget", "credits", "0"]);
+  assert.equal((await account()).budget.dollars, 0);
+  assert.match(await run(["list"]), /\$0\.00 budget/);
+  await run(["budget", "credits", "none"]);
+  const cleared = await account();
+  assert.equal(cleared.budget.dollars, null);
+  assert.equal(cleared.budget.scopeId, "ws_123");
+  assert.equal(JSON.parse(await run(["list", "--json"])).accounts[0].budget.dollars, null);
 });

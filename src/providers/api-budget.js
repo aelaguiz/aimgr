@@ -89,6 +89,9 @@ export function normalizeApiBudgetSpend(spend) {
       spent: normalizeApiDollars(entry?.spent, "Daily spend"),
     })),
     spendPerDay: normalizeApiDollars(spend.spendPerDay, "Spend per day"),
+    ...(spend.spentLast24h === undefined ? {} : {
+      spentLast24h: normalizeApiDollars(spend.spentLast24h, "Spend over the last 24 hours"),
+    }),
   };
 }
 
@@ -98,7 +101,7 @@ export function normalizeApiBudget(budget, { now = new Date() } = {}) {
   if (scopeType !== "workspace" && scopeType !== "project") throw new Error("API budget scope must be a workspace or project.");
   if (typeof mayGoPast !== "boolean") throw new Error("May go past budget must be on or off.");
   return {
-    dollars: normalizeApiDollars(budget.dollars),
+    dollars: budget.dollars === null ? null : normalizeApiDollars(budget.dollars),
     currency: normalizeCurrency(budget.currency),
     startDate: normalizeApiDate(budget.startDate ?? new Date(now).toISOString().slice(0, 10), "Budget start date"),
     scopeType,

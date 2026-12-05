@@ -58,18 +58,36 @@ Rules that are not obvious from the code:
 4. `ps` hides Prime argv; roles come from `~/.prime/supervisor-owners` and `~/.prime/agent/daemon-workers`.
 5. Do not resume Amir's sessions unless asked; when asked, one at a time, by exact id, in the pane's own cwd.
 
-## One machine's status is not the pool
+## Status shows what is really there
 
-`aim status` and `aim claude status` report the machine they run on: its logins
+Amir and the agents that pick accounts act on a status number without checking
+it. So a number in `aim status`, `aim cluster status` or psbrain's `machines top`
+has to be what the provider actually reports. It also says where and when it
+was read. When the real figure can't be read, the number shows as unread, with
+how old the last reading is. Two kinds of number have looked true while being
+far off:
+
+**Our own setting shown as the money.** On December 4, 2026, Amir called Fun
+Country's Anthropic grant "my $50k credits", and an agent stored $50,000 as the
+API key's AI Manager budget. `machines top` then showed "$50,000, 100% left"
+while the Anthropic Console held about $10,500. Overnight the chief of staff
+spent about $361, and status showed $0, because Anthropic's daily cost report
+leaves out the UTC day still in progress (Amir, December 5: "From first
+principles what I'm looking at doesn't have any resemblance to what I'm seeing
+in machines top"). A number said in passing is a rough feel. A budget or limit
+holds only a figure Amir set himself, and a key without one runs until the
+provider's credit runs out. A money row shows the provider's balance and real
+spend, today included. When two screens disagree about the same money, the
+disagreement is the bug; don't explain it away as lag.
+
+**One machine's readings shown as the pool.** `aim status` and `aim claude status` report the machine they run on: its logins
 and the usage readings it took itself. A machine can read an account's usage only
 while its login for that account is current, and logins lapse on a machine that
 does not use them, so its pool can be far from the truth with nothing looking
 broken. On November 25, 2026 `machines top` in psbrain was built on
 `aim status --json` from the M5, where 41 Claude logins had lapsed: it showed
 51.0 Max 20x weeks with half left while every machine together had 60.0 with a
-fifth left, and Amir read "plenty of space" off it.
-
-So anything that shows, reports or decides on how much of the pool is left reads
+fifth left, and Amir read "plenty of space" off it. So anything that shows, reports or decides on how much of the pool is left reads
 `aim cluster status` (`--json` from code), which keeps each account's freshest
 reading from any machine. Each pool in the JSON carries `readings`:
 `"this machine"` or `"every machine"`. When you add a status surface or a field
