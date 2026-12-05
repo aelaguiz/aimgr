@@ -31,7 +31,10 @@ async function readCostPage(url, headers, report, fetchImpl) {
   if (!response?.ok) {
     const status = response?.status;
     if (Number.isInteger(status) && status >= 100 && status <= 599) {
-      throw new Error(`${report} returned HTTP ${status}.`);
+      const error = new Error(`${report} returned HTTP ${status}.`);
+      const retryAfter = Number(response.headers?.get?.("retry-after"));
+      if (status === 429 && Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfterMs = retryAfter * 1000;
+      throw error;
     }
     throw new Error(`${report} returned an invalid response.`);
   }
@@ -178,10 +181,36 @@ async function readBudgetSpend(store, record, budget, { adminProvider, missingAd
   const age = nowMs - Date.parse(budget.spend?.readAt);
   if (!fresh && age >= 0 && age < SPEND_CACHE_MS) return budget.spend;
 
-  const admin = await readApiCredentialRecord(store, { provider: adminProvider, label: API_ADMIN_LABEL });
-  if (!admin?.credential?.apiKey) throw new Error(missingAdminMessage);
-  const adminKey = normalizeApiKey(admin.credential.apiKey, adminProvider);
-  const costs = await readCosts({ budget, adminKey, fetchImpl, nowMs });
+  // One machine reads the provider per five-minute window, and a rate limit holds every machine off until its retry
+  // time. Anthropic allows the admin key 90 report requests an hour; on December 5, 2026 twelve Macs retrying on
+  // every status call after one 429 kept it spent, and the key showed no spend at all. The rest keep the last reading.
+  const { provider, label } = record;
+  const holdKey = store.keys.apiSpendHold({ provider, label });
+  if (!fresh) {
+    const heldUntil = Date.parse(await store.client.get(holdKey));
+    const window = Math.floor(nowMs / SPEND_CACHE_MS);
+    const claimed = !(heldUntil > nowMs) && await store.client.set(
+      store.keys.apiSpendRead({ provider, label, window }), new Date(nowMs).toISOString(),
+      { condition: "NX", expiration: { type: "PX", value: 2 * SPEND_CACHE_MS } });
+    if (!claimed) {
+      if (budget.spend) return budget.spend;
+      throw new Error("Spend is being read on another machine, or the provider asked to wait.");
+    }
+  }
+  let costs;
+  try {
+    const admin = await readApiCredentialRecord(store, { provider: adminProvider, label: API_ADMIN_LABEL });
+    if (!admin?.credential?.apiKey) throw new Error(missingAdminMessage);
+    const adminKey = normalizeApiKey(admin.credential.apiKey, adminProvider);
+    costs = await readCosts({ budget, adminKey, fetchImpl, nowMs });
+  } catch (error) {
+    if (error.retryAfterMs) {
+      await store.client.set(holdKey, new Date(nowMs + error.retryAfterMs).toISOString(),
+        { expiration: { type: "PX", value: error.retryAfterMs } });
+    }
+    if (!fresh && budget.spend) return budget.spend;
+    throw error;
+  }
   const spend = { ...costs, currency: "USD", readAt: new Date(nowMs).toISOString(), readOn: hostname };
   const outcome = await writeApiBudgetSpend(store, {
     provider: record.provider, label: record.label, createdAt: record.createdAt, budget, spend,

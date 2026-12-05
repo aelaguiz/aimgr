@@ -177,12 +177,8 @@ test("aim status refreshes Anthropic cost readings, shows the same budget in tex
   assert.doesNotMatch(failedJson, /statusPrivate/);
   const failedPool = JSON.parse(failedJson).pools.apiKeys;
   assert.equal(requests, 6, "a reading exactly five minutes old is refreshed");
-  assert.equal(failedPool.unavailable, 3);
-  assert.equal(failedPool.totalBudget, 175);
-  assert.equal(failedPool.totalSpent, null);
-  assert.equal(failedPool.totalLeft, null);
-  assert.equal(failedPool.totalSpentLast24h, null);
-  assert.equal(failedPool.accountRows.find(({ label }) => label === "ready-budget").error, "spend_unavailable");
+  // A failed refresh keeps the last reading, whose readAt says how old it is, instead of blanking the money.
+  assert.deepEqual(failedPool, apiKeys);
 });
 
 function remoteAccount({ label = "team-budget", provider = ANTHROPIC_API_PROVIDER, reading, mayGoPast = false } = {}) {
@@ -277,9 +273,7 @@ test("OpenAI cost readings are live in local status and shared with cluster stat
   const expired = await readStatus("status", "--json");
   const expiredPool = JSON.parse(expired).pools.apiKeys;
   assert.equal(requests, 2);
-  assert.equal(expiredPool.unavailable, 1);
-  assert.equal(expiredPool.totalSpent, null);
-  assert.equal(expiredPool.accountRows[0].error, "openai_spend_unavailable");
+  assert.deepEqual(expiredPool, { ...cluster, readings: "this machine" }, "a failed refresh keeps the last reading");
   assert.doesNotMatch(expired, /statusPrivate/);
 });
 

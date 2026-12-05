@@ -127,12 +127,12 @@ test("an account starting today uses only the hourly usage report", async () => 
 
 test("unknown models and fast-mode usage fail without recording a partial spend reading", async () => {
   const { store, record } = await fixture();
-  for (const [overrides, unpriced] of [
-    [{ model: "claude-unknown" }, "claude-unknown (standard)"],
-    [{ speed: "fast" }, "claude-fable-5-2 (fast)"],
+  for (const [overrides, unpriced, nowMs] of [
+    [{ model: "claude-unknown" }, "claude-unknown (standard)", now],
+    [{ speed: "fast" }, "claude-fable-5-2 (fast)", now + 300_000],
   ]) {
     await assert.rejects(readAnthropicBudgetSpend(store, await record(), {
-      ...fresh,
+      ...fresh, nowMs,
       fetchImpl: async (url) => isUsageReport(url) ? reply([bucket(4, usage(overrides))]) : reply([bucket(1, cost(100))]),
     }), { message: `Anthropic's usage report has usage on ${unpriced}, which AI Manager has no price for.` });
     assert.equal((await record()).budget.spend, null);
@@ -155,6 +155,44 @@ test("Redis spend is shared for five minutes and fresh reads always call Anthrop
   assert.equal(reads, 3);
 });
 
+test("one machine reads a key's spend per five minutes and the others keep the last reading", async () => {
+  const { store, record } = await fixture();
+  let reads = 0;
+  const fetchImpl = async (url) => isUsageReport(url) ? reply([]) : reply([bucket(1, cost(++reads * 100))]);
+  const first = await readAnthropicBudgetSpend(store, await record(), { ...fresh, fetchImpl });
+  const stale = await record();
+  const [a, b] = await Promise.all([
+    readAnthropicBudgetSpend(store, stale, { ...fresh, nowMs: now + 300_000, fetchImpl, hostname: "mini-2" }),
+    readAnthropicBudgetSpend(store, stale, { ...fresh, nowMs: now + 300_000, fetchImpl, hostname: "mini-3" }),
+  ]);
+  assert.equal(reads, 2, "only one of the two machines asked Anthropic");
+  assert.deepEqual([a.spent, b.spent].sort(), [first.spent, 2].sort());
+});
+
+test("a rate limit holds every machine off until Anthropic's retry time and keeps the last reading", async () => {
+  const { store, record } = await fixture();
+  const first = await readAnthropicBudgetSpend(store, await record(), {
+    ...fresh, fetchImpl: async (url) => isUsageReport(url) ? reply([]) : reply([bucket(1, cost(100))]),
+  });
+  let calls = 0;
+  const limited = async () => {
+    calls++;
+    return { ok: false, status: 429, headers: new Headers({ "retry-after": "1475" }) };
+  };
+  const kept = await readAnthropicBudgetSpend(store, await record(), { ...fresh, nowMs: now + 300_000, fetchImpl: limited });
+  assert.deepEqual(kept, first);
+  assert.equal(calls, 1);
+  for (const nowMs of [now + 600_000, now + 300_000 + 1_474_000]) {
+    assert.deepEqual(await readAnthropicBudgetSpend(store, await record(), { ...fresh, nowMs, fetchImpl: limited }), first);
+  }
+  assert.equal(calls, 1, "nobody asked again before the retry time");
+  const after = await readAnthropicBudgetSpend(store, await record(), {
+    ...fresh, nowMs: now + 300_000 + 1_500_000,
+    fetchImpl: async (url) => isUsageReport(url) ? reply([]) : reply([bucket(1, cost(400))]),
+  });
+  assert.equal(after.spent, 4);
+});
+
 test("stale fetch completion preserves the newest reading and concurrent budget changes", async () => {
   const { store, record } = await fixture();
   const before = await record();
@@ -162,7 +200,7 @@ test("stale fetch completion preserves the newest reading and concurrent budget 
     ...fresh,
     async fetchImpl(url) {
       if (isUsageReport(url)) return reply([]);
-      await readAnthropicBudgetSpend(store, before, { ...fresh, nowMs: now + 1_000,
+      await readAnthropicBudgetSpend(store, before, { ...fresh, nowMs: now + 1_000, fresh: true,
         fetchImpl: async (nextUrl) => isUsageReport(nextUrl) ? reply([]) : reply([bucket(1, cost(700))]) });
       await updateApiBudgetCredential(store, { ...account, createdAt: before.createdAt, action: "budget", value: 400 });
       return reply([bucket(1, cost(500))]);
