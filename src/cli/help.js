@@ -59,6 +59,7 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "  aim claude run (opus|fable|sonnet) [--resume]  # launch on the account with the most usage left per session; sessions on one machine share accounts",
     "  aim claude run <label> (opus|fable|sonnet) [--resume]  # common one-line managed Claude launch presets",
     "  aim claude run <label> [-- <claude args...>]  # launch Claude using this machine’s independently authorized login",
+    "  aim claude run <label> --no-mcp [-- <claude args...>]  # launch Claude without managed MCP overlays (keeps Bash/Read/tools)",
     "  aim claude run <api-key-label> --member <pod>/<member> [-- <claude args...>]  # launch a bound Anthropic API key and enforce its budget if set",
     "  aim claude inventory [--json]  # Claude local login and shared account coverage; zero provider requests",
     "  aim claude memory  # show the memory store every managed Claude account shares; moves in anything saved in one account's own folder",

@@ -45,7 +45,7 @@ function expandClaudeRunPreset(argv) {
   }
   let cursor = 2;
   let hasMember = false;
-  while (cursor < argv.length && ["--model-only", "--member"].includes(argv[cursor])) {
+  while (cursor < argv.length && ["--model-only", "--no-mcp", "--member"].includes(argv[cursor])) {
     const memberFlag = argv[cursor] === "--member";
     hasMember ||= memberFlag;
     cursor += memberFlag ? 2 : 1;
@@ -64,7 +64,7 @@ function expandClaudeRunPreset(argv) {
   const tail = argv.slice(tailIndex);
   const trailingAimFlags = [];
   let passthroughStart = 0;
-  while (passthroughStart < tail.length && ["--model-only", "--member"].includes(tail[passthroughStart])) {
+  while (passthroughStart < tail.length && ["--model-only", "--no-mcp", "--member"].includes(tail[passthroughStart])) {
     const count = tail[passthroughStart] === "--member" && tail[passthroughStart + 1] !== "--" ? 2 : 1;
     trailingAimFlags.push(...tail.slice(passthroughStart, passthroughStart + count));
     passthroughStart += count;
@@ -154,6 +154,7 @@ export function parseArgs(argv) {
     codexResumeFreshDropCompaction: false,
     codexResumeFreshMaxCopyMb: undefined,
     modelOnly: false,
+    noMcp: false,
     afterDoubleDash: [],
   };
   const positional = [];
@@ -344,6 +345,13 @@ export function parseArgs(argv) {
         throw new Error("Unknown option: --model-only is only valid for `aim claude run`, `aim codex run`, or `aim agy run`.");
       }
       opts.modelOnly = true;
+      continue;
+    }
+    if (arg === "--no-mcp") {
+      if (argv[0] !== "claude" || argv[1] !== "run") {
+        throw new Error("Unknown option: --no-mcp is only valid for `aim claude run`.");
+      }
+      opts.noMcp = true;
       continue;
     }
     if (arg === "--port" || arg === "--bind") {

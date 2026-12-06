@@ -649,8 +649,14 @@ function hasExplicitFigmaServer({ preparedLaunch, cwd, parsed }) {
   return false;
 }
 
-function prepareManagedClaudeFigmaMcp({ preparedLaunch, args, cwd, egressProfile }) {
-  if (egressProfile || preparedLaunch.loginStaging) return null;
+function shouldInjectManagedMcp(args, { noMcp = false } = {}) {
+  if (noMcp) return false;
+  const parsed = inspectClaudeArguments(args);
+  return !parsed.selectedCommand && !parsed.options.includes("--strict-mcp-config");
+}
+
+function prepareManagedClaudeFigmaMcp({ preparedLaunch, args, cwd, egressProfile, noMcp = false }) {
+  if (noMcp || egressProfile || preparedLaunch.loginStaging) return null;
   const parsed = inspectClaudeArguments(args);
   if (parsed.selectedCommand || parsed.options.includes("--strict-mcp-config")) return null;
   return optionalCustomization("Figma MCP", () => {
@@ -670,18 +676,25 @@ function prepareManagedClaudeFigmaMcp({ preparedLaunch, args, cwd, egressProfile
   }, null, console.warn);
 }
 
-function buildClaudeArgs(preparedLaunch, args, figmaMcpConfigPath = null) {
+export function buildClaudeArgs(preparedLaunch, args, figmaMcpConfigPath = null, { noMcp = false } = {}) {
+  const passthrough = Array.isArray(args) ? args : [];
+  const injectMcp = shouldInjectManagedMcp(passthrough, { noMcp });
+  const parsed = noMcp ? inspectClaudeArguments(passthrough) : null;
+  const strictEmptyMcp = noMcp && !parsed.options.includes("--strict-mcp-config")
+    ? ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+    : [];
   return [
     ...(preparedLaunch.userHooksPath
       ? ["--settings", preparedLaunch.userHooksPath]
       : []),
-    ...(preparedLaunch.userMcpConfigPath
+    ...(injectMcp && preparedLaunch.userMcpConfigPath
       ? ["--mcp-config", preparedLaunch.userMcpConfigPath]
       : []),
-    ...(figmaMcpConfigPath ? [`--mcp-config=${figmaMcpConfigPath}`] : []),
+    ...(injectMcp && figmaMcpConfigPath ? [`--mcp-config=${figmaMcpConfigPath}`] : []),
+    ...strictEmptyMcp,
     ...(preparedLaunch.userPluginDirs ?? [])
       .flatMap((pluginDir) => ["--plugin-dir", pluginDir]),
-    ...(Array.isArray(args) ? args : []),
+    ...passthrough,
   ];
 }
 
@@ -954,6 +967,7 @@ export async function runClaudeCli({
   budgetApiKey,
   requiredHooks = {},
   modelOnly = false,
+  noMcp = false,
   prepareClaudeCliLaunchImpl = prepareClaudeCliLaunch,
   spawnImpl = spawn,
 } = {}) {
@@ -993,12 +1007,12 @@ export async function runClaudeCli({
   // Preserve IPC/TTY descriptors: routing must not remove pause/resume or tools.
   // Regressions: claude-native-background.test.js and native-pty-fixture.js.
   const containedEnv = buildContainedLaunchEnvironment({ preparedLaunch: prepared, env });
-  const figmaMcpConfigPath = modelOnly
+  const figmaMcpConfigPath = modelOnly || noMcp
     ? null
-    : prepareManagedClaudeFigmaMcp({ preparedLaunch: prepared, args, cwd: resolvedCwd, egressProfile });
+    : prepareManagedClaudeFigmaMcp({ preparedLaunch: prepared, args, cwd: resolvedCwd, egressProfile, noMcp });
   const launchArgs = modelOnly
     ? (Array.isArray(args) ? args : [])
-    : buildClaudeArgs(prepared, args, figmaMcpConfigPath);
+    : buildClaudeArgs(prepared, args, figmaMcpConfigPath, { noMcp });
   const native = await prepareClaudeNativeInvocationImpl({ preparedLaunch: prepared, args: launchArgs,
     env: egressProfile ? nativeProxyEnvironment(containedEnv) : containedEnv, cwd: resolvedCwd,
     protectedAccount: true, expectedIdentity, requiredHooks: modelOnly ? {} : requiredHooks, modelOnly,

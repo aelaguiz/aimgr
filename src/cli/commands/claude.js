@@ -336,6 +336,7 @@ async function runBoundClaudeBudgetAccount(context, runtime, record, { launchCwd
       userHomeDir: homeDir, homeDir: claudeHome, configDir, cwd: launchCwd,
       args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork),
       modelOnly: Boolean(opts.modelOnly),
+      noMcp: Boolean(opts.noMcp),
     });
     if (launched?.signal) process.kill(process.pid, launched.signal);
     else if (launched?.status !== 0) setExitCode(Number.isInteger(launched?.status) ? launched.status : 1);
@@ -415,7 +416,7 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
       expectedIdentity: local.nativeClaudeBundle.oauthAccount, command: prepared.command, preparedLaunch: prepared,
       userHomeDir: homeDir, homeDir: claudeHome, configDir, cwd: launchCwd,
       args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork),
-      modelOnly: Boolean(opts.modelOnly) });
+      modelOnly: Boolean(opts.modelOnly), noMcp: Boolean(opts.noMcp) });
     if (launched?.signal) process.kill(process.pid, launched.signal);
     else if (launched?.status !== 0) setExitCode(Number.isInteger(launched?.status) ? launched.status : 1);
   } finally {
