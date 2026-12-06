@@ -71,28 +71,28 @@ export function computePoolPace(pool, perAccount, nowMs) {
 
   const hours = Math.min(24, (nowMs - earliestStart) / HOUR_MS);
   if (hours < 2) return null;
-  let lastsUntilMs = null;
-  if (perDay > 0) {
-    const horizon = nowMs + 7 * DAY_MS;
-    const resets = allowanceRows
-      .filter((row) => row.weekResetAt > nowMs && row.weekResetAt <= horizon && row.weekUsedPercent > 0)
-      .map((row) => ({ at: row.weekResetAt, used: row.weight * row.weekUsedPercent / 100 }))
-      .sort((a, b) => a.at - b.at);
-    resets.push({ at: horizon, used: 0 });
-    const usedPerMs = perDay / DAY_MS;
-    let left = pool.left;
-    let cursor = nowMs;
-    for (const reset of resets) {
-      const depletedAt = cursor + left / usedPerMs;
-      if (depletedAt < reset.at) {
-        lastsUntilMs = Math.round(depletedAt);
-        break;
-      }
-      left += reset.used - usedPerMs * (reset.at - cursor);
-      cursor = reset.at;
-    }
+  return { used, hours, perDay, lastsUntilMs: projectLastsUntil(allowanceRows, pool.left, perDay, nowMs) };
+}
+
+// When the pool runs out at this pace, counting each week that resets within the next seven days back in.
+// Every pool (Claude, Codex, Antigravity) projects through here, so their forecasts agree on method.
+export function projectLastsUntil(rows, left, perDay, nowMs) {
+  if (!(perDay > 0)) return null;
+  const horizon = nowMs + 7 * DAY_MS;
+  const resets = rows
+    .filter((row) => row.weekResetAt > nowMs && row.weekResetAt <= horizon && row.weekUsedPercent > 0)
+    .map((row) => ({ at: row.weekResetAt, used: row.weight * row.weekUsedPercent / 100 }))
+    .sort((a, b) => a.at - b.at);
+  resets.push({ at: horizon, used: 0 });
+  const usedPerMs = perDay / DAY_MS;
+  let cursor = nowMs;
+  for (const reset of resets) {
+    const depletedAt = cursor + left / usedPerMs;
+    if (depletedAt < reset.at) return Math.round(depletedAt);
+    left += reset.used - usedPerMs * (reset.at - cursor);
+    cursor = reset.at;
   }
-  return { used, hours, perDay, lastsUntilMs };
+  return null;
 }
 
 export async function recordStatusPoolPace(store, pools, nowMs) {

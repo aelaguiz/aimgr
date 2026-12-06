@@ -15,6 +15,7 @@ import {
 import { CODEX_TEST_ENVIRONMENT, localCodexFixture, readCodexTestEnvironment } from "../helpers/codex-local.js";
 import { logoutLocalCodexCredential, maintainLocalCodexCredential } from "../../src/credentials/codex-local.js";
 import { FakeRedisClient } from "../helpers/fake-redis.js";
+import { withAgyPoolSummary } from "../../src/status/agy-pool.js";
 import { makeFakeJwt, mkTempHome } from "../helpers/files.js";
 import { buildAnthropicClaudeCredential } from "../helpers/claude.js";
 import { localClaudeFixture, readClaudeTestEnvironment, CLAUDE_TEST_ENVIRONMENT } from "../helpers/claude-local.js";
@@ -217,7 +218,7 @@ test("status JSON and text share pool capacity, counts, account details, and pac
       unit: "USD", readings: "this machine", accounts: 0, ready: 0, budgetSpent: 0, unavailable: 0,
       totalBudget: null, totalSpent: 0, totalLeft: null, totalSpendPerDay: 0, totalSpentLast24h: null, accountRows: [], console: {},
     },
-    agy: { readings: "this machine", accountRows: [] },
+    agy: { readings: "this machine", ...withAgyPoolSummary([], nowMs) },
   });
 });
 

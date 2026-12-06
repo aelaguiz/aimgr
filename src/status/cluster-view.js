@@ -1,4 +1,5 @@
 import { weeklyWindow } from "./agy-pace.js";
+import { withAgyPoolSummary } from "./agy-pool.js";
 import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { normalizeCodexPlan } from "../core/codex-plan.js";
 import { projectConsoleBalance } from "../pool/console-balance.js";
@@ -411,16 +412,14 @@ export function buildClusterPools(machines, { nowMs = Date.now() } = {}) {
     claude: everyMachine(claudePool),
     codex: everyMachine(codexPool),
     apiKeys: clusterApiBudgetPool(machines),
-    agy: everyMachine({
-      accountRows: agyRows(reportingAgy).map(({ label, byMachine, observation }) => ({
-        label,
-        observation,
-        money: resolveAccountMoney(null, null),
-        machines: Object.fromEntries(reportingAgy.map((machine) => (
-          [machine.name, agyMachineConnection(machine, byMachine)]
-        ))),
-      })),
-    }),
+    agy: everyMachine(withAgyPoolSummary(agyRows(reportingAgy).map(({ label, byMachine, observation }) => ({
+      label,
+      observation,
+      money: resolveAccountMoney(null, null),
+      machines: Object.fromEntries(reportingAgy.map((machine) => (
+        [machine.name, agyMachineConnection(machine, byMachine)]
+      ))),
+    })), nowMs)),
   };
 }
 
