@@ -582,7 +582,7 @@ test("cluster status --json gives one pool from every machine's freshest reading
   const agy = (observedAtMs, remainingFraction, availability = "ready") => ({
     runtime: "supported", localState: "available", connections: [{
       label: "workspace", status: "ready", availability, accountHome: "route-secret-marker",
-      observation: { observedAtMs, buckets: [{ id: "gemini-weekly", remainingFraction }] },
+      observation: { observedAtMs, plan: "Ultra", buckets: [{ id: "gemini-weekly", remainingFraction, resetAtMs: NOW + DAY / 2 }] },
     }],
   });
   const result = await runCliWithExitCode(["cluster", "status", "--json", "--home", home], {
@@ -625,12 +625,19 @@ test("cluster status --json gives one pool from every machine's freshest reading
   assert.equal(claude.accountRows.find((row) => row.label === "alpha").weekUsedPercent, 100);
   assert.equal(codex.unit, "Pro Max weeks");
   assert.equal(codex.counts.ready, 1);
-  assert.deepEqual(report.pools.agy, {
-    readings: "every machine",
+  // Antigravity's capacity, what comes back and pace use the Claude and Codex calculation.
+  const { accountRows: agyAccounts, ...agyPool } = report.pools.agy;
+  assert.equal(agyPool.readings, "every machine");
+  assert.equal(agyPool.unit, "Ultra weeks");
+  assert.equal(agyPool.capacity, 1);
+  assert.ok(Math.abs(agyPool.left - 0.8) < 1e-9);
+  assert.ok(Math.abs(agyPool.returns["24h"] - 0.2) < 1e-9, "the week that resets in 12 hours comes back within 24");
+  assert.equal(agyPool.halfBackMs, DAY / 2);
+  assert.deepEqual({ accountRows: agyAccounts }, {
     accountRows: [{
       label: "workspace",
       money: { kind: "none", state: "unavailable", credits: null },
-      observation: { observedAtMs: NOW, buckets: [{ id: "gemini-weekly", remainingFraction: 0.8 }] },
+      observation: { observedAtMs: NOW, plan: "Ultra", buckets: [{ id: "gemini-weekly", remainingFraction: 0.8, resetAtMs: NOW + DAY / 2 }] },
       machines: {
         m5: { status: "ready", availability: "ready" },
         "mini-1": { status: "ready", availability: "in-use" },

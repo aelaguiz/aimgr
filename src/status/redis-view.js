@@ -42,6 +42,7 @@ import { readClaudeProxyHealth } from "./claude-proxy-health.js";
 import { claudeBindingRequiresProxy, readClaudeOfflineBinding } from "../network/claude-offline-binding.js";
 import { CLAUDE_ROUTE_ERROR_CODES } from "../network/claude-egress-policy.js";
 import { recordStatusPoolPace } from "./pool-pace.js";
+import { withAgyPoolSummary } from "./agy-pool.js";
 import { buildStatusAccountTables } from "./render.js";
 import { buildApiBudgetPool, isCodexSignedIn, previousCodexCreditBalance, readCodexCreditBalance, withCodexCreditSpend } from "./table.js";
 import {
@@ -517,9 +518,9 @@ export async function buildRedisStatusView({
       apiKeys: buildApiBudgetPool(view.accounts, "this machine", consoleBalance),
       agy: {
         readings: "this machine",
-        accountRows: agy?.connections.map(({ observation, ...connection }) => ({
+        ...withAgyPoolSummary(agy?.connections.map(({ observation, ...connection }) => ({
           ...connection, observation: observation ?? null, money: resolveAccountMoney(connection, null),
-        })) ?? [],
+        })) ?? [], nowMs),
       },
     };
     return { used: true, view: { ...statusView, pools }, claudeUsageStatus, tables };

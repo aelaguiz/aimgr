@@ -90,12 +90,14 @@ test("status reports Antigravity grant state, launch readiness and shared labels
     { label: "remote-only", status: "not-enrolled" },
     { label: "signed-out", status: "needs-sign-in" },
   ]);
-  assert.deepEqual(pools.agy, {
+  const { readings, accountRows: agyAccounts, measured, capacity, returns } = pools.agy;
+  assert.deepEqual({ readings, accountRows: agyAccounts }, {
     readings: "this machine",
     accountRows: agy.connections.map((connection) => ({
       ...connection, observation: null, money: { kind: "none", state: "unavailable", credits: null },
     })),
   });
+  assert.deepEqual({ measured, capacity, returns24h: returns["24h"] }, { measured: 0, capacity: 0, returns24h: 0 });
   assert.match(text, /ANTIGRAVITY \(4\).*quota unavailable/);
   assert.match(text, /connected\s+local grant present/);
   assert.match(text, /signed-out\s+sign-in required/);
