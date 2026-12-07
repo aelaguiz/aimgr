@@ -1,4 +1,5 @@
 import { getAnthropicCredential, getCodexCredential } from "../browser/seed.js";
+import { getBlockedReason } from "../core/account-block.js";
 import { getXaiCredential } from "../credentials/xai.js";
 import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER, SAKANA_PROVIDER, XAI_PROVIDER } from "../core/constants.js";
 import { isObject, normalizeLabel, normalizeProviderId } from "../core/normalize.js";
@@ -159,6 +160,7 @@ export async function publishMaintainedCredential({
   provider,
   updatedBy = "aimgr-cli",
   observedAt = new Date().toISOString(),
+  explicitLogin = false,
 }) {
   const normalizedLabel = normalizeLabel(label);
   const normalizedProvider = normalizeProviderId(provider);
@@ -190,7 +192,10 @@ export async function publishMaintainedCredential({
   });
   const currentProvenance = withoutClaudeRotationProvenance(currentCredential?.provenance);
   const reauth = isObject(account.reauth) ? { ...account.reauth } : {};
-  if (reauth.blockedReason === "oauth_reauth_required") {
+  const currentBlock = getBlockedReason(currentCredential ? currentCredential.policy?.reauth : reauth);
+  if (!explicitLogin && currentBlock && currentBlock !== "oauth_reauth_required") {
+    reauth.blockedReason = currentBlock;
+  } else {
     delete reauth.blockedReason;
   }
   // A successful re-enrollment supersedes the maintainer's failure streak.
@@ -229,12 +234,7 @@ export async function publishMaintainedCredential({
     },
   });
   if (result.ok && isObject(account.reauth)) {
-    if (account.reauth.blockedReason === "oauth_reauth_required") {
-      delete account.reauth.blockedReason;
-    }
-    if (isObject(account.reauth.maintenance)) {
-      delete account.reauth.maintenance;
-    }
+    account.reauth = reauth;
   }
   return {
     ok: result.ok,

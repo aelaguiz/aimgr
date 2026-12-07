@@ -4,6 +4,9 @@ import { ClaudeRouteError } from "../network/claude-egress-policy.js";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isSubscriptionRefusalErrorMessage } from "../core/account-block.js";
+import { SUBSCRIPTION_INACTIVE_BLOCKED_REASON } from "../core/constants.js";
+import { claudeSubscriptionHook } from "./claude-subscription-hook.js";
 import { admitClaudeArtifact } from "../privacy/claude-artifacts.js";
 import { prepareClaudeNativeInvocation } from "../privacy/claude-native-invocation.js";
 import { assertClaudeLocalInvocation, inspectClaudeArguments } from "../privacy/claude-settings.js";
@@ -948,7 +951,33 @@ export async function runClaudeCliNoninteractive({
   });
 }
 
-export async function runClaudeCli({
+export async function runClaudeCli(options = {}) {
+  if (!options.onSubscriptionRefusal) return runObservedClaudeCli(options);
+  const configDir = options.preparedLaunch?.configDir ?? options.configDir;
+  const directory = fs.mkdtempSync(path.join(configDir, ".aim-subscription-"));
+  const marker = path.join(directory, "refused");
+  let publication;
+  const report = (text) => {
+    if (isSubscriptionRefusalErrorMessage(text)) {
+      publication ??= Promise.resolve().then(() => options.onSubscriptionRefusal(text));
+      publication.catch(() => {}); // Report publication failure when the launch finishes.
+    }
+  };
+  const check = () => {
+    if (fs.existsSync(marker)) report(SUBSCRIPTION_INACTIVE_BLOCKED_REASON);
+  };
+  const watcher = fs.watch(directory, { persistent: false }, check);
+  try {
+    return await runObservedClaudeCli({ ...options, subscriptionHook: claudeSubscriptionHook(marker), report });
+  } finally {
+    watcher.close();
+    check();
+    fs.rmSync(directory, { recursive: true, force: true });
+    await publication;
+  }
+}
+
+async function runObservedClaudeCli({
   command,
   userHomeDir,
   homeDir,
@@ -970,6 +999,8 @@ export async function runClaudeCli({
   noMcp = false,
   prepareClaudeCliLaunchImpl = prepareClaudeCliLaunch,
   spawnImpl = spawn,
+  subscriptionHook = null,
+  report,
 } = {}) {
   // Inspect the original task before user-hooks settings are prepended. Native
   // eager daemon/job verbs depend on argv position; admission after that
@@ -1015,9 +1046,12 @@ export async function runClaudeCli({
     : buildClaudeArgs(prepared, args, figmaMcpConfigPath, { noMcp });
   const native = await prepareClaudeNativeInvocationImpl({ preparedLaunch: prepared, args: launchArgs,
     env: egressProfile ? nativeProxyEnvironment(containedEnv) : containedEnv, cwd: resolvedCwd,
-    protectedAccount: true, expectedIdentity, requiredHooks: modelOnly ? {} : requiredHooks, modelOnly,
+    protectedAccount: true, expectedIdentity, requiredHooks: modelOnly ? {} : requiredHooks, modelOnly, subscriptionHook,
     ...(budgetApiKey === undefined ? {} : { budgetApiKey }) });
   let child;
+  const print = report && inspectClaudeArguments(args).options.some(arg => arg === "--print" || arg === "-p");
+  const observeStdout = print && !process.stdout.isTTY;
+  const observeStderr = print && !process.stderr.isTTY;
   try {
     const invocation = await prepareSupervisedNativeInvocation({ native, egressProfile, signal,
       prepareRoute: prepareClaudeNativeRouteImpl });
@@ -1031,7 +1065,7 @@ export async function runClaudeCli({
     const supervisorEnv = budgetApiKey === undefined ? native.environment
       : { ...native.environment, ANTHROPIC_API_KEY: undefined };
     child = spawnClaude(invocation, {
-      stdio: ["inherit", "inherit", "inherit", "ipc", assignmentLock?.fd ?? "ignore", native.environmentFd],
+      stdio: ["inherit", observeStdout ? "pipe" : "inherit", observeStderr ? "pipe" : "inherit", "ipc", assignmentLock?.fd ?? "ignore", native.environmentFd],
       env: supervisorEnv, cwd: native.cwd ?? resolvedCwd, shell: false,
     }, spawnImpl, egressProfile);
     native.markStarted();
@@ -1048,6 +1082,20 @@ export async function runClaudeCli({
   if (!child || typeof child.once !== "function") {
     throw new Error("Claude launch did not return a process handle.");
   }
+
+  const observedOutput = [[child.stdout, process.stdout], [child.stderr, process.stderr]].map(([stream, output]) => {
+    let tail = "";
+    let refusal = false;
+    if (stream && print) {
+      stream.on("data", chunk => {
+        const text = tail + chunk.toString();
+        refusal ||= isSubscriptionRefusalErrorMessage(text);
+        tail = text.slice(-128);
+      });
+      stream.pipe(output, { end: false });
+    }
+    return () => refusal;
+  });
 
   let nextControlRequestId = 0;
   const sendProcessControl = (action) => new Promise((resolve) => {
@@ -1123,6 +1171,7 @@ export async function runClaudeCli({
     };
     child.once("error", (error) => finish(reject, nativeSpawnError(error, egressProfile)));
     child.once("close", (code, childSignal) => {
+      if (code !== 0 && observedOutput.some(refused => refused())) report(SUBSCRIPTION_INACTIVE_BLOCKED_REASON);
       const normalizedSignal = typeof childSignal === "string" ? childSignal : null;
       finish(resolve, {
         status: normalizedSignal ? null : Number.isInteger(code) ? code : 1,

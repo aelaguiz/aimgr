@@ -84,14 +84,14 @@ export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
 export function buildStatusAccountTables(view, { claudeUsageStatus, includeBlocked = false } = {}) {
   const now = view?.nowMs ?? Date.now();
   const accounts = Array.isArray(view?.accounts) ? view.accounts : [];
-  const visibleAccounts = accounts.filter((account) => includeBlocked || account?.operator?.status !== "blocked"
+  const visibleAccounts = accounts.filter((account) => includeBlocked || account?.blockedReason || account?.operator?.status !== "blocked"
     || (account.provider === OPENAI_CODEX_PROVIDER && account.credentials?.status === "ok" && account.lock?.status === "held"));
   const codex = buildStatusAccountTable(
     visibleAccounts.filter((account) => account?.provider === OPENAI_CODEX_PROVIDER), now, { codex: true },
   );
   const claudeAccounts = visibleAccounts.filter((account) => account?.provider === ANTHROPIC_PROVIDER);
   const blockedClaudeLabels = new Set(accounts
-    .filter((account) => !includeBlocked && account?.provider === ANTHROPIC_PROVIDER && account?.operator?.status === "blocked")
+    .filter((account) => !includeBlocked && !account?.blockedReason && account?.provider === ANTHROPIC_PROVIDER && account?.operator?.status === "blocked")
     .map((account) => account.label));
   const claude = claudeUsageStatus
     ? buildClaudeStatusAccountTable({
@@ -127,6 +127,7 @@ function pushStatusAccountTable(lines, { heading, table, now, codex = false, inc
       account.provider || "unknown",
       account.usage?.source || "unavailable",
       [buildStatusAccountFlags(account),
+        ...(account.blockedReason ? [account.blockedReason] : []),
         ...(codex && !pool.accountRows[index].money.credits && (account.usage?.ok || account.usage?.observedAtMs > 0)
           ? ["credits not reported"] : []),
         ...(includeBlocked && account.operator?.status === "blocked" && account.credentials?.status

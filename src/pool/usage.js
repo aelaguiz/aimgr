@@ -1,4 +1,6 @@
 import os from "node:os";
+import { getBlockedReason, isSubscriptionRefusalErrorMessage } from "../core/account-block.js";
+import { recordClaudeSubscriptionRefusal } from "../coordination/account-block.js";
 import { readAimgrConfig } from "../config/aimgr-config.js";
 import { createClaudeAccountTransport } from "../network/claude-transport.js";
 import { ClaudeRouteError, resolveOptionalClaudeEgressProfile } from "../network/claude-egress-policy.js";
@@ -347,7 +349,8 @@ async function fetchClaudeUsageWithTransport({
     let message;
     try {
       const data = await res.json();
-      const raw = data?.error?.message;
+      const raw = [data?.error?.code, data?.error?.type, data?.error?.message, data?.error, data?.code, data?.message]
+        .find(isSubscriptionRefusalErrorMessage) ?? data?.error?.message;
       if (typeof raw === "string" && raw.trim()) {
         message = raw.trim();
       }
@@ -363,7 +366,7 @@ async function fetchClaudeUsageWithTransport({
       status: res.status,
       ...(message ? { error: message } : {}),
       ...(missingScope ? { missingScope: true } : {}),
-      ...(!missingScope && (res.status === 401 || res.status === 403) ? { tokenExpired: true } : {}),
+      ...(!missingScope && !isSubscriptionRefusalErrorMessage(message) && (res.status === 401 || res.status === 403) ? { tokenExpired: true } : {}),
     };
   }
 
@@ -417,7 +420,9 @@ export function getCodexUsagePercents(snapshot) {
   };
 }
 
-export async function probeUsageSnapshotsByProvider(state, { fetchJsonWithTimeoutImpl = fetchJsonWithTimeout, homeDir = os.homedir(), profiles } = {}) {
+export async function probeUsageSnapshotsByProvider(state, {
+  fetchJsonWithTimeoutImpl = fetchJsonWithTimeout, homeDir = os.homedir(), profiles, connectRedisStoreImpl,
+} = {}) {
   ensureStateShape(state);
   const usageByProvider = {
     [OPENAI_CODEX_PROVIDER]: {},
@@ -426,6 +431,7 @@ export async function probeUsageSnapshotsByProvider(state, { fetchJsonWithTimeou
   const probes = [];
 
   for (const [label, cred] of Object.entries(state.credentials[OPENAI_CODEX_PROVIDER])) {
+    if (getBlockedReason((state.accountsByProvider?.[OPENAI_CODEX_PROVIDER]?.[label] ?? state.accounts[label])?.reauth)) continue;
     if (!isObject(cred) || typeof cred.access !== "string") continue;
     probes.push(
       (async () => {
@@ -451,6 +457,8 @@ export async function probeUsageSnapshotsByProvider(state, { fetchJsonWithTimeou
   }
 
   for (const [label, storedCredential] of Object.entries(state.credentials[ANTHROPIC_PROVIDER])) {
+    const account = state.accountsByProvider?.[ANTHROPIC_PROVIDER]?.[label] ?? state.accounts[label];
+    if (getBlockedReason(account?.reauth)) continue;
     const cred = getAnthropicCredentialView(storedCredential);
     if (!isObject(cred) || typeof cred.access !== "string") continue;
     probes.push(
@@ -471,6 +479,9 @@ export async function probeUsageSnapshotsByProvider(state, { fetchJsonWithTimeou
             ...(err instanceof ClaudeRouteError ? { routeError: { code: err.code, label: err.label, profileRef: err.profileRef } } : {}),
           };
         }
+        await recordClaudeSubscriptionRefusal({
+          homeDir, label, state, text: usageByProvider[ANTHROPIC_PROVIDER][label]?.error, connectRedisStoreImpl,
+        });
       })(),
     );
   }

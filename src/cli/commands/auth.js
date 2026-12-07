@@ -2,14 +2,20 @@ import { maintainLocalClaudeCredential } from "../../credentials/claude-local-ma
 import { readClaudeAccountMetadata } from "../../coordination/claude-metadata.js";
 import { readClaudeEnvironment } from "../../privacy/claude-environment.js";
 import { buildCoordinationView } from "../../coordination/snapshot.js";
-import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER, XAI_PROVIDER } from "../../core/constants.js";
+import { ANTHROPIC_PROVIDER, DISABLED_BY_OPERATOR_BLOCKED_REASON, OAUTH_REAUTH_REQUIRED_BLOCKED_REASON,
+  OPENAI_CODEX_PROVIDER, SUPPORTED_OAUTH_PROVIDERS, XAI_PROVIDER } from "../../core/constants.js";
+import { getBlockedReason } from "../../core/account-block.js";
+import { getRedisConfig } from "../../config/aimgr-config.js";
+import { readLocalAccountBlock, setRedisAccountBlock, writeLocalAccountBlock } from "../../coordination/account-block.js";
 import {
   closeRedisRuntime,
   isRedisConfigured,
   loadRedisRuntime,
 } from "../../coordination/runtime.js";
-import { REDIS_CONNECTION_POLICY_LEASED } from "../../coordination/redis-store.js";
-import { isObject, normalizeLabel } from "../../core/normalize.js";
+import { closeRedisStore, connectRedisStore, REDIS_CONNECTION_POLICY_LEASED } from "../../coordination/redis-store.js";
+import { isObject, normalizeLabel, normalizeProviderId } from "../../core/normalize.js";
+import { loadAimgrStateFromJsonValue } from "../../state/schema.js";
+import { readJsonFile } from "../../io/json-store.js";
 import { parseExpiresAtToMs } from "../../core/time.js";
 import { maintainLocalCodexCredential, readLocalCodexCredential } from "../../credentials/codex-local.js";
 import { readCodexAccountMetadata } from "../../coordination/codex-metadata.js";
@@ -19,7 +25,6 @@ import { hasXaiRefreshMaterial, maintainRedisXaiCredential } from "../../credent
 import { sanitizeForStatus } from "../../core/sanitize.js";
 import { writeHermesAuthFromState } from "../../targets/hermes-auth.js";
 
-const OAUTH_REAUTH_REQUIRED = "oauth_reauth_required";
 const SHARED_DUE_WINDOW_MS = 5 * 60_000;
 const MAINTAINED_PROVIDERS = new Set([XAI_PROVIDER]);
 
@@ -38,8 +43,9 @@ function isDue(record, nowMs) {
   return !access || expiresAtMs === null || expiresAtMs <= nowMs + SHARED_DUE_WINDOW_MS;
 }
 
-function isTerminallyMarked(record) {
-  return record?.policy?.reauth?.blockedReason === OAUTH_REAUTH_REQUIRED;
+function maintenanceBlockReason(record) {
+  const reason = getBlockedReason(record?.policy?.reauth);
+  return reason === OAUTH_REAUTH_REQUIRED_BLOCKED_REASON ? "reauth_already_required" : reason;
 }
 
 // Single-line, bounded rendering of a failure message for per-label log lines;
@@ -88,18 +94,15 @@ async function handleOAuthMaintain(context) {
   try {
     for (const record of sortedMaintenanceRecords(runtime.snapshot)) {
       let maintenanceResult = null;
+      const blocked = maintenanceBlockReason(record);
       if (
         !hasLoadedCredential(record)
-        || isTerminallyMarked(record)
+        || blocked
         || (hasXaiRefreshMaterial(record.credential) && !isDue(record, nowMs))
       ) {
         maintenanceResult = {
           outcome: "skipped",
-          reason: !hasLoadedCredential(record)
-            ? "credential_missing"
-            : isTerminallyMarked(record)
-              ? "reauth_already_required"
-              : "not_due",
+          reason: blocked || (!hasLoadedCredential(record) ? "credential_missing" : "not_due"),
         };
       } else {
         try {
@@ -148,7 +151,7 @@ async function handleOAuthMaintain(context) {
       const metadata = await readClaudeAccountMetadata(runtime.store);
       const state = buildCoordinationView({credentials:metadata}, {localState:runtime.localState,provider:ANTHROPIC_PROVIDER});
       for (const item of metadata) {
-        const result = await maintainLocalClaudeCredential(context, {metadata:item,environment:claudeEnvironment,state});
+        const result = await maintainLocalClaudeCredential(context, {metadata:item,environment:claudeEnvironment,state,store:runtime.store});
         counts[result.outcome] += 1;
         if (result.outcome === 'skipped' && result.reason === 'login_required') continue;
         stdout.write(`provider=${ANTHROPIC_PROVIDER} authority=environment-local label=${item.label} outcome=${result.outcome} reason=${result.reason}\n`);
@@ -163,11 +166,16 @@ async function handleOAuthMaintain(context) {
       const options = { homeDir, env: context.env, environment, accountId: item.accountId };
       let outcome, reason;
       try {
-        const before = readLocalCodexCredential(options);
-        const after = await maintainLocalCodexCredential(options, { fetchJsonWithTimeoutImpl });
-        outcome = after.status === "reauth_required" ? "reauth_required" : !after.credential ? "skipped"
-          : before.generation !== after.generation ? "refreshed" : "unchanged";
-        reason = after.status;
+        reason = maintenanceBlockReason(item);
+        if (reason) {
+          outcome = "skipped";
+        } else {
+          const before = readLocalCodexCredential(options);
+          const after = await maintainLocalCodexCredential(options, { fetchJsonWithTimeoutImpl });
+          outcome = after.status === "reauth_required" ? "reauth_required" : !after.credential ? "skipped"
+            : before.generation !== after.generation ? "refreshed" : "unchanged";
+          reason = after.status;
+        }
       } catch { outcome = "retryable"; reason = "maintenance_failed"; }
       counts[outcome] += 1;
       stdout.write(`provider=${OPENAI_CODEX_PROVIDER} authority=environment-local label=${item.label} outcome=${outcome} reason=${reason}\n`);
@@ -184,12 +192,55 @@ async function handleOAuthMaintain(context) {
   return counts;
 }
 
+async function handleAccountBlock(context, subcmd) {
+  const { opts, positional, homeDir, statePath, stdout, connectRedisStoreImpl = connectRedisStore } = context;
+  if (positional.length !== 3 || opts.afterDoubleDash?.length) {
+    throw new Error(`Usage: aim auth ${subcmd} <label> [--provider <provider>]${subcmd === "disable" ? " [--reason <reason>]" : ""}`);
+  }
+  const label = normalizeLabel(positional[2]);
+  let provider = normalizeProviderId(opts.provider);
+  if (provider === "claude") provider = ANTHROPIC_PROVIDER;
+  if (provider === "codex") provider = OPENAI_CODEX_PROVIDER;
+  if (provider && !SUPPORTED_OAUTH_PROVIDERS.has(provider)) throw new Error(`Unsupported account provider: ${provider}.`);
+  const reason = subcmd === "disable"
+    ? (opts.reason ?? DISABLED_BY_OPERATOR_BLOCKED_REASON).trim().toLowerCase().replace(/[\s-]+/g, "_")
+    : "";
+  if (subcmd === "disable" && !/^[a-z0-9_]+$/.test(reason)) {
+    throw new Error("--reason must contain letters, numbers, spaces, hyphens, or underscores.");
+  }
+  let block;
+  const { redis } = getRedisConfig({ homeDir, requireConfigured: false });
+  if (redis.url) {
+    const store = await connectRedisStoreImpl(redis);
+    try {
+      block = await setRedisAccountBlock(store, {
+        providers: provider ? [provider] : [...SUPPORTED_OAUTH_PROVIDERS.keys()], label, reason,
+      });
+      writeLocalAccountBlock({ homeDir, label, ...block });
+    } finally {
+      await closeRedisStore(store);
+    }
+  } else {
+    const legacy = loadAimgrStateFromJsonValue(readJsonFile(statePath) ?? {});
+    const candidates = (provider ? [provider] : [...SUPPORTED_OAUTH_PROVIDERS.keys()]).filter(id =>
+      readLocalAccountBlock({ homeDir, provider: id, label })
+      || Object.hasOwn(legacy.credentials?.[id] ?? {}, label)
+      || normalizeProviderId(legacy.accounts?.[label]?.provider) === id);
+    if (candidates.length > 1) throw new Error(`Account ${label} matches multiple providers. Specify --provider.`);
+    if (!candidates.length) throw new Error(`Unknown account ${label}.`);
+    block = { provider: candidates[0], reason };
+    writeLocalAccountBlock({ homeDir, label, ...block });
+  }
+  stdout.write(reason ? `Disabled ${label} (${block.provider}): ${reason}\n` : `Enabled ${label} (${block.provider}).\n`);
+}
+
 export async function handleAuth(context) {
   const { opts, positional, homeDir, stdout, connectRedisStoreImpl } = context;
   const subcmd = String(positional[1] ?? "").trim().toLowerCase();
   if (!subcmd) {
-    throw new Error("Missing auth subcommand. Usage: aim auth maintain | aim auth write hermes <label> --auth-file <abs-path>");
+    throw new Error("Missing auth subcommand. Supported: maintain, disable, enable, write.");
   }
+  if (subcmd === "disable" || subcmd === "enable") return handleAccountBlock(context, subcmd);
   if (subcmd === "maintain") {
     if (positional.length > 2) {
       throw new Error("`aim auth maintain` does not accept positional arguments.");
@@ -198,7 +249,7 @@ export async function handleAuth(context) {
     return;
   }
   if (subcmd !== "write") {
-    throw new Error(`Unsupported auth subcommand: ${subcmd} (supported: maintain, write).`);
+    throw new Error(`Unsupported auth subcommand: ${subcmd} (supported: maintain, disable, enable, write).`);
   }
   const system = String(positional[2] ?? "").trim().toLowerCase();
   if (!system) {

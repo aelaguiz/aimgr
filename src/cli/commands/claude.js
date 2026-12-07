@@ -8,6 +8,8 @@ import { readApiCredentialRecord } from "../../coordination/redis-store.js";
 import { readLocalClaudeCredential } from "../../credentials/claude-local.js";
 import { ensureSafeManagedClaudeDirectories } from "../../credentials/claude-native-storage.js";
 import { maintainLocalClaudeCredential } from "../../credentials/claude-local-maintenance.js";
+import { getBlockedReason } from "../../core/account-block.js";
+import { recordClaudeSubscriptionRefusal } from "../../coordination/account-block.js";
 import { claudeOwnerBinding } from "../../privacy/claude-environment.js";
 import { acquireClaudeStateGuard } from "../../privacy/claude-state-migration.js";
 import { acquireClaudeAssignmentLock, invalidateClaudeOfflineBinding, readClaudeOfflineBinding, writeClaudeOfflineBinding } from "../../network/claude-offline-binding.js";
@@ -225,6 +227,7 @@ async function renewClaudeSwitchGrants(context, accounts) {
         metadata,
         environment: runtime.environment,
         state: runtime.state,
+        store: runtime.store,
         timeoutMs: CLAUDE_SWITCH_MAINTENANCE_TIMEOUT_MS,
         deadlineMs: Date.now() + CLAUDE_SWITCH_MAINTENANCE_TIMEOUT_MS,
         propagateRouteErrors: true,
@@ -361,6 +364,15 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
       if (budgetAccount) return await runBoundClaudeBudgetAccount(context, runtime, budgetAccount, { launchCwd, sessionFork, herdrName });
     }
     if (!metadata) throw new Error(`Unknown Claude account ${label}; use \`aim claude login ${label}\`.`);
+    const assertSelectable = () => {
+      const reason = getBlockedReason(metadata.policy?.reauth);
+      if (reason) {
+        const error = new Error(`Claude ${label} is blocked (${reason}).`);
+        error.code = "AIMGR_CLAUDE_ACCOUNT_BLOCKED";
+        throw error;
+      }
+    };
+    assertSelectable();
     const localOptions = { homeDir, label, metadata, environment: runtime.environment };
     let local = readLocalClaudeCredential(localOptions);
     if (!local.credential || (runtime.offline && local.status !== "ready")) throw localLoginRequired(label);
@@ -378,6 +390,7 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
         if(!runtime.offline) {
           metadata=(await readClaudeAccountMetadata(runtime.store)).find(item=>item.label===label);
           if(!metadata) throw localLoginRequired(label);
+          assertSelectable();
           localOptions.metadata=metadata;
           const account=runtime.state.accounts[label];
           account.egress=metadata.policy?.egress;
@@ -412,11 +425,23 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
         kind: "claude", giveBack: herdrName === "give back" });
       if (paneName.note) noteOutput?.write?.(`${paneName.note}\n`);
     }
-    const launched = await (context.runClaudeCliImpl ?? runClaudeCli)({ assignmentLock, egressProfile: profile,
-      expectedIdentity: local.nativeClaudeBundle.oauthAccount, command: prepared.command, preparedLaunch: prepared,
-      userHomeDir: homeDir, homeDir: claudeHome, configDir, cwd: launchCwd,
-      args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork),
-      modelOnly: Boolean(opts.modelOnly), noMcp: Boolean(opts.noMcp) });
+    const onSubscriptionRefusal = text => recordClaudeSubscriptionRefusal({
+      homeDir, label, text, connectRedisStoreImpl: context.connectRedisStoreImpl,
+    });
+    let launched;
+    try {
+      launched = await (context.runClaudeCliImpl ?? runClaudeCli)({ assignmentLock, egressProfile: profile,
+        expectedIdentity: local.nativeClaudeBundle.oauthAccount, command: prepared.command, preparedLaunch: prepared,
+        userHomeDir: homeDir, homeDir: claudeHome, configDir, cwd: launchCwd,
+        args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork),
+        modelOnly: Boolean(opts.modelOnly), noMcp: Boolean(opts.noMcp), onSubscriptionRefusal });
+    } catch (error) {
+      await onSubscriptionRefusal(error?.message);
+      throw error;
+    }
+    if (launched?.status !== 0) {
+      await onSubscriptionRefusal(`${launched?.error?.message ?? ""} ${launched?.stderr ?? ""} ${launched?.stdout ?? ""}`);
+    }
     if (launched?.signal) process.kill(process.pid, launched.signal);
     else if (launched?.status !== 0) setExitCode(Number.isInteger(launched?.status) ? launched.status : 1);
   } finally {
@@ -607,6 +632,7 @@ export async function handleClaude(context) {
         return;
       } catch (error) {
         if (error?.code === "AIMGR_CLAUDE_AUTH_UNAVAILABLE") unavailableReason = "requires login";
+        else if (error?.code === "AIMGR_CLAUDE_ACCOUNT_BLOCKED") unavailableReason = "is blocked";
         else if (error?.code !== "AIMGR_CREDENTIAL_BUSY") throw error;
       }
     }
@@ -625,11 +651,11 @@ export async function handleClaude(context) {
         : await selectAutomaticClaudeAccount(context, {
             preset: forkPreset,
             excludeLabels: [session.account],
-            requireLive: unavailableReason === "requires login",
+            requireLive: unavailableReason !== "busy",
           });
     if (!selected) {
       throw new Error(
-        `Claude label=${session.account} ${unavailableReason === "busy" ? "is busy" : "requires login"} and no other unlocked Claude account with usage left is available.`,
+        `Claude label=${session.account} ${unavailableReason === "busy" ? "is busy" : unavailableReason} and no other unlocked Claude account with usage left is available.`,
       );
     }
     const forkName = buildManagedClaudeSessionForkName(session);
@@ -638,7 +664,7 @@ export async function handleClaude(context) {
         + (requestedSwitchPreset ? ` using ${forkPreset}` : "")
       : requestedSwitchPreset
         ? `Switching session from ${session.account} to ${selected.label} using ${forkPreset}`
-        : `${session.account} ${unavailableReason === "busy" ? "is busy" : "requires login"}; forking session onto ${selected.label}`;
+        : `${session.account} ${unavailableReason === "busy" ? "is busy" : unavailableReason}; forking session onto ${selected.label}`;
     stdout.write(`${forkReason} as "${forkName}".\n`);
     await handleRedisClaudeRun({
       ...context,

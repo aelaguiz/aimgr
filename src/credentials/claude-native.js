@@ -465,23 +465,6 @@ export function resolveAnthropicMaintenanceBlockedReason(message) {
     : null;
 }
 
-export function resolveAnthropicBlockedReasonForStatus({
-  blockedReason,
-  hasFreshCredentials,
-  hasCompleteClaudeBundle,
-}) {
-  const normalizedBlockedReason = typeof blockedReason === "string" ? blockedReason.trim() : "";
-  if (!normalizedBlockedReason) return "";
-  if (
-    isAnthropicDuplicateNativeBundleErrorMessage(normalizedBlockedReason)
-    && hasFreshCredentials
-    && hasCompleteClaudeBundle
-  ) {
-    return "";
-  }
-  return normalizedBlockedReason;
-}
-
 export function validateAnthropicNativeBundleForLabel({
   state,
   label,

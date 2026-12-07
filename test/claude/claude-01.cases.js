@@ -268,7 +268,7 @@ test("retired Claude capture commands cannot import a local primary grant", asyn
   assert.equal(fs.existsSync(path.join(home, ".aimgr", "secrets.json")), false);
 });
 
-test("derivePoolAccountStatus ignores a stale duplicate native Claude blocker when the stored bundle is still usable", () => {
+test("derivePoolAccountStatus respects a stored blocker even with a usable native Claude bundle", () => {
   const now = Date.now();
   const status = derivePoolAccountStatus({
     account: {
@@ -285,7 +285,7 @@ test("derivePoolAccountStatus ignores a stale duplicate native Claude blocker wh
     now,
   });
 
-  assert.equal(status.operatorStatus, "ready");
-  assert.equal(status.detailReason, "native_claude");
-  assert.equal(status.eligible, true);
+  assert.equal(status.operatorStatus, "blocked");
+  assert.match(status.reason, /duplicate Anthropic bundle/);
+  assert.equal(status.eligible, false);
 });

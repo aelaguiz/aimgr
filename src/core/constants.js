@@ -20,6 +20,10 @@ export const OPENAI_CODEX_PROVIDER = "openai-codex";
 
 export const ANTHROPIC_PROVIDER = "anthropic";
 
+export const OAUTH_REAUTH_REQUIRED_BLOCKED_REASON = "oauth_reauth_required";
+export const SUBSCRIPTION_INACTIVE_BLOCKED_REASON = "subscription_inactive";
+export const DISABLED_BY_OPERATOR_BLOCKED_REASON = "disabled_by_operator";
+
 export const ANTHROPIC_API_PROVIDER = "anthropic-api";
 export const OPENAI_API_PROVIDER = "openai-api";
 export const ANTHROPIC_ADMIN_PROVIDER = "anthropic-admin";

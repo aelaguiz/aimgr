@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { normalizeLabel } from '../../core/normalize.js';
 import { loadClaudeRuntime } from '../../coordination/claude-runtime.js';
 import { ensureClaudeAccountMetadata, readClaudeAccountMetadata } from '../../coordination/claude-metadata.js';
+import { getBlockedReason } from '../../core/account-block.js';
+import { readLocalAccountBlock, setRedisAccountBlock, writeLocalAccountBlock } from '../../coordination/account-block.js';
 import { acquireClaudeAssignmentLock, writeClaudeOfflineBinding } from '../../network/claude-offline-binding.js';
 import { closeRedisRuntime } from '../../coordination/runtime.js';
 import { buildCoordinationView } from '../../coordination/snapshot.js';
@@ -188,12 +190,17 @@ export async function handleLocalClaudeAuth(context) {
     // the newly verified route under SH, after enrollment's possible EX bind.
     const cacheGuard=await acquireClaudeAssignmentLock(homeDir,label,{waitForTransition:true});
     try {
-      const records=await readClaudeAccountMetadata(runtime.store);
+      let records=await readClaudeAccountMetadata(runtime.store);
       const confirmed=records.find(item=>item.label===label);
       if(!confirmed || confirmed.identity?.accountUuid!==identity.accountUuid || confirmed.identity?.organizationUuid!==identity.organizationUuid) throw new Error('Claude account changed before login completed.');
       const confirmedState=buildCoordinationView({credentials:[confirmed]},{localState:runtime.localState,provider:'anthropic'});
       if(JSON.stringify(resolveNativeAccountProfile({homeDir,state:confirmedState,label}))!==JSON.stringify(profile)) throw new Error('Claude route changed before login completed.');
       cacheGuard.assertOwned();
+      if (getBlockedReason(confirmed.policy?.reauth) || readLocalAccountBlock({ homeDir, provider: 'anthropic', label })) {
+        const block = await setRedisAccountBlock(runtime.store, { providers: ['anthropic'], label, reason: '' });
+        writeLocalAccountBlock({ homeDir, label, ...block });
+        records=await readClaudeAccountMetadata(runtime.store);
+      }
       writeJsonFileIfChanged(path.join(homeDir,'.aimgr','claude-account-metadata.json'), {schema:1,environmentBinding:runtime.environment.binding,credentials:records}, {mode:0o600});
       writeClaudeOfflineBinding(homeDir,label,{identity:confirmed.identity,...(confirmed.policy?.egress?{egress:confirmed.policy.egress}:{}),version:confirmed.version});
     } finally {await cacheGuard.release();}

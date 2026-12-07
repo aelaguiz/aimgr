@@ -518,7 +518,7 @@ test("Claude Redis views expose reauth_required without probing and preserve ord
   assert.equal(status.requestCount, 0);
   assert.equal(providerRequests, 0);
   const rendered = renderClaudeRedisAccountUsageStatus(status);
-  assert.match(rendered, /marked\s+NEEDS YOU.*aim claude login marked/);
+  assert.match(rendered, /marked\s+BLOCKED.*aim claude login marked/);
   assert.match(rendered, /expired\s+READY.*use now/);
   assert.doesNotMatch(rendered, /reauth_required|credential_expired/);
   const verbose = renderClaudeRedisAccountUsageStatus(status, { verbose: true });
@@ -627,7 +627,7 @@ test("Claude status ignores legacy credential leases, avoids web fallback, and r
   assert.ok(client.values.size > 0);
 });
 
-test("legacy maintenance failures cannot disable or appear as local Claude login failures", async () => {
+test("the shared block skips a local grant without exposing the legacy maintenance streak", async () => {
   const stuck = anthropicRecord("stuck");
   stuck.policy.reauth = {
     mode: "native-claude",
@@ -654,7 +654,9 @@ test("legacy maintenance failures cannot disable or appear as local Claude login
 
   const stuckAccount = byLabel.get("stuck");
   assert.equal(Object.hasOwn(stuckAccount, "maintenance"), false);
-  assert.equal(stuckAccount.authState, "usage_readable");
+  assert.equal(stuckAccount.authState, "reauth_required");
+  assert.equal(stuckAccount.blockedReason, "oauth_reauth_required");
+  assert.equal(stuckAccount.eligible, false);
   assert.equal(byLabel.get("plain").authState, "usage_readable");
   const verbose = renderClaudeRedisAccountUsageStatus(result, { verbose: true });
   assert.doesNotMatch(verbose, /maintenance stuck/);

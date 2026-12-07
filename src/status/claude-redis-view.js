@@ -1,4 +1,6 @@
 import { readClaudeAccountMetadata } from "../coordination/claude-metadata.js";
+import { recordClaudeSubscriptionRefusal } from "../coordination/account-block.js";
+import { getBlockedReason, isSubscriptionRefusalErrorMessage } from "../core/account-block.js";
 import { readClaudeEnvironment } from "../privacy/claude-environment.js";
 import { readLocalClaudeCredential } from "../credentials/claude-local.js";
 import { CLAUDE_ROUTE_ERROR_CODES, ClaudeRouteError } from "../network/claude-egress-policy.js";
@@ -375,12 +377,15 @@ function buildCredentialFacts(record, nowMs, { homeDir, environment, legacyAutho
   const subscriptionType = normalizePlan(summary?.subscriptionType);
   const rateLimitTier = normalizePlan(summary?.rateLimitTier);
   const evidence = normalizeBillingEvidence(record, nowMs);
-  const reauthRequired = legacyAuthority ? record?.policy?.reauth?.blockedReason === "oauth_reauth_required" : local?.status === "reauth_required";
+  const blockedReason = getBlockedReason(record?.policy?.reauth);
+  const reauthRequired = blockedReason === "oauth_reauth_required" || local?.status === "reauth_required";
   const scopes = Array.isArray(summary?.scopes) ? summary.scopes : [];
 
   let state;
   if (reauthRequired) {
     state = "reauth_required";
+  } else if (blockedReason) {
+    state = "blocked";
   } else if (local?.status === "identity_mismatch") {
     state = "identity_mismatch";
   } else if (local?.status === "local_auth_unavailable") {
@@ -412,6 +417,7 @@ function buildCredentialFacts(record, nowMs, { homeDir, environment, legacyAutho
     credential,
     accessToken: state === "credential_ready" ? summary.access : null,
     state,
+    blockedReason,
     credentialReady: state === "credential_ready",
     identityPolicyMatched: Boolean(accountIdentityKey && expectedEmail && expectedEmail === actualEmail),
     duplicateEligible: legacyAuthority ? Boolean(accountIdentityKey && expectedEmail && expectedEmail === actualEmail) : Boolean(duplicateIdentityKey),
@@ -533,7 +539,7 @@ function selectFacts(records, selectedLabels, nowMs, localOptions) {
     identityCounts.set(facts.duplicateIdentityKey, (identityCounts.get(facts.duplicateIdentityKey) ?? 0) + 1);
   }
   const factsByLabel = new Map(allFacts.map((facts) => {
-    if ((identityCounts.get(facts.duplicateIdentityKey) ?? 0) <= 1) {
+    if (facts.blockedReason || (identityCounts.get(facts.duplicateIdentityKey) ?? 0) <= 1) {
       return [facts.record.label, facts];
     }
     return [facts.record.label, {
@@ -843,6 +849,7 @@ export async function collectClaudeRedisAccountInventory({
       evidenceGrade: entry.evidenceGrade,
       evidenceAsOf: entry.evidenceAsOf,
       credentialReady: entry.credentialReady,
+      ...(entry.blockedReason ? { blockedReason: entry.blockedReason, operatorStatus: "blocked", eligible: false, countsTowardPool: false } : {}),
       identityPolicyMatched: entry.identityPolicyMatched,
       state: entry.credentialReady
         && cachedEntry
@@ -964,7 +971,8 @@ export async function collectClaudeRedisAccountUsageStatus({
       // Local protection wins over every cache return, including unsafe cache
       // files. A missing assignment is a broken privacy policy, not permission
       // to choose another account; a missing local profile is the agreed skip.
-      if (egress.mode === "missing_assignment") account = buildStaticAccount(accountFacts, "missing_proxy_assignment");
+      if (accountFacts.blockedReason) account = buildStaticAccount(accountFacts);
+      else if (egress.mode === "missing_assignment") account = buildStaticAccount(accountFacts, "missing_proxy_assignment");
       else if (hasNoLocalClaudeRoute({ egress })) account = buildStaticAccount(accountFacts, "proxy_profile_unavailable");
       const locked = lockSource === "redis" ? lockedLabels.has(account.label) : null;
       return {
@@ -973,6 +981,7 @@ export async function collectClaudeRedisAccountUsageStatus({
         poolEnabled: accountFacts?.record?.policy?.pool?.enabled !== false,
         credentialReady: accountFacts?.credentialReady === true,
         credentialState: accountFacts?.state ?? "unknown",
+        ...(accountFacts.blockedReason ? { blockedReason: accountFacts.blockedReason, operatorStatus: "blocked", eligible: false, countsTowardPool: false } : {}),
         credentialExpiresAt: accountFacts?.expiresAt ?? null,
         locked,
         lock: {
@@ -1142,14 +1151,24 @@ export async function collectClaudeRedisAccountUsageStatus({
             ok: false,
             status: error?.name === "AbortError" || error?.name === "TimeoutError" ? "timeout" : "error",
             ...(error instanceof ClaudeRouteError ? { routeError: error.code } : {}),
+            ...(isSubscriptionRefusalErrorMessage(error?.message) ? { error: error.message } : {}),
           };
+        }
+        const refusal = await recordClaudeSubscriptionRefusal({
+          homeDir, label: entry.record.label, store: redisStore, text: snapshot?.error, connectRedisStoreImpl,
+        });
+        if (refusal) {
+          entry.blockedReason = refusal;
+          entry.state = refusal === "oauth_reauth_required" ? "reauth_required" : "blocked";
+          entry.credentialReady = false;
+          return { facts: entry, account: buildStaticAccount(entry) };
         }
         return { facts: entry, account: buildLiveAccount(entry, snapshot, cachedEntry, nowMs, { forAccountSwitch }) };
       },
     );
     for (const { facts: entry, account } of refreshed) {
       accountsByLabel.set(entry.record.label, account);
-      cacheEntries.set(entry.record.label, toCacheEntry(account, entry));
+      if (!entry.blockedReason) cacheEntries.set(entry.record.label, toCacheEntry(account, entry));
     }
 
     try {
@@ -1202,7 +1221,7 @@ export function findOverallWeeklyWindow(usage) {
 
 export function assertClaudeUsageRoutes(result) {
   for (const account of result?.accounts ?? []) {
-    if (account?.poolEnabled === false) continue;
+    if (account?.poolEnabled === false || account?.blockedReason) continue;
     if (hasNoLocalClaudeRoute(account) && account?.errorKind === "proxy_profile_unavailable") continue;
     if (CLAUDE_ROUTE_ERROR_CODES.has(account?.errorKind)) {
       throw new ClaudeRouteError(account.errorKind, { label: account.label });
@@ -1223,6 +1242,7 @@ export function selectLeastUsedUnlockedClaudeAccount(result, { preset, requireIn
       // Admission still checks the reconciled credential at launch; keep the
       // route-error check above this filter so outages cannot trigger failover.
       account?.poolEnabled !== false
+      && !account?.blockedReason
       && !hasNoLocalClaudeRoute(account)
       && (!requireIndividualOAuth || CLAUDE_ADMITTED_PLANS.includes(account?.subscriptionType))
       && account?.locked === false
@@ -1435,6 +1455,10 @@ export function describeClaudeOperatorState(account, nowMs) {
   const credentialState = typeof account?.credentialState === "string" ? account.credentialState : "";
   const label = typeof account?.label === "string" ? account.label : "account";
 
+  if (account?.blockedReason) {
+    return { status: "BLOCKED", next: account.blockedReason === "oauth_reauth_required"
+      ? `aim claude login ${label}` : account.blockedReason };
+  }
   if (hasNoLocalClaudeRoute(account)) return { status: "NO ROUTE", next: "don't have a route to this account" };
   const proxyProblem = claudeProxyHealthProblem(account);
   if (proxyProblem) return proxyProblem;
@@ -1575,6 +1599,7 @@ export function buildClaudeStatusAccountTable(result) {
       }),
       usage: projectClaudeUsageMoney(account.usage),
       money: resolveAccountMoney({ provider: ANTHROPIC_PROVIDER }, { ...account.usage, status: account.authState }),
+      ...(account.blockedReason ? { blockedReason: account.blockedReason, eligible: false } : {}),
       ...(account.countsTowardPool === false ? { countsTowardPool: false } : {}),
     };
   });

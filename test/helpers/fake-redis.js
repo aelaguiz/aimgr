@@ -70,6 +70,25 @@ export class FakeRedisClient {
   async eval(script, { keys = [], arguments: args = [] } = {}) {
     const [key, targetKey] = keys;
     this.expireIfNeeded(key);
+    if (script.includes("AIMGR_ACCOUNT_BLOCK_V1")) {
+      const matches = keys.filter(key => this.values.has(key));
+      if (matches.length > 1) return "ambiguous";
+      if (!matches.length) return "missing";
+      const [key] = matches;
+      const item = JSON.parse(this.values.get(key));
+      const reauth = (item.policy ??= {}).reauth ??= {};
+      const [next, mode, observedAt] = args;
+      const reason = mode === "preserve" && reauth.blockedReason?.trim() ? reauth.blockedReason : next;
+      if (reason ? reauth.blockedReason !== reason : reauth.blockedReason !== undefined) {
+        if (reason) reauth.blockedReason = reason;
+        else delete reauth.blockedReason;
+        item.version = (item.version ?? 0) + 1;
+        item.updatedAt = observedAt;
+        item.updatedBy = "aimgr-cli";
+        this.values.set(key, JSON.stringify(item));
+      }
+      return JSON.stringify({ provider: item.provider, version: item.version, reason });
+    }
     if (script.includes("AIMGR_WEEKLY_USAGE_V1")) {
       const sample = JSON.parse(args[0]);
       const cutoff = Number(args[1]);
@@ -193,7 +212,9 @@ export class FakeRedisClient {
         const item=JSON.parse(raw);
         if(item.provider!==args[1] || typeof item.label!=="string" || recordKey!==args[0]+item.label) throw new Error("invalid Claude metadata index");
         const p=item.policy ?? {},i=item.identity ?? {};
-        result.push({provider:item.provider,label:item.label,version:item.version,identity:{accountUuid:i.accountUuid,emailAddress:i.emailAddress,organizationUuid:i.organizationUuid},policy:{egress:p.egress,expect:p.expect,browser:p.browser,pool:p.pool}});
+        const reason = typeof p.reauth?.blockedReason === "string" ? p.reauth.blockedReason.trim() : "";
+        result.push({provider:item.provider,label:item.label,version:item.version,identity:{accountUuid:i.accountUuid,emailAddress:i.emailAddress,organizationUuid:i.organizationUuid},policy:{egress:p.egress,expect:p.expect,browser:p.browser,pool:p.pool,
+          reauth: reason ? { blockedReason: /^[a-z0-9_]+$/.test(reason) ? reason : "account_blocked" } : undefined}});
       }
       return JSON.stringify(result);
     }
@@ -229,8 +250,10 @@ export class FakeRedisClient {
           throw new Error("invalid Codex metadata index");
         }
         const policy = item.policy ?? {};
+        const reason = typeof policy.reauth?.blockedReason === "string" ? policy.reauth.blockedReason.trim() : "";
         result.push({ label: item.label, accountId: item.identity?.accountId,
-          policy: { egress: policy.egress, expect: policy.expect, browser: policy.browser, pool: policy.pool } });
+          policy: { egress: policy.egress, expect: policy.expect, browser: policy.browser, pool: policy.pool,
+            reauth: reason ? { blockedReason: /^[a-z0-9_]+$/.test(reason) ? reason : "account_blocked" } : undefined } });
       }
       return JSON.stringify(result);
     }

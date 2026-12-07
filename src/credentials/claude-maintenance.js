@@ -3,6 +3,8 @@ import { acquireClaudeStateGuard } from "../privacy/claude-state-migration.js";
 import { ClaudeRouteError } from "../network/claude-egress-policy.js";
 import { resolveNativeAccountProfile } from "../network/claude-native-route.js";
 import { ANTHROPIC_PROVIDER } from "../core/constants.js";
+import { getBlockedReason } from "../core/account-block.js";
+import { recordClaudeSubscriptionRefusal } from "../coordination/account-block.js";
 import { isObject, normalizeLabel } from "../core/normalize.js";
 import { parseExpiresAtToMs } from "../core/time.js";
 import { acquireRedisCredentialLease } from "../coordination/redis-credential-lease.js";
@@ -415,8 +417,9 @@ export async function maintainRedisClaudeCredential(context, {
         && Object.keys(record.credential).length > 0;
       if (!record) {
         result = maintenanceResult("skipped", "record_missing");
-      } else if (record.policy?.reauth?.blockedReason === "oauth_reauth_required") {
-        result = maintenanceResult("skipped", "reauth_already_required");
+      } else if (getBlockedReason(record.policy?.reauth)) {
+        const reason = getBlockedReason(record.policy.reauth);
+        result = maintenanceResult("skipped", reason === "oauth_reauth_required" ? "reauth_already_required" : reason);
       } else if (!credentialLoaded) {
         result = maintenanceResult("skipped", "credential_missing");
       } else if (!hasCompleteClaudeNativeBundle(record.credential)) {
@@ -533,6 +536,7 @@ export async function maintainRedisClaudeCredential(context, {
             timeoutMs: maintenanceTimeoutMs(deadlineMs),
             deadlineMs,
             signal,
+            captureOutput: true,
           });
         } catch (error) {
           launchError = error;
@@ -541,13 +545,18 @@ export async function maintainRedisClaudeCredential(context, {
           throw maintenanceFailure("client_timeout", launchError);
         }
 
-        const postRunSync = await syncLiveClaudeRotationBackToLabelFromStorage({
+        const refusal = await recordClaudeSubscriptionRefusal({
+          homeDir, label: normalizedLabel, store: runtime.store, state: runtime.state,
+          text: `${launchResult?.stdout ?? ""} ${launchResult?.stderr ?? ""} ${launchResult?.error?.message ?? ""} ${launchError?.message ?? ""}`,
+        });
+        if (refusal) await refreshRedisRuntimeSnapshot(runtime);
+        const postRunSync = refusal ? null : await syncLiveClaudeRotationBackToLabelFromStorage({
           state: runtime.state,
           label: normalizedLabel,
           descriptor,
           nowMs,
         });
-        if (postRunSync.status === "candidate") {
+        if (postRunSync?.status === "candidate") {
           await assertLeaseOwned(lease);
           await publishMaintenanceCandidate({
             runtime,
@@ -568,7 +577,9 @@ export async function maintainRedisClaudeCredential(context, {
               : launchResult?.status !== 0
                 ? "client_failed"
                 : null;
-        if (launchRetryReason) {
+        if (refusal) {
+          result = maintenanceResult("skipped", refusal);
+        } else if (launchRetryReason) {
           writeClaudeMaintenanceLocalState({
             homeDir,
             runtime,

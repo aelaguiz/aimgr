@@ -26,6 +26,7 @@ import { resolveClaudeAppStatePath, resolveClaudeAuthFilePath, resolveManagedCla
 import { appendAnthropicHistory, buildAnthropicExhaustionHistoryEntries, recordAnthropicBlockedSelectionHistory } from "../pool/history.js";
 import { collectAnthropicPoolStatus, getAnthropicPoolLabels, pickNextBestLocalCliPoolLabel, rankPoolCandidates } from "../pool/ranking.js";
 import { assertNoClaudeRouteErrors, probeUsageSnapshotsByProvider } from "../pool/usage.js";
+import { getBlockedReason } from "../core/account-block.js";
 import { getClaudeTargetState } from "../state/accounts.js";
 import { parseTimestampLikeToMs } from "../state/demand.js";
 import { ensureStateShape } from "../state/schema.js";
@@ -387,6 +388,8 @@ function applyClaudeCliFromStateLocked({ label, homeDir }, state) {
   if (provider !== ANTHROPIC_PROVIDER) {
     throw new Error(`Refusing to activate non-Claude label=${normalizedLabel} provider=${provider || "unknown"}.`);
   }
+  const blockedReason = getBlockedReason(account.reauth);
+  if (blockedReason) throw new Error(`Claude ${normalizedLabel} is blocked (${blockedReason}).`);
 
   const claudeDir = resolveManagedClaudeDir({ homeDir });
   const active = readClaudeActiveAppState({ configDir: claudeDir,
@@ -492,7 +495,7 @@ export async function activateClaudePoolSelection({
 }) {
   ensureStateShape(state);
   const observedAt = new Date().toISOString();
-  const usageByProvider = await probeUsageSnapshotsByProviderImpl(state, { env });
+  const usageByProvider = await probeUsageSnapshotsByProviderImpl(state, { env, homeDir });
   const usageByLabel = usageByProvider[ANTHROPIC_PROVIDER];
   assertNoClaudeRouteErrors(usageByLabel);
   const poolStatus = collectAnthropicPoolStatus({

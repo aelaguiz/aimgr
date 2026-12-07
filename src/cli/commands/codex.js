@@ -5,6 +5,8 @@ import lockfile from "proper-lockfile";
 import { resolveCodexWatchThresholdPct } from "../../core/watch-options.js";
 import { resolveCodexWatchIntervalSeconds } from "../../core/watch-options.js";
 import { getRedisConfig } from "../../config/aimgr-config.js";
+import { getBlockedReason } from "../../core/account-block.js";
+import { readLocalAccountBlock, setRedisAccountBlock, writeLocalAccountBlock } from "../../coordination/account-block.js";
 import { closeRedisStore, connectRedisStore, readApiCredentialRecord, REDIS_CONNECTION_POLICY_ONE_SHOT } from "../../coordination/redis-store.js";
 import { closeRedisRuntime, writeRedisLocalStateFromView } from "../../coordination/runtime.js";
 import { readOpenAiBudgetSpend } from "../../pool/budget-spend.js";
@@ -617,6 +619,11 @@ async function handleCodexLocalLogin(context) {
     if (runtime.environment.binding !== environment.binding) throw new Error("The local Codex environment changed during login. Sign in again on this machine.");
     await ensureCodexAccountMetadata(runtime.store, { label, accountId: credential.accountId });
     saveLocalCodexLogin({ homeDir: context.homeDir, env: context.env, environment: runtime.environment, label, accountId: credential.accountId }, credential);
+    if (getBlockedReason(runtime.state.accounts[label]?.reauth)
+      || readLocalAccountBlock({ homeDir: context.homeDir, provider: OPENAI_CODEX_PROVIDER, label })) {
+      const block = await setRedisAccountBlock(runtime.store, { providers: [OPENAI_CODEX_PROVIDER], label, reason: "" });
+      writeLocalAccountBlock({ homeDir: context.homeDir, label, ...block });
+    }
     const result = { type: "result", ok: true, label, provider: OPENAI_CODEX_PROVIDER, authority: "environment-local" };
     if (context.opts.manualCallbackStdio || context.opts.json) writeJsonLine(context.stdout, result);
     else context.stdout.write(`Codex ${label} is signed in on this machine.\n`);

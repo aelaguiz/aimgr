@@ -4,14 +4,18 @@ import { readLocalClaudeCredential, markLocalClaudeGrantRejected } from './claud
 import { resolveNativeAccountProfile } from '../network/claude-native-route.js';
 import { ClaudeRouteError } from '../network/claude-egress-policy.js';
 import { runClaudeCliNoninteractive, prepareClaudeCliLaunch } from '../targets/claude-runner.js';
+import { getBlockedReason } from '../core/account-block.js';
+import { recordClaudeSubscriptionRefusal } from '../coordination/account-block.js';
 
 // Native refreshes its own local grant under its own refresh lock. AIM never
 // projects a token before this request or publishes the resulting rotation.
 export async function maintainLocalClaudeCredential(context, {
-  metadata, environment, state, force = false, timeoutMs = 30_000, deadlineMs = null, propagateRouteErrors = false,
+  metadata, environment, state, store, force = false, timeoutMs = 30_000, deadlineMs = null, propagateRouteErrors = false,
 }) {
   const { homeDir, label = metadata.label } = context;
   const options = { homeDir, label, metadata, environment };
+  const blocked = getBlockedReason(metadata.policy?.reauth);
+  if (blocked) return { outcome: 'skipped', reason: blocked };
   let guard;
   try {
     let before = readLocalClaudeCredential(options);
@@ -43,6 +47,11 @@ export async function maintainLocalClaudeCredential(context, {
     guard.assertOwned();
     const after = readLocalClaudeCredential(options);
     if (after.owner?.grant?.id !== before.owner.grant.id) return {outcome:'retryable',reason:'local_login_changed'};
+    const refusal = await recordClaudeSubscriptionRefusal({
+      homeDir, label, store, state, connectRedisStoreImpl: context.connectRedisStoreImpl,
+      text: `${result?.stdout ?? ''} ${result?.stderr ?? ''} ${result?.error?.message ?? ''}`,
+    });
+    if (refusal) return { outcome: 'skipped', reason: refusal };
     const explicitlyRejected = /(?:invalid_grant|invalid refresh token|refresh token (?:has )?(?:expired|revoked)|login expired)/i.test(`${result?.stdout ?? ''} ${result?.stderr ?? ''}`);
     if (explicitlyRejected || after.status === 'reauth_required') {
       await markLocalClaudeGrantRejected({...options,grantId:before.owner.grant.id,generation:before.generation});
@@ -53,6 +62,10 @@ export async function maintainLocalClaudeCredential(context, {
     return {outcome:before.generation !== after.generation ? 'refreshed' : 'unchanged',reason:before.generation !== after.generation ? 'credential_rotated' : 'tokens_unchanged'};
   } catch (error) {
     if (propagateRouteErrors && error instanceof ClaudeRouteError) throw error;
+    const refusal = await recordClaudeSubscriptionRefusal({
+      homeDir, label, store, state, connectRedisStoreImpl: context.connectRedisStoreImpl, text: error?.message,
+    });
+    if (refusal) return { outcome: 'skipped', reason: refusal };
     return {outcome:'retryable',reason:'local_maintenance_unavailable'};
   } finally { await guard?.release(); }
 }

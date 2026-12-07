@@ -252,7 +252,7 @@ test("auth maintain refreshes Claude and only local Codex grants without reading
       "provider=anthropic authority=environment-local label=claude-due outcome=refreshed reason=credential_rotated\n"
       + "provider=openai-codex authority=environment-local label=codex-due outcome=refreshed reason=ready\n"
       + "provider=openai-codex authority=environment-local label=codex-fresh outcome=skipped reason=login_required\n"
-      + "provider=openai-codex authority=environment-local label=codex-terminal outcome=skipped reason=login_required\n"
+      + "provider=openai-codex authority=environment-local label=codex-terminal outcome=skipped reason=reauth_already_required\n"
       + "refreshed=2 unchanged=0 reauth_required=0 retryable=0 skipped=4\n",
     exitCode: 0,
   });
@@ -483,9 +483,10 @@ for (const scenario of ["missing-profile", "legacy-blocked", "legacy-missing-cre
         rotateProjectedClaudeCredential(configDir,{accessToken:"LOCAL_ROTATED",refreshToken:"LOCAL_ROTATED_REFRESH",expiresAt:Date.now()+7200000});
         return {status:0,signal:null,timedOut:false};
       }});
-      assert.match(result.stdout,scenario==="missing-profile"?/outcome=retryable reason=local_maintenance_unavailable/:/outcome=refreshed reason=credential_rotated/);
-      assert.equal(runs,scenario==="missing-profile"?0:1);
-      assert.equal(await runtime.client.get(runtime.store.keys.credential(current)),sharedBefore,"local maintenance must ignore legacy auth policy and never mutate the shared legacy grant");
+      assert.match(result.stdout, scenario === "missing-profile" ? /outcome=retryable reason=local_maintenance_unavailable/
+        : scenario === "legacy-blocked" ? /outcome=skipped reason=oauth_reauth_required/ : /outcome=refreshed reason=credential_rotated/);
+      assert.equal(runs, scenario === "legacy-missing-credential" ? 1 : 0);
+      assert.equal(await runtime.client.get(runtime.store.keys.credential(current)),sharedBefore,"local maintenance must preserve the shared legacy grant and policy");
       assert.deepEqual(readClaudeOfflineBinding(runtime.home,"ordinary"),{required:true,invalidated:true});
       await assert.rejects(runCli(["claude","run","ordinary","--home",runtime.home],{...deps,
         connectRedisStoreImpl:async()=>{throw new Error("Redis offline");},runClaudeCliImpl:()=>assert.fail("invalidated offline assignment reached native")}),/offline.*metadata|metadata.*offline|no verified local account metadata/);

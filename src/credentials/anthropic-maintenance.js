@@ -1,4 +1,5 @@
 import { ensureAccountShape, resolveBrowserBinding } from "../browser/bindings.js";
+import { getBlockedReason } from "../core/account-block.js";
 import { getAnthropicCredential } from "../browser/seed.js";
 import { normalizeLabel, normalizeProviderId } from "../core/normalize.js";
 import { hasCompleteClaudeNativeBundle } from "./claude-bundle.js";
@@ -46,7 +47,7 @@ export function recordAccountMaintenanceSuccess(state, label, { homeDir, observe
   const reauth = getAccountReauthState(state, label, { create: true });
   reauth.lastAttemptAt = verifiedAt;
   reauth.lastVerifiedAt = verifiedAt;
-  if (Object.hasOwn(reauth, "blockedReason")) {
+  if (isAnthropicDuplicateNativeBundleErrorMessage(reauth.blockedReason)) {
     delete reauth.blockedReason;
   }
 
@@ -67,7 +68,7 @@ export function recordAccountMaintenanceFailure(state, label, { observedAt, bloc
   if (isAnthropicDuplicateNativeBundleErrorMessage(reauth.blockedReason)) {
     delete reauth.blockedReason;
   }
-  if (typeof blockedReason === "string" && blockedReason.trim()) {
+  if (!getBlockedReason(reauth) && typeof blockedReason === "string" && blockedReason.trim()) {
     reauth.blockedReason = blockedReason.trim();
   }
 }

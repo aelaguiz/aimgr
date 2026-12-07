@@ -1,11 +1,11 @@
 import path from "node:path";
 import { normalizeInteractiveOAuthMode } from "../browser/bindings.js";
 import { parseExpiresAtToMs } from "../core/time.js";
-import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER, REAUTH_MODE_MANUAL_CALLBACK } from "../core/constants.js";
+import { ANTHROPIC_PROVIDER, OAUTH_REAUTH_REQUIRED_BLOCKED_REASON, OPENAI_CODEX_PROVIDER, REAUTH_MODE_MANUAL_CALLBACK } from "../core/constants.js";
+import { getBlockedReason } from "../core/account-block.js";
 import { isObject, normalizeLabel, normalizeProviderId } from "../core/normalize.js";
 import { buildClaudeCredentialSummaryFromBundle, hasCompleteClaudeNativeBundle } from "../credentials/claude-bundle.js";
 import { getAnthropicCredentialView } from "../credentials/anthropic.js";
-import { resolveAnthropicBlockedReasonForStatus } from "../credentials/claude-native.js";
 import { hasCodexUsageStop, isCodexPlanLimitReached } from "./money.js";
 
 export function derivePoolAccountStatus({ account, label, credentials, browserFacts, now }) {
@@ -15,7 +15,17 @@ export function derivePoolAccountStatus({ account, label, credentials, browserFa
   const browser = isObject(normalizedAccount.browser) ? normalizedAccount.browser : {};
   const provider = normalizeProviderId(normalizedAccount.provider);
   const browserMode = normalizeInteractiveOAuthMode(reauth.mode);
-  const blockedReason = typeof reauth.blockedReason === "string" ? reauth.blockedReason.trim() : "";
+  const blockedReason = getBlockedReason(reauth);
+  if (blockedReason) {
+    const needsLogin = blockedReason === OAUTH_REAUTH_REQUIRED_BLOCKED_REASON;
+    return {
+      operatorStatus: "blocked",
+      ...(needsLogin ? { detailReason: "reauth_required" } : {}),
+      eligible: false,
+      actionRequired: needsLogin ? "run_aim_label" : "fix_blocker",
+      reason: blockedReason,
+    };
+  }
   const conflictReason = typeof browser.conflictReason === "string" ? browser.conflictReason.trim() : "";
   const expectedEmail =
     typeof normalizedAccount.expect?.email === "string" ? normalizedAccount.expect.email.trim().toLowerCase() : "";
@@ -44,34 +54,7 @@ export function derivePoolAccountStatus({ account, label, credentials, browserFa
     && (provider !== OPENAI_CODEX_PROVIDER || typeof credential.accountId === "string" && credential.accountId.trim());
   const hasCompleteClaudeBundle =
     provider !== ANTHROPIC_PROVIDER || hasCompleteClaudeNativeBundle(credential);
-  const effectiveAnthropicBlockedReason =
-    provider === ANTHROPIC_PROVIDER
-      ? resolveAnthropicBlockedReasonForStatus({
-          blockedReason,
-          hasFreshCredentials,
-          hasCompleteClaudeBundle,
-        })
-      : blockedReason;
-
-  if (blockedReason === "oauth_reauth_required") {
-    return {
-      operatorStatus: "reauth",
-      detailReason: "reauth_required",
-      eligible: false,
-      actionRequired: "run_aim_label",
-      reason: "OAuth refresh is no longer usable; run the existing AIM login flow.",
-    };
-  }
-
   if (provider === ANTHROPIC_PROVIDER) {
-    if (effectiveAnthropicBlockedReason) {
-      return {
-        operatorStatus: "blocked",
-        eligible: false,
-        actionRequired: "fix_blocker",
-        reason: effectiveAnthropicBlockedReason,
-      };
-    }
     if (expectedEmail && storedEmail && expectedEmail !== storedEmail) {
       return {
         operatorStatus: "blocked",
@@ -130,15 +113,6 @@ export function derivePoolAccountStatus({ account, label, credentials, browserFa
       reason: `Browser identity ${browserEmail} does not match expected ${expectedEmail}.`,
     };
   }
-  if (blockedReason) {
-    return {
-      operatorStatus: "blocked",
-      eligible: false,
-      actionRequired: "fix_blocker",
-      reason: blockedReason,
-    };
-  }
-
   if (!hasFreshCredentials) {
     return {
       operatorStatus: "reauth",

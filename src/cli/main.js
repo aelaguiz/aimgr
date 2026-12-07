@@ -75,6 +75,7 @@ export async function main(argv, injectedDeps = {}) {
           fetchJsonWithTimeoutImpl,
           homeDir,
           env: options.env ?? deps.env,
+          connectRedisStoreImpl: options.connectRedisStoreImpl ?? deps.connectRedisStoreImpl,
         })
       : undefined);
   const homeDir = cmd === "credential-helper" && opts.home === undefined && !parseEnv.HOME

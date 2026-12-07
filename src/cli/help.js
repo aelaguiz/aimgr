@@ -34,6 +34,8 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "  aim rebalance hermes   # choose pooled Codex assignments for live Hermes homes",
     "  aim auth write hermes <label> --auth-file <abs-path>  # write Hermes auth.json only",
     "  aim auth maintain     # refresh due machine-local Claude and Codex OAuth credentials once",
+    "  aim auth disable <label> [--provider <provider>] [--reason <reason>]  # remove an account from rotation across the cluster",
+    "  aim auth enable <label> [--provider <provider>]  # return a blocked account to normal eligibility checks",
     "  aim agy login <label>  # enroll a Google account using the official Antigravity CLI",
     "  aim agy status [<label>] [--json]  # inspect Antigravity connections and quota on this machine",
     "  aim agy privacy status [--json]  # verify the local approved Antigravity runtime without launching it",

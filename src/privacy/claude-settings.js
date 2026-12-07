@@ -363,6 +363,7 @@ export function composeClaudePrivacySettings({
   cwd,
   defaultFlagSettings = {},
   requiredHooks = {},
+  subscriptionHook = null,
   providerEnvironment = {},
   protectedAccount,
   nativeTempDirectory = path.resolve(cwd ?? ".", process.env.CLAUDE_CODE_TMPDIR || os.tmpdir(), `claude-${process.getuid?.() ?? 0}`),
@@ -401,6 +402,10 @@ export function composeClaudePrivacySettings({
       seen.add(key);
       return true;
     })];
+  }
+  if (subscriptionHook && settings.disableAllHooks !== true
+    && (hooks.StopFailure === undefined || Array.isArray(hooks.StopFailure))) {
+    hooks.StopFailure = [...(hooks.StopFailure ?? []), subscriptionHook];
   }
   const critical = claudeCriticalSettings({ protectedAccount });
   const composed = {

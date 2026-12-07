@@ -20,7 +20,7 @@ async function checkBoundary(t,store) {
  store.client.eval=async(...args)=>{const reply=await original(...args);replies.push(reply);return reply;};
  const metadata=await readClaudeAccountMetadata(store);
  assert.equal(metadata[0].identity.organizationUuid,identity.organizationUuid);
- assert.deepEqual(metadata[0].credential,{});assert.equal(metadata[0].policy.reauth,undefined);assert.equal(metadata[0].health.status,'candidate');
+ assert.deepEqual(metadata[0].credential,{});assert.deepEqual(metadata[0].policy.reauth,{blockedReason:'oauth_reauth_required'});assert.equal(metadata[0].health.status,'candidate');
  assert.equal(JSON.stringify(replies).includes('SYNTHETIC_FOREIGN'),false);
  const homeDir=fs.mkdtempSync(path.join(os.tmpdir(),'aim-claude-metadata-'));t.after(()=>fs.rmSync(homeDir,{recursive:true,force:true}));
  writeAimgrConfig({homeDir,config:{redis:{url:'redis://localhost:6379',keyPrefix:store.keyPrefix}}});

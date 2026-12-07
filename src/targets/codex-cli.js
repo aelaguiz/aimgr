@@ -13,6 +13,7 @@ import { pickCodexWorkspaceCreditLabel, pickLeastUsedCodexPoolLabel, pickNextBes
 import { collectCodexUsageSnapshots, probeUsageSnapshotsByProvider } from "../pool/usage.js";
 import { discoverStatusConfiguredOpenclawCodexAgents, getCodexTargetState, getOpenclawAssignments, getOpenclawTargetState } from "../state/accounts.js";
 import { ensureStateShape } from "../state/schema.js";
+import { getBlockedReason } from "../core/account-block.js";
 
 export function applyCodexCliFromState({ label, homeDir, env = {} }, state) {
   ensureStateShape(state);
@@ -20,6 +21,8 @@ export function applyCodexCliFromState({ label, homeDir, env = {} }, state) {
   const account = state.accounts[normalizedLabel];
   if (!account) throw new Error(`Unknown Codex label: ${normalizedLabel}.`);
   if (normalizeProviderId(account.provider) !== OPENAI_CODEX_PROVIDER) throw new Error(`Refusing to activate non-Codex label=${normalizedLabel}.`);
+  const blockedReason = getBlockedReason(account.reauth);
+  if (blockedReason) throw new Error(`Codex ${normalizedLabel} is blocked (${blockedReason}).`);
   const selected = getCodexCredential(state, normalizedLabel);
   if (selected?.authority !== CODEX_LOCAL_AUTHORITY) throw new Error(`Sign in on this machine with \`aim codex login ${normalizedLabel}\` before using this Codex account.`);
   const environment = state.codexEnvironment ?? readCodexEnvironment();

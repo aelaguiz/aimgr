@@ -1,4 +1,5 @@
 import { assertClaudeCredentialExportable } from "./claude-local.js";
+import { getBlockedReason } from "../core/account-block.js";
 import { createHash } from "node:crypto";
 import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER, XAI_PROVIDER } from "../core/constants.js";
 import { isObject, normalizeLabel, normalizeProviderId } from "../core/normalize.js";
@@ -152,7 +153,7 @@ function credentialView(record) {
 
 function validateRecord(record, { nowMs, requireFresh = false } = {}) {
   if(record?.provider === ANTHROPIC_PROVIDER) { try { assertClaudeCredentialExportable(record.credential); } catch { fail("credential_incomplete"); } }
-  if (record?.policy?.reauth?.blockedReason === "oauth_reauth_required") {
+  if (getBlockedReason(record?.policy?.reauth)) {
     fail("reauth_required");
   }
   const credential = credentialView(record);
@@ -259,6 +260,7 @@ export async function maintainRedisCodexCredential(context, {
       provider: OPENAI_CODEX_PROVIDER,
       label: normalizedLabel,
     });
+    if (getBlockedReason(record.policy?.reauth)) fail("reauth_required");
     const missingRefreshMaterial = typeof record?.credential?.refresh !== "string"
       || !record.credential.refresh.trim()
       || typeof record?.credential?.accountId !== "string"

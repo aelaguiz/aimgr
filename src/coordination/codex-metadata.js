@@ -16,8 +16,13 @@ for _,key in ipairs(keys) do
     end
     local policy=item.policy or {}
     local identity=item.identity or {}
+    local reason=type(policy.reauth)=='table' and policy.reauth.blockedReason
+    if type(reason)=='string' and reason:find('%S') then
+      reason=reason:match('^%s*([a-z0-9_]+)%s*$') or 'account_blocked'
+    else reason=nil end
     table.insert(out,{label=item.label,accountId=identity.accountId,
-      policy={egress=policy.egress,expect=policy.expect,browser=policy.browser,pool=policy.pool}})
+      policy={egress=policy.egress,expect=policy.expect,browser=policy.browser,pool=policy.pool,
+        reauth=reason and {blockedReason=reason} or nil}})
   end
 end
 return cjson.encode(out)

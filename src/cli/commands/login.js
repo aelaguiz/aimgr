@@ -3,6 +3,7 @@ import { normalizeLabel, isObject } from "../../core/normalize.js";
 import { resolveSupportedProviderFromInput } from "../../credentials/oauth.js";
 import { loginXaiDevice, storeXaiLoginCredential } from "../../credentials/xai-login.js";
 import { publishMaintainedCredential } from "../../coordination/login-publish.js";
+import { readLocalAccountBlock, writeLocalAccountBlock } from "../../coordination/account-block.js";
 import { closeRedisRuntime, loadRedisRuntime, writeRedisLocalStateFromView } from "../../coordination/runtime.js";
 import { REDIS_CONNECTION_POLICY_LEASED } from "../../coordination/redis-store.js";
 import { sanitizeForStatus } from "../../core/sanitize.js";
@@ -57,9 +58,13 @@ async function performRedisXaiLogin(context, { store, snapshot, state, localStat
     label,
     provider: XAI_PROVIDER,
     observedAt: new Date(nowMs).toISOString(),
+    explicitLogin: true,
   });
   if (!published.ok) {
     throw new Error(`Redis publish failed for label=${label}: ${published.credential?.code ?? "unknown"}`);
+  }
+  if (readLocalAccountBlock({ homeDir, provider: XAI_PROVIDER, label })) {
+    writeLocalAccountBlock({ homeDir, provider: XAI_PROVIDER, label, reason: "", version: published.credential.record.version });
   }
   writeRedisLocalStateFromView({ homeDir, state, localState });
   return {

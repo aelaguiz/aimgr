@@ -34,6 +34,8 @@ import { loadLocalState } from "../state/local-state.js";
 import { readClaudeCliTargetStatus } from "../targets/claude-status.js";
 import { readCodexCliTargetStatus } from "../targets/codex-cli.js";
 import { collectClaudeRedisAccountUsageStatus, formatClaudePlan, recentClaudeUsageMoney } from "./claude-redis-view.js";
+import { getBlockedReason } from "../core/account-block.js";
+import { readLocalAccountBlock } from "../coordination/account-block.js";
 import { describeClaudeEgress, projectClaudeEgress, claudeProxyHealthProblem, hasNoLocalClaudeRoute } from "./claude-egress.js";
 import { includeAgyRoster, parseAgyStatusReport } from "./agy-view.js";
 import { collectAgyUsageStatus } from "./agy-usage.js";
@@ -176,6 +178,7 @@ function projectStatusAccount(value) {
   const account = {
     label,
     provider,
+    ...(safeToken(value?.blockedReason) ? { blockedReason: safeToken(value.blockedReason) } : {}),
     ...(provider === OPENAI_CODEX_PROVIDER && /^[a-f0-9]{64}$/.test(value?.localAccountKey ?? "") ? { localAccountKey: value.localAccountKey } : {}),
     plan: typeof value?.plan === "string" && /^[a-z0-9_]+(?:\/[a-z0-9_]+)?$/.test(value.plan) ? value.plan : null,
     ...(provider === ANTHROPIC_PROVIDER ? { egress: projectClaudeEgress(value?.egress) } : {}),
@@ -412,6 +415,11 @@ function buildCodexAccounts({ snapshot, usageByLabel, lockedLabels, lockSource, 
       credentialStatus: credentials.status,
       lockStatus,
     });
+    const blockedReason = getBlockedReason(record.policy?.reauth);
+    if (blockedReason) {
+      account.blockedReason = blockedReason;
+      account.operator = { status: "blocked", eligible: false };
+    }
     if (account.usage.credits?.balanceVisible) {
       const priorBalance = previousCodexCreditBalance(readCodexCreditBalance(account.usage), [
         readCodexCreditBalance(priorAccount?.usage), priorAccount?.previousCreditBalance,
@@ -431,9 +439,10 @@ function buildClaudeAccounts(claudeStatus) {
     const row = {
       label: account.label,
       provider: ANTHROPIC_PROVIDER,
+      ...(account.blockedReason ? { blockedReason: account.blockedReason } : {}),
       plan: formatClaudePlan(account),
       egress: projectClaudeEgress(account.egress),
-      operator: {
+      operator: account.blockedReason ? { status: "blocked", eligible: false } : {
         status: hasNoLocalClaudeRoute(account) ? "no_route" : proxyProblem ? proxyProblem.status.toLowerCase().replaceAll(" ", "_") : launchable ? "ready" : account.credentialState === "reauth_required" ? "reauth" : "blocked",
         eligible: !hasNoLocalClaudeRoute(account) && !proxyProblem && launchable && account.locked === false,
       },
@@ -759,6 +768,21 @@ export async function buildRedisStatusView({
       account.egress.health = proxyHealth[account.egress.profileRef] ?? "unknown";
       const problem = claudeProxyHealthProblem(account);
       if (problem) account.operator = { status: problem.status.toLowerCase().replaceAll(" ", "_"), eligible: false };
+    }
+    for (const account of cached.accounts) {
+      let currentReason;
+      if (account.provider === ANTHROPIC_PROVIDER) {
+        const metadata = claudeMetadata.find(record => record.label === account.label);
+        if (metadata) currentReason = getBlockedReason(metadata.policy?.reauth);
+      } else if (account.provider === OPENAI_CODEX_PROVIDER) {
+        const local = readLocalAccountBlock({ homeDir, provider: account.provider, label: account.label });
+        if (local) currentReason = getBlockedReason(local.reauth);
+      }
+      if (currentReason) account.blockedReason = currentReason;
+      else if (currentReason === "") {
+        delete account.blockedReason;
+      }
+      if (account.blockedReason) account.operator = { status: "blocked", eligible: false };
     }
 
     const observedAtMs = Number(cached.nowMs);

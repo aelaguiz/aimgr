@@ -100,7 +100,7 @@ async function approveBudgetApiKey({ configDir, apiKey, userHomeDir, cwd, modelO
 export async function prepareClaudeNativeInvocation({
   preparedLaunch, args, env, cwd, readRoots, updateRoots,
   workingDirectories = claudeWorkingDirectories,
-  expectedIdentity, budgetApiKey, requiredHooks = {},
+  expectedIdentity, budgetApiKey, requiredHooks = {}, subscriptionHook = null,
   modelOnly = false,
   stdoutIsTTY = Boolean(process.stdout.isTTY),
   admitArtifact = admitClaudeArtifact, inspectManagedPolicy = inspectClaudeManagedPolicy,
@@ -175,6 +175,7 @@ export async function prepareClaudeNativeInvocation({
     const composition = composeClaudePrivacySettings({
       args: effectiveArgs, cwd: effectiveCwd, protectedAccount,
       defaultFlagSettings, requiredHooks: effectiveRequiredHooks, nativeTempDirectory, providerEnvironment,
+      subscriptionHook: modelOnly ? null : subscriptionHook,
     });
     if (budgetAccount) {
       assertClaudeBudgetSettings(composition.settings);

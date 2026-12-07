@@ -1,5 +1,6 @@
 import { getRedisConfig } from "../config/aimgr-config.js";
 import path from "node:path";
+import { getBlockedReason } from "../core/account-block.js";
 import { OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { readLocalCodexCredential, maintainLocalCodexCredential } from "../credentials/codex-local.js";
 import { readCodexEnvironment } from "../privacy/codex-environment.js";
@@ -15,7 +16,7 @@ export async function localCodexRecords({ store, homeDir, env = {}, environment,
     let local = { status: environment ? "login_required" : "runtime_required", credential: null };
     if (item.accountId && environment) {
       try {
-        local = maintain ? await maintainLocalCodexCredential(options, { fetchJsonWithTimeoutImpl, signal })
+        local = maintain && !getBlockedReason(item.policy?.reauth) ? await maintainLocalCodexCredential(options, { fetchJsonWithTimeoutImpl, signal })
           : readLocalCodexCredential(options);
       } catch {
         // One broken local grant or unavailable refresh must not hide healthy
@@ -26,7 +27,7 @@ export async function localCodexRecords({ store, homeDir, env = {}, environment,
     records.push({ provider: OPENAI_CODEX_PROVIDER, label: item.label, identity: { accountId: item.accountId },
       localAccountKey: local.paths ? path.basename(local.paths.accountRoot) : null,
       credential: local.credential ?? {}, policy: { ...item.policy,
-        reauth: { mode: "manual-callback", required: !local.credential } },
+        reauth: { ...item.policy?.reauth, mode: "manual-callback", required: !local.credential } },
       health: { status: local.status === "ready" ? "ready" : "candidate", reason: local.status === "ready" ? null : local.status },
     });
   }

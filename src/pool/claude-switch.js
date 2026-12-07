@@ -31,6 +31,7 @@ function isEligible(account, localSessions) {
   const hasRoute = account.egress?.mode === "direct"
     || (account.egress?.mode === "proxy" && account.egress.localStatus === "configured");
   return account.poolEnabled !== false
+    && !account.blockedReason
     && CLAUDE_ADMITTED_PLANS.includes(account.subscriptionType)
     && hasRoute
     && !CLAUDE_ROUTE_ERROR_CODES.has(account.errorKind)

@@ -2,7 +2,7 @@ import { ANTHROPIC_PROVIDER } from "../core/constants.js";
 import { normalizeLabel } from "../core/normalize.js";
 
 // Execute the allowlist on the server: a legacy bearer must never cross the
-// connection just to be deleted in Node. Legacy reauth/health is not local auth.
+// connection just to be deleted in Node. Only the shared block crosses over.
 const READ = `
 -- AIMGR_CLAUDE_METADATA_READ_V1
 local out={}
@@ -12,9 +12,14 @@ for _,key in ipairs(redis.call('SMEMBERS',KEYS[1])) do
   local item=cjson.decode(raw)
   if item.provider~=ARGV[2] or type(item.label)~='string' or key~=ARGV[1]..item.label then return redis.error_reply('invalid Claude metadata index') end
   local p=item.policy or {}; local i=item.identity or {}
+  local reason=type(p.reauth)=='table' and p.reauth.blockedReason
+  if type(reason)=='string' and reason:find('%S') then
+    reason=reason:match('^%s*([a-z0-9_]+)%s*$') or 'account_blocked'
+  else reason=nil end
   table.insert(out,{provider=ARGV[2],label=item.label,version=item.version,
    identity={accountUuid=i.accountUuid,emailAddress=i.emailAddress,organizationUuid=i.organizationUuid},
-   policy={egress=p.egress,expect=p.expect,browser=p.browser,pool=p.pool}})
+   policy={egress=p.egress,expect=p.expect,browser=p.browser,pool=p.pool,
+    reauth=reason and {blockedReason=reason} or nil}})
  end
 end
 return cjson.encode(out)`;

@@ -213,6 +213,13 @@ export function parseArgs(argv) {
       i += 1;
       continue;
     }
+    if (arg === "--reason" && argv[0] === "auth" && argv[1] === "disable") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error("--reason requires a value.");
+      opts.reason = value;
+      i += 1;
+      continue;
+    }
     if (arg === "--codex" || arg === "--claude" || arg === "--grok") {
       if ((argv[0] !== "pi" && argv[0] !== "prime") || argv[1] !== "use") {
         throw new Error(`Unknown option: ${arg}`);

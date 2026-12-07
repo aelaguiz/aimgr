@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { getBlockedReason } from "../../core/account-block.js";
 import {
 
   ANTHROPIC_PROVIDER,
@@ -93,7 +94,7 @@ function selectReadyXaiLabel(snapshot, { currentLabel = null, avoidCurrentLabel 
       record.provider === XAI_PROVIDER
       && record.health?.status === "ready"
       && record.policy?.pool?.enabled !== false
-      && record.policy?.reauth?.blockedReason !== "oauth_reauth_required"
+      && !getBlockedReason(record.policy?.reauth)
     ))
     .map((record) => record.label)
     .sort();

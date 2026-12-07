@@ -39,7 +39,7 @@ import {
 const CLAUDE_SIGNED_IN = new Set(["READY", "LIMITED", "IN USE"]);
 // When no machine has the account signed in, the most actionable state wins.
 const CLAUDE_UNSIGNED_ORDER = [
-  "NEEDS YOU", "PROXY DOWN", "PROXY STARTING", "PROXY UNKNOWN", "PROXY ERROR", "UNKNOWN", "NO ROUTE", "NOT SIGNED IN",
+  "BLOCKED", "NEEDS YOU", "PROXY DOWN", "PROXY STARTING", "PROXY UNKNOWN", "PROXY ERROR", "UNKNOWN", "NO ROUTE", "NOT SIGNED IN",
 ];
 const NO_ANSWER = "x";
 
@@ -182,8 +182,9 @@ function claudeRows(machines, nowMs) {
       account: withWindows(account),
       status: describeClaudeOperatorState(account, nowMs).status,
     }));
-    const signedIn = entries.filter((entry) => CLAUDE_SIGNED_IN.has(entry.status));
-    const best = freshest(signedIn, (account) => account.usage)
+    const blocked = entries.find((entry) => entry.account.blockedReason);
+    const signedIn = blocked ? [] : entries.filter((entry) => CLAUDE_SIGNED_IN.has(entry.status));
+    const best = blocked ?? freshest(signedIn, (account) => account.usage)
       ?? freshest(entries.filter((entry) => entry.account.usage.ok === true), (account) => account.usage)
       ?? entries[0];
     const status = signedIn.length > 0
@@ -191,7 +192,7 @@ function claudeRows(machines, nowMs) {
       : CLAUDE_UNSIGNED_ORDER.find((candidate) => entries.some((entry) => entry.status === candidate)) ?? "UNKNOWN";
     const cells = Object.fromEntries(machines.map((machine) => [
       machine.name,
-      machine.error ? NO_ANSWER : byMachine.has(machine.name) ? claudeCell(entries.find((entry) => entry.machine === machine.name).status) : "-",
+      machine.error ? NO_ANSWER : blocked ? "-" : byMachine.has(machine.name) ? claudeCell(entries.find((entry) => entry.machine === machine.name).status) : "-",
     ]));
     const account = best?.account ?? {
       label, countsTowardPool: false, usage: { provider: ANTHROPIC_PROVIDER, ok: false, windows: [] },
@@ -238,6 +239,7 @@ function renderClaude(machines, rows, answered, nowMs, columns) {
 }
 
 function codexRows(machines) {
+  const liveMachines = new Set(machines.filter(({ view }) => view?.redis?.status === "live").map(({ name }) => name));
   const codexAccounts = (machine) => (Array.isArray(machine.view?.accounts) ? machine.view.accounts : [])
     .filter((account) => account?.provider === OPENAI_CODEX_PROVIDER);
   return collectByLabel(machines, codexAccounts).map(([label, byMachine]) => {
@@ -246,7 +248,9 @@ function codexRows(machines) {
       account,
       status: typeof account?.operator?.status === "string" ? account.operator.status : "unknown",
     }));
-    const signedIn = entries.filter((entry) => isCodexSignedIn(entry.status));
+    const liveEntries = entries.filter(entry => liveMachines.has(entry.machine));
+    const blocked = (liveEntries.length ? liveEntries : entries).find(entry => entry.account.blockedReason);
+    const signedIn = blocked ? [] : entries.filter((entry) => isCodexSignedIn(entry.status));
     const readings = entries.filter(({ account }) => hasCodexUsageObservation(account.usage));
     const best = freshest(readings, (account) => account.usage) ?? signedIn[0] ?? entries[0];
     const usage = projectUsage({
@@ -268,16 +272,16 @@ function codexRows(machines) {
     account.money = withCodexCreditSpend({ usage, money, previousCreditBalance });
     const state = money.state;
     const readyStatus = state === "credits" || state === "limited" ? state : "ready";
-    const status = signedIn.length > 0 ? readyStatus
+    const status = blocked ? "blocked" : signedIn.length > 0 ? readyStatus
       : entries.some((entry) => entry.status === "reauth") ? "reauth"
         : entries.find((entry) => entry.status !== "blocked")?.status ?? "blocked";
-    account.operator = { status };
+    account.operator = { status, ...(blocked ? { eligible: false } : {}) };
     const cells = Object.fromEntries(machines.map((machine) => [
       machine.name,
-      machine.error ? NO_ANSWER : byMachine.has(machine.name) ? codexCell(entries.find((entry) => entry.machine === machine.name)) : "-",
+      machine.error ? NO_ANSWER : blocked ? "-" : byMachine.has(machine.name) ? codexCell(entries.find((entry) => entry.machine === machine.name)) : "-",
     ]));
     const operators = Object.fromEntries(entries.map(({ machine, account, status }) => [
-      machine, { status, eligible: account.operator?.eligible === true, lock: account.lock?.status ?? "unknown" },
+      machine, { status: blocked ? "blocked" : status, eligible: !blocked && account.operator?.eligible === true, lock: account.lock?.status ?? "unknown" },
     ]));
     return { label, status, on: Object.values(cells).filter((cell) => cell === "✓").length, account, cells, operators };
   });

@@ -8,6 +8,7 @@ import { buildCoordinationView } from './snapshot.js';
 import { readClaudeAccountMetadata } from './claude-metadata.js';
 import { connectRedisStore, closeRedisStore, readAccountNotes, REDIS_CONNECTION_POLICY_ONE_SHOT } from './redis-store.js';
 import { writeJsonFileIfChanged } from '../io/json-store.js';
+import { offlineAccountBlockedReason } from './account-block.js';
 
 export function readCachedClaudeAccountMetadata({homeDir,environment}) {
   const file=path.join(homeDir,'.aimgr','claude-account-metadata.json');
@@ -19,7 +20,10 @@ export function readCachedClaudeAccountMetadata({homeDir,environment}) {
     const cached=JSON.parse(fs.readFileSync(fd,'utf8'));
     if(cached.schema!==1 || cached.environmentBinding!==environment.binding || !Array.isArray(cached.credentials)
       || cached.credentials.some(record=>record.provider!==ANTHROPIC_PROVIDER || Object.keys(record.credential ?? {}).length)) throw new Error();
-    return cached.credentials;
+    return cached.credentials.map(record => {
+      const blockedReason = offlineAccountBlockedReason(homeDir, record);
+      return { ...record, policy: { ...record.policy, reauth: blockedReason ? { blockedReason } : {} } };
+    });
   } catch { throw new Error('Claude coordination is offline and no verified local account metadata is available.'); }
   finally {if(fd!==undefined)fs.closeSync(fd);}
 }
