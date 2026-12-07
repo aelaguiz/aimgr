@@ -145,7 +145,7 @@ function describeCodexCredits(credits, plan = "") {
   if (!credits.hasCredits && !credits.unlimited) return `${Noun} off`;
   if (credits.balanceVisible) return `${CREDIT_UNITS.format(credits.balance)} ${noun}`;
   if (credits.unlimited) return `${Noun} unlimited`;
-  return `${Noun} on, balance not visible to this login`;
+  return "unknown credits";
 }
 
 function resolveCodexMoney(usage, fallbackPlan = "") {

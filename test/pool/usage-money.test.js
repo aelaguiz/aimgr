@@ -55,7 +55,7 @@ test("WHAM retains workspace credit fields without putting the balance in the pl
     assert.equal(usage.limitReached, true);
     assert.equal(usage.rateLimitReachedType, "secondary");
     assert.equal(money(usage).state, "credits");
-    assert.match(money(usage).credits.line, expected === null ? /balance not visible/ : /^-?[0-9,]+(?:\.[0-9]{1,2})? workspace credits$/);
+    assert.match(money(usage).credits.line, expected === null ? /^unknown credits$/ : /^-?[0-9,]+(?:\.[0-9]{1,2})? workspace credits$/);
   }
   assert.equal(normalizeCodexPlan(" Team "), "team");
   assert.equal(normalizeCodexPlan("team ($12.75)"), null);
