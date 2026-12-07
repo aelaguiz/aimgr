@@ -483,7 +483,7 @@ test("status carries real Codex credit readings through both caches and keeps th
   balance = null;
   const hidden = await json();
   assert.equal(hidden.accounts[0].money.credits.balanceVisible, false);
-  assert.match(await text(), /boss: Workspace credits on, balance not visible to this login/);
+  assert.match(await text(), /boss: unknown credits/);
   assert.doesNotMatch(await text(), /\/day/);
   nowMs += 30 * 60_000;
   balance = 10;
