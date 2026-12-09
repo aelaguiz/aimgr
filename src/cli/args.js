@@ -71,8 +71,19 @@ function expandClaudeRunPreset(argv) {
   }
   const rest = tail.slice(passthroughStart);
   const passthroughTail = rest[0] === "--" ? rest.slice(1) : rest;
+  const hasExplicitEffort = passthroughTail.some(
+    arg => arg === "--effort" || arg.startsWith("--effort="),
+  );
+  const effectivePresetArgs = [];
+  for (let i = 0; i < presetArgs.length; i++) {
+    if (hasExplicitEffort && presetArgs[i] === "--effort") {
+      i += 1; // skip preset effort value when caller specifies --effort
+      continue;
+    }
+    effectivePresetArgs.push(presetArgs[i]);
+  }
   return {
-    argv: [...argv.slice(0, prefixLength), ...trailingAimFlags, "--", ...presetArgs, ...passthroughTail],
+    argv: [...argv.slice(0, prefixLength), ...trailingAimFlags, "--", ...effectivePresetArgs, ...passthroughTail],
     autoSelect: Boolean(autoPresetArgs),
     autoSelectPreset: autoPresetArgs ? argv[cursor] : null,
   };

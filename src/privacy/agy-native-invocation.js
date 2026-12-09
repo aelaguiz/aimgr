@@ -16,13 +16,19 @@ import { agyGrantOwner, watchAgyTerminalOwner } from "../credentials/agy-local.j
 const valueFlags = new Set([
   "--print", "--model", "--effort", "--mode", "--output-format", "--print-timeout",
 ]);
-const resumeFlags = new Set(["--print"]);
+const interactiveFlags = new Set(["--model", "--effort", "--mode"]);
+const resumeFlags = new Set(["--print", "--model", "--effort", "--mode"]);
 const terminalVariables = ["TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR"];
 const emailAddress = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function printArguments(args, operation) {
+function hasPrintArgument(args) {
+  return (args || []).some(arg => arg === "--print" || arg.startsWith("--print="));
+}
+
+function parseAgyLaunchArguments(args, operation, { interactive = false } = {}) {
+  if (!args?.length) return [];
   const resume = operation === "resume";
-  const allowed = resume ? resumeFlags : valueFlags;
+  const allowed = interactive ? interactiveFlags : (resume ? resumeFlags : valueFlags);
   const nativeArgs = [];
   const seen = new Set();
   for (let index = 0; index < args.length; index++) {
@@ -39,7 +45,7 @@ function printArguments(args, operation) {
     nativeArgs.push(`${flag}=${value}`);
     seen.add(flag);
   }
-  if (!seen.has("--print")) throw new Error("Antigravity requires a prompt through --print.");
+  if (!interactive && !seen.has("--print")) throw new Error("Antigravity requires a prompt through --print.");
   return nativeArgs;
 }
 
@@ -200,7 +206,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
 } = {}) {
   const login = operation === "login";
   const logout = operation === "logout";
-  const interactive = (operation === "run" || operation === "resume") && !args?.length;
+  const interactive = (operation === "run" || operation === "resume") && !hasPrintArgument(args);
   const managementSession = ["lookup", "export", "import"].includes(operation);
   const acp = managementSession || (operation === "resume" && !interactive) || logout;
   const status = ["usage", "credits", "plan"].includes(operation);
@@ -209,10 +215,12 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   if (!login && !interactive && !acp && !status && operation !== "run") throw new Error("Unsupported Antigravity operation.");
   if (status && args?.length) throw new Error("Antigravity quota checks take no native launch arguments.");
   if (interactive && !isInteractive) throw new Error("Antigravity chat requires an interactive terminal. Use `-- --print <prompt>` for headless runs.");
-  const printArgs = !interactive && (operation === "run" || operation === "resume") ? printArguments(args, operation) : [];
-  const nativeArgs = operation === "run"
-    ? (modelOnly && !printArgs.includes("--disable-slash-commands") ? ["--disable-slash-commands", ...printArgs] : printArgs)
+  const launchArgs = (operation === "run" || operation === "resume")
+    ? parseAgyLaunchArguments(args, operation, { interactive })
     : [];
+  const nativeArgs = operation === "run"
+    ? (modelOnly && !launchArgs.includes("--disable-slash-commands") ? ["--disable-slash-commands", ...launchArgs] : [...launchArgs])
+    : (interactive && operation === "resume" ? [...launchArgs] : []);
   if (interactive && operation === "resume") {
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) throw new Error("Invalid Antigravity conversation ID.");
     // Confirm the conversation belongs to this account before handing over to Google's TUI.
@@ -310,7 +318,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
         recordAgyOwner(createdId);
         return onCreated?.(createdId, ...rest);
       };
-      return await runAcp(child, { operation, sessionId, accountHome: home, history, onCreated: wrappedOnCreated, cwd: workspace, args: printArgs, stdout, stderr, signalChild });
+      return await runAcp(child, { operation, sessionId, accountHome: home, history, onCreated: wrappedOnCreated, cwd: workspace, args: launchArgs, stdout, stderr, signalChild });
     }
     const exitCode = await childExitCode(child);
     if (signedOut) {

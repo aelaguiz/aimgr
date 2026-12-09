@@ -89,3 +89,14 @@ test("Pi and Prime target options are scoped and reject missing values", () => {
   assert.throws(() => parseArgs(["pi", "use", "--replace-native-auth"]), /Unknown option/);
   assert.throws(() => parseArgs(["prime", "use", "--claude"]), /--claude requires/);
 });
+
+test("Claude preset expansion omits default --effort when caller passes --effort", () => {
+  const defaultRun = parseArgs(["claude", "run", "pro4", "fable"]);
+  assert.deepEqual(defaultRun.opts.afterDoubleDash, ["--dangerously-skip-permissions", "--model", "fable", "--effort", "xhigh"]);
+
+  const overrideRun = parseArgs(["claude", "run", "pro4", "fable", "--", "--effort", "medium"]);
+  assert.deepEqual(overrideRun.opts.afterDoubleDash, ["--dangerously-skip-permissions", "--model", "fable", "--effort", "medium"]);
+
+  const overrideEq = parseArgs(["claude", "run", "pro4", "fable", "--", "--effort=high"]);
+  assert.deepEqual(overrideEq.opts.afterDoubleDash, ["--dangerously-skip-permissions", "--model", "fable", "--effort=high"]);
+});

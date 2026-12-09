@@ -387,3 +387,34 @@ test("private work and handoff data wait for the selected account’s sharing ch
   }
   assert.equal(calls.length, 0);
 });
+
+test("interactive run and resume pass through --model, --effort, and --mode without requiring --print", async t => {
+  const { calls, deps, request } = fixture(t);
+  const sessionId = "af42bcee-b692-49ea-923e-3b8c864fc044";
+  deps.runAcp = async () => ({ exitCode: 0 });
+
+  assert.deepEqual(
+    await runAgyNative({ ...request, operation: "run", args: ["--model", "gemini-4-neon", "--effort", "xhigh", "--mode", "auto"] }, deps),
+    { exitCode: 0 },
+  );
+  const runCall = calls.at(-1);
+  assert.equal(runCall.args[1], "terminal");
+  assert.deepEqual(runCall.args.slice(-4), ["--", "--model=gemini-4-neon", "--effort=xhigh", "--mode=auto"]);
+
+  assert.deepEqual(
+    await runAgyNative({ ...request, operation: "resume", sessionId, args: ["--model", "gemini-4-neon", "--effort=xhigh"] }, deps),
+    { exitCode: 0 },
+  );
+  const resumeCall = calls.at(-1);
+  assert.equal(resumeCall.args[1], "terminal");
+  assert.deepEqual(resumeCall.args.slice(-4), ["--", "--model=gemini-4-neon", "--effort=xhigh", `--conversation=${sessionId}`]);
+
+  await assert.rejects(
+    runAgyNative({ ...request, operation: "run", args: ["--model", "gemini-4-neon", "--output-format", "json"] }, deps),
+    /Unsupported managed Antigravity argument/,
+  );
+  await assert.rejects(
+    runAgyNative({ ...request, operation: "run", args: ["--model", "gemini-4-neon"] }, { ...deps, isInteractive: false }),
+    /interactive terminal/,
+  );
+});
