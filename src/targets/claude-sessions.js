@@ -337,6 +337,34 @@ function copyRekeyedClaudeCompanion(sourceDir, targetDir, mapping) {
   }
 }
 
+function discoverForkedSessionId({ scratchDir, projectName, stagedSessionId }) {
+  if (typeof scratchDir !== "string" || !scratchDir) return null;
+  let rootEntries;
+  try {
+    rootEntries = fs.readdirSync(scratchDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const found = new Set();
+  for (const entry of rootEntries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.startsWith("claude-")) continue;
+    const projectDir = path.join(scratchDir, entry.name, projectName);
+    let sessionEntries;
+    try {
+      sessionEntries = fs.readdirSync(projectDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const sessionEntry of sessionEntries) {
+      if (!sessionEntry.isDirectory() || sessionEntry.isSymbolicLink()) continue;
+      if (!SESSION_ID_PATTERN.test(sessionEntry.name)) continue;
+      const candidate = sessionEntry.name.toLowerCase();
+      if (candidate !== stagedSessionId.toLowerCase()) found.add(candidate);
+    }
+  }
+  return found.size === 1 ? [...found][0] : null;
+}
+
 export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
   const sourcePath = typeof session?.transcriptPath === "string"
     ? path.resolve(session.transcriptPath)
@@ -476,12 +504,32 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
     throw new Error("Could not stage the managed Claude session fork.");
   }
 
+  const materializeIfMissing = ({ scratchDir } = {}) => {
+    if (!transcriptCreated || !fs.existsSync(targetTranscriptPath)) return null;
+    const forkedSessionId = discoverForkedSessionId({ scratchDir, projectName, stagedSessionId });
+    if (!forkedSessionId) return null;
+    const forkedTranscriptPath = path.join(targetProjectDir, `${forkedSessionId}.jsonl`);
+    if (fs.existsSync(forkedTranscriptPath)) return null;
+    const rekeyedFork = rekeyClaudeTranscriptFile({
+      sourcePath: targetTranscriptPath,
+      targetPath: forkedTranscriptPath,
+      expectedSessionId: stagedSessionId,
+      stagedSessionId: forkedSessionId,
+    });
+    const forkedCompanionPath = path.join(targetProjectDir, forkedSessionId);
+    if (companionCreated && fs.existsSync(targetCompanionPath) && !fs.existsSync(forkedCompanionPath)) {
+      copyRekeyedClaudeCompanion(targetCompanionPath, forkedCompanionPath, rekeyedFork.mapping);
+    }
+    return forkedSessionId;
+  };
+
   return Object.freeze({
     stagedSessionId,
     sourceSessionId,
     targetMarkerPath,
     targetTranscriptPath,
     targetCompanionPath: companionCreated ? targetCompanionPath : null,
+    materializeIfMissing,
     cleanup,
   });
 }

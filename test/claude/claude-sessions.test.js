@@ -678,3 +678,91 @@ test("managed Claude session keeps starting seat cwd even after later Bash cd in
   assert.equal(session.threadName, "Feature lead session");
   assert.equal(session.lastUsedMs, NOW_MS + 10_000);
 });
+
+test("stageManagedClaudeSessionFork materializes zero-turn forked session so subsequent account rotation finds it", () => {
+  const home = mkTempHome();
+  const sourceId = THREAD_IDS[0];
+  const forkedIdB = "a5c6df0b-dce0-4b7f-978e-9b79b6d97410";
+  const forkedIdC = "0a813cb6-5bf8-4903-8b7f-8a9db82788b4";
+  const cwd = path.join(home, "pod-homes", "pod-1107", "panelist-fable");
+  const sourcePath = writeManagedSession({
+    home,
+    account: "marketing_merchandiser",
+    threadId: sourceId,
+    cwd,
+    timestamp: new Date(NOW_MS).toISOString(),
+    events: [
+      {
+        type: "assistant",
+        cwd,
+        message: { model: "claude-fable-1", content: [{ type: "text", text: "Tribunal analysis preserved" }] },
+        effort: "medium",
+        timestamp: new Date(NOW_MS + 1_000).toISOString(),
+      },
+    ],
+  });
+  const projectName = path.basename(path.dirname(sourcePath));
+
+  // Hop 1: marketing_merchandiser -> claude_seat_13 (0-turn exit: Claude creates scratch/<uid>/<project>/<forkedIdB> but no jsonl).
+  const sessionA = resolveManagedClaudeSession({ homeDir: home, selector: sourceId });
+  const targetB = path.join(home, ".aimgr", "claude-homes", "claude_seat_13", ".claude");
+  const stagedB = stageManagedClaudeSessionFork({ session: sessionA, targetConfigDir: targetB });
+  const scratchB = path.join(targetB, ".aim-private-runtime-cav9dg");
+  fs.mkdirSync(path.join(scratchB, "claude-501", projectName, forkedIdB), { recursive: true });
+
+  assert.equal(stagedB.materializeIfMissing({ scratchDir: scratchB }), forkedIdB);
+  stagedB.cleanup();
+
+  // Temp staged file & marker are gone, while forkedIdB.jsonl is materialized and resumable!
+  assert.equal(fs.existsSync(stagedB.targetTranscriptPath), false);
+  assert.equal(fs.existsSync(stagedB.targetMarkerPath), false);
+  const resolvedB = resolveManagedClaudeSession({ homeDir: home, selector: forkedIdB });
+  assert.equal(resolvedB.account, "claude_seat_13");
+  assert.equal(resolvedB.threadId, forkedIdB);
+  assert.equal(resolvedB.cwd, cwd);
+  assert.equal(resolvedB.model, "claude-fable-1");
+  assert.equal(resolvedB.effort, "medium");
+  assert.match(fs.readFileSync(resolvedB.transcriptPath, "utf8"), /Tribunal analysis preserved/);
+
+  // Hop 2: claude_seat_13 -> pro4 (another 0-turn exit) still preserves full transcript under forkedIdC!
+  const targetC = path.join(home, ".aimgr", "claude-homes", "pro4", ".claude");
+  const stagedC = stageManagedClaudeSessionFork({ session: resolvedB, targetConfigDir: targetC });
+  const scratchC = path.join(targetC, ".aim-private-runtime-xyz999");
+  fs.mkdirSync(path.join(scratchC, "claude-501", projectName, forkedIdC), { recursive: true });
+
+  assert.equal(stagedC.materializeIfMissing({ scratchDir: scratchC }), forkedIdC);
+  stagedC.cleanup();
+
+  const resolvedC = resolveManagedClaudeSession({ homeDir: home, selector: forkedIdC });
+  assert.equal(resolvedC.account, "pro4");
+  assert.equal(resolvedC.threadId, forkedIdC);
+  assert.match(fs.readFileSync(resolvedC.transcriptPath, "utf8"), /Tribunal analysis preserved/);
+});
+
+test("stageManagedClaudeSessionFork materializeIfMissing does not overwrite transcript Claude already wrote", () => {
+  const home = mkTempHome();
+  const sourceId = THREAD_IDS[0];
+  const forkedId = "b5c6df0b-dce0-4b7f-978e-9b79b6d97411";
+  const cwd = path.join(home, "pod-homes", "pod-1107", "panelist-fable");
+  const sourcePath = writeManagedSession({
+    home,
+    account: "pro10",
+    threadId: sourceId,
+    cwd,
+    timestamp: new Date(NOW_MS).toISOString(),
+  });
+  const projectName = path.basename(path.dirname(sourcePath));
+  const session = resolveManagedClaudeSession({ homeDir: home, selector: sourceId });
+  const targetConfigDir = path.join(home, ".aimgr", "claude-homes", "pro11", ".claude");
+  const staged = stageManagedClaudeSessionFork({ session, targetConfigDir });
+  const scratch = path.join(targetConfigDir, ".aim-private-runtime-abc123");
+  fs.mkdirSync(path.join(scratch, "claude-501", projectName, forkedId), { recursive: true });
+
+  // Simulate Claude having flushed its own forked transcript after >=1 turns.
+  const claudeWrittenPath = path.join(targetConfigDir, "projects", projectName, `${forkedId}.jsonl`);
+  fs.writeFileSync(claudeWrittenPath, "claude-native-turn\n", "utf8");
+
+  assert.equal(staged.materializeIfMissing({ scratchDir: scratch }), null);
+  staged.cleanup();
+  assert.equal(fs.readFileSync(claudeWrittenPath, "utf8"), "claude-native-turn\n");
+});

@@ -318,7 +318,7 @@ async function runBoundClaudeBudgetAccount(context, runtime, record, { launchCwd
   const configDir = resolveManagedClaudeDir({ homeDir: claudeHome });
   ensureSafeManagedClaudeDirectories({ managedRootDir: resolveAimgrStateDir({ homeDir }), configDir });
   const assignmentLock = await acquireClaudeAssignmentLock(homeDir, label, { waitForTransition: true });
-  let stagedSessionFork, leaveSessions, paneName;
+  let stagedSessionFork, leaveSessions, paneName, launchScratchDir = null;
   try {
     const discovered = resolveExecutableOnPathImpl?.("claude");
     const prepare = resolveExecutableOnPathImpl?.prepareClaudeCliLaunchImpl ?? prepareClaudeCliLaunch;
@@ -337,11 +337,17 @@ async function runBoundClaudeBudgetAccount(context, runtime, record, { launchCwd
       args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork),
       modelOnly: Boolean(opts.modelOnly),
       noMcp: Boolean(opts.noMcp),
+      onLaunchPrepared: ({ scratchDir }) => { launchScratchDir = scratchDir; },
     });
     if (launched?.signal) process.kill(process.pid, launched.signal);
     else if (launched?.status !== 0) setExitCode(Number.isInteger(launched?.status) ? launched.status : 1);
   } finally {
-    try { paneName?.stop(); await leaveSessions?.(); stagedSessionFork?.cleanup(); }
+    try {
+      paneName?.stop();
+      await leaveSessions?.();
+      try { stagedSessionFork?.materializeIfMissing?.({ scratchDir: launchScratchDir }); } catch {}
+      stagedSessionFork?.cleanup();
+    }
     finally { await assignmentLock.release(); }
   }
 }
@@ -353,7 +359,7 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
   const label = normalizeLabel(positional[2]);
   const runtime = await loadClaudeRuntime({ homeDir, connectRedisStoreImpl: context.connectRedisStoreImpl,
     readClaudeEnvironmentImpl: context.readClaudeEnvironmentImpl, allowOffline });
-  let assignmentLock, stagedSessionFork, leaveSessions, paneName;
+  let assignmentLock, stagedSessionFork, leaveSessions, paneName, launchScratchDir = null;
   try {
     let metadata = runtime.snapshot.credentials.find(item => item.label === label);
     if (!metadata && runtime.store) {
@@ -416,11 +422,17 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
       expectedIdentity: local.nativeClaudeBundle.oauthAccount, command: prepared.command, preparedLaunch: prepared,
       userHomeDir: homeDir, homeDir: claudeHome, configDir, cwd: launchCwd,
       args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork),
-      modelOnly: Boolean(opts.modelOnly), noMcp: Boolean(opts.noMcp) });
+      modelOnly: Boolean(opts.modelOnly), noMcp: Boolean(opts.noMcp),
+      onLaunchPrepared: ({ scratchDir }) => { launchScratchDir = scratchDir; } });
     if (launched?.signal) process.kill(process.pid, launched.signal);
     else if (launched?.status !== 0) setExitCode(Number.isInteger(launched?.status) ? launched.status : 1);
   } finally {
-    try { paneName?.stop(); await leaveSessions?.(); stagedSessionFork?.cleanup(); } finally {
+    try {
+      paneName?.stop();
+      await leaveSessions?.();
+      try { stagedSessionFork?.materializeIfMissing?.({ scratchDir: launchScratchDir }); } catch {}
+      stagedSessionFork?.cleanup();
+    } finally {
       try { await assignmentLock?.release(); } finally { await closeRedisRuntime(runtime); }
     }
   }

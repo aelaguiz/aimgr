@@ -972,6 +972,7 @@ export async function runClaudeCli({
   requiredHooks = {},
   modelOnly = false,
   noMcp = false,
+  onLaunchPrepared = null,
   prepareClaudeCliLaunchImpl = prepareClaudeCliLaunch,
   spawnImpl = spawn,
 } = {}) {
@@ -1039,6 +1040,7 @@ export async function runClaudeCli({
       env: supervisorEnv, cwd: native.cwd ?? resolvedCwd, shell: false,
     }, spawnImpl, egressProfile);
     native.markStarted();
+    onLaunchPrepared?.({ scratchDir: native.retainedPaths?.scratch ?? null });
   } catch (error) { native.disposeBeforeStart(); throw error; }
   finally { native.closeEnvironment(); }
   if (Number.isInteger(child?.status) || typeof child?.signal === "string") {
