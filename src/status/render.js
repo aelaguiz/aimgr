@@ -66,7 +66,7 @@ export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
       ready: count("ready"),
       limited: count("limited"),
       needsLogin: count("reauth"),
-      ...(codex ? { credits: count("credits"), blocked: count("blocked") } : {}),
+      ...(codex ? { credits: count("credits"), usable: count("ready") + count("credits"), blocked: count("blocked") } : {}),
     },
     fable: codex ? null : { usedPercent: null, atLimit: 0 },
     resetCredits: codex ? accountRows.reduce((total, row) => total + (row.resetCredits ?? 0), 0) : null,

@@ -213,10 +213,9 @@ test("cluster uses the newest Codex money and windows, independently of each mac
   assert.doesNotMatch(text(), /^signed-out\s+blocked/m);
 
   signedOut.usage = teamReading(NOW - 2 * hour, null, 58);
-  assert.equal(selected().money.credits.balanceVisible, false);
-  assert.equal(selected().money.credits.spendPerDay, undefined);
-  assert.match(text(), /cratejoy: unknown credits/);
-  assert.doesNotMatch(text(), /\/day/);
+  assert.equal(selected().money.credits.balanceVisible, true);
+  assert.equal(selected().money.credits.balance, 14);
+  assert.match(text(), /cratejoy: 14 workspace credits/);
 
   signedOut.usage = { ok: false, status: 429, observedAtMs: NOW - hour, allowed: false, rateLimitReachedType: "workspace_limit" };
   assert.equal(selected().usage.status, 429);
@@ -646,4 +645,37 @@ test("cluster status --json gives one pool from every machine's freshest reading
     }],
   });
   assert.doesNotMatch(result.stdout, /secret stderr|route-secret-marker/);
+});
+
+
+test("cluster Codex preserves freshest visible workspace credit balance and reports usable count", () => {
+  const mkAccount = ({ observedAtMs, balanceVisible, balance }) => ({
+    label: "amir_cratejoy_team_codex",
+    provider: "openai-codex",
+    plan: "team",
+    operator: { status: "credits", eligible: true },
+    lock: { status: "free" },
+    usage: {
+      ok: true,
+      observedAtMs,
+      plan: "team",
+      limitReached: true,
+      windows: [{ label: "5h", usedPercent: 100 }, { label: "week", usedPercent: 100 }],
+      credits: { hasCredits: true, unlimited: false, balanceVisible, balance },
+    },
+  });
+  const machines = [
+    { name: "mini-4", view: { accounts: [mkAccount({ observedAtMs: NOW - 60_000, balanceVisible: true, balance: 458823.44 })] } },
+    { name: "mini-1", view: { accounts: [mkAccount({ observedAtMs: NOW, balanceVisible: false, balance: null })] } },
+  ];
+  const pools = buildClusterPools(machines, NOW);
+  const row = pools.codex.accountRows.find((r) => r.label === "amir_cratejoy_team_codex");
+  assert.equal(row.status, "credits");
+  assert.equal(row.money.kind, "workspace_credits");
+  assert.equal(row.money.credits.balanceVisible, true);
+  assert.equal(row.money.credits.balance, 458823.44);
+  assert.match(row.money.credits.line, /458,823\.44 workspace credits/);
+  assert.equal(pools.codex.counts.ready, 0);
+  assert.equal(pools.codex.counts.credits, 1);
+  assert.equal(pools.codex.counts.usable, 1);
 });
