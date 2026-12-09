@@ -1,4 +1,5 @@
 import test from "node:test";
+import { mergeSessionStartHook } from "../../src/session-owner.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -256,7 +257,7 @@ test("preflight shares generic customizations but excludes credentials, trust, c
     fs.realpathSync(pluginZeta),
   ]);
   assert.deepEqual(JSON.parse(fs.readFileSync(prepared.userHooksPath, "utf8")), {
-    hooks,
+    hooks: mergeSessionStartHook(hooks, "claude"),
     statusLine: buildManagedClaudeStatusLine(statusLine),
     skipDangerousModePermissionPrompt: true,
   });
@@ -296,6 +297,7 @@ test("bypass acknowledgement reaches a managed account even without hooks", asyn
     platform: "linux",
   });
   assert.deepEqual(JSON.parse(fs.readFileSync(prepared.userHooksPath, "utf8")), {
+    hooks: mergeSessionStartHook(null, "claude"),
     statusLine: buildManagedClaudeStatusLine(null),
     skipDangerousModePermissionPrompt: true,
   });

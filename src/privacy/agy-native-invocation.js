@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { readAgyPlanScreen } from "./agy-plan-screen.js";
 import { runAgyAcp } from "./agy-acp.js";
+import { snapshotAgyConversationIds, writeSessionOwner } from "../session-owner.js";
 import { admitAgyArtifact } from "./agy-artifacts.js";
 import { stageLaunchEnvironment } from "./launch-environment.js";
 import { canonicalWorkingPath, workingDirectories } from "./working-directories.js";
@@ -265,6 +266,13 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   const workspace = project ?? scratch;
   const launcherOperation = modelOnly ? "model-only" : interactive ? "terminal" : managementSession ? "resume" : operation;
   const tools = !modelOnly && ["terminal", "run", "resume"].includes(launcherOperation);
+  const ownerCwd = project ?? cwd;
+  const priorAgyConversations = !status && !login ? snapshotAgyConversationIds(home) : new Set();
+  const recordAgyOwner = (sid) => {
+    if (!sid) return;
+    try { writeSessionOwner({ homeDir, runtime: "agy", sessionId: sid, env, cwd: ownerCwd }); } catch { /* non-fatal */ }
+  };
+  if (sessionId && !status && !login) recordAgyOwner(sessionId);
   let envFd, closeWatcher, child, route;
   let signedOut = false;
   try {
@@ -298,7 +306,11 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     if (managed) {
       const signalChild = signal => signalManagedProcess(child, signal);
       if (!acp) return await readStatusReport(child, signalChild);
-      return await runAcp(child, { operation, sessionId, accountHome: home, history, onCreated, cwd: workspace, args: printArgs, stdout, stderr, signalChild });
+      const wrappedOnCreated = (createdId, ...rest) => {
+        recordAgyOwner(createdId);
+        return onCreated?.(createdId, ...rest);
+      };
+      return await runAcp(child, { operation, sessionId, accountHome: home, history, onCreated: wrappedOnCreated, cwd: workspace, args: printArgs, stdout, stderr, signalChild });
     }
     const exitCode = await childExitCode(child);
     if (signedOut) {
@@ -309,6 +321,11 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     const observed = await askAddress("Google address shown by Antigravity: ");
     return observed === account ? { exitCode, account } : { exitCode };
   } finally {
+    if (!status && !login) {
+      for (const sid of snapshotAgyConversationIds(home)) {
+        if (!priorAgyConversations.has(sid)) recordAgyOwner(sid);
+      }
+    }
     route?.close?.();
     closeWatcher?.();
     if (envFd !== undefined) fs.closeSync(envFd);

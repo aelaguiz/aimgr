@@ -5,6 +5,7 @@ import path from "node:path";
 import { prepareCodexNativeInvocation } from "../privacy/codex-native-invocation.js";
 import { codexArguments } from "../privacy/codex-arguments.js";
 import { superviseCodexAppServerStdio } from "../io/codex-app-server-stdio.js";
+import { extractCodexResumeId, snapshotCodexSessionIds, writeSessionOwner } from "../session-owner.js";
 
 function configDefinesBrowserOsNeo(homeDir, prepared) {
   const candidates = [
@@ -60,6 +61,12 @@ export async function runCodexInteractive({
     onError,
     onNotice: message => process.stderr.write(`[aim] ${message}\n`),
   });
+  const codexHomeForOwner = prepared?.codexHome || invocation.env?.CODEX_HOME || path.join(homeDir ?? os.homedir(), ".codex");
+  const priorCodexSessions = snapshotCodexSessionIds(codexHomeForOwner);
+  const resumedCodexId = extractCodexResumeId(args);
+  if (resumedCodexId) {
+    try { writeSessionOwner({ homeDir: homeDir ?? os.homedir(), runtime: "codex", sessionId: resumedCodexId, env: effectiveEnv, cwd: invocation.cwd }); } catch { /* non-fatal */ }
+  }
   let child;
   try {
     invocation.beforeSpawn?.();
@@ -80,6 +87,13 @@ export async function runCodexInteractive({
     child.once("error", reject);
     child.once("close", (code, signal) => {
       invocation.childClosed?.();
+      try {
+        for (const sid of snapshotCodexSessionIds(codexHomeForOwner)) {
+          if (!priorCodexSessions.has(sid)) {
+            writeSessionOwner({ homeDir: homeDir ?? os.homedir(), runtime: "codex", sessionId: sid, env: effectiveEnv, cwd: invocation.cwd });
+          }
+        }
+      } catch { /* non-fatal */ }
       resolve({ code: Number.isInteger(code) ? code : 1, signal: signal ?? null });
     });
   }); } finally {
