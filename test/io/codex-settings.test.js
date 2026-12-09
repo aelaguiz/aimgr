@@ -282,3 +282,53 @@ test("loss of directory-list permission after staging retains the published sour
   const state = JSON.parse(fs.readFileSync(entry.record));
   assert.ok(state.preservedCopies.some(file => read(file).model === "native"));
 });
+
+test("30 concurrent reconciliations on a shared account home succeed without lock errors", async t => {
+  const { source, entry, read } = fixture(t);
+  // Cold-start storm: 30 simultaneous launches sharing one account base/origin.
+  const cold = await Promise.all(Array.from({ length: 30 }, () => reconcileCodexSettings(entry)));
+  assert.equal(cold.length, 30);
+  assert.equal(read(entry.view).model, "old");
+  // Steady-state storm: 30 simultaneous launches after convergence.
+  const warm = await Promise.all(Array.from({ length: 30 }, () => reconcileCodexSettings(entry)));
+  assert.equal(warm.length, 30);
+  assert.equal(read(source).model, "old");
+});
+
+test("converged steady-state reconciliation skips acquiring the exclusive source lock", async t => {
+  const { default: lockfile } = await import("proper-lockfile");
+  const { createHash } = await import("node:crypto");
+  const { source, entry } = fixture(t);
+  await reconcileCodexSettings(entry);
+  const target = fs.realpathSync(source);
+  const lockTarget = path.join(entry.base, "codex-settings", `source-${createHash("sha256").update(target).digest("hex")}`);
+  const release = await lockfile.lock(lockTarget, { realpath: false, retries: 0, stale: 30_000 });
+  try {
+    const result = await reconcileCodexSettings(entry);
+    assert.equal(result.raced, false);
+    assert.equal(result.writable, true);
+    assert.equal(result.valid, true);
+  } finally {
+    await release();
+  }
+});
+
+test("unrelated sibling file churn in source directory does not trigger supervisor reloads", async t => {
+  const { source, entry } = fixture(t);
+  await reconcileCodexSettings(entry);
+  let calls = 0;
+  const owner = await superviseCodexSettings([entry], {
+    stateIO: req => { calls += 1; return { writable: true }; },
+  });
+  try {
+    const startupCalls = calls;
+    const dir = path.dirname(source);
+    fs.writeFileSync(path.join(dir, "history.jsonl"), '{"ts":1}\n');
+    fs.writeFileSync(path.join(dir, "state_5.sqlite-wal"), "wal-bytes");
+    fs.writeFileSync(path.join(dir, "models_cache.json"), "{}");
+    await new Promise(resolve => setTimeout(resolve, 1250));
+    assert.equal(calls, startupCalls);
+  } finally {
+    await owner.close();
+  }
+});

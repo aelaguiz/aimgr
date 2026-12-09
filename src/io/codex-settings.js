@@ -58,7 +58,19 @@ export function codexSettingsView({ base, source, home }) {
  * so an edit detected during exchange is recovered on the next reconciliation.
  * Completed exchanges do not retain old inodes for future writes through old FDs.
  */
-export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, onWarning = () => {}, fault = () => {} } = {}) {
+function hasPendingIntents(entry) {
+  const directory = path.join(entry.directory, "intents");
+  try {
+    return fs.readdirSync(directory).some(file => /^[a-f0-9-]+\.json$/.test(file));
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    return true;
+  }
+}
+
+export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, onWarning = () => {}, fault } = {}) {
+  const hasFault = typeof fault === "function";
+  const injectFault = hasFault ? fault : () => {};
   fs.mkdirSync(path.dirname(entry.view), { recursive: true, mode: 0o700 });
   const refuseUnreadableSource = error => {
     if (["EACCES", "EPERM"].includes(error.code)) {
@@ -74,10 +86,44 @@ export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, on
     fs.mkdirSync(path.dirname(entry.origin), { recursive: true, mode: 0o700 });
     target = resolvedTarget(entry.origin);
   } catch (error) { refuseUnreadableSource(error); }
+  // Fast-path: when settings, view, record, and directory permissions are
+  // already converged with no pending journal/intents/retained edits, skip
+  // taking the exclusive cross-session source lock. This eliminates lock
+  // contention when dozens of Codex sessions share one account home.
+  if (!hasFault) {
+    try {
+      const viewDirMode = fs.statSync(path.dirname(entry.view)).mode & 0o777;
+      if (viewDirMode === 0o700 || viewDirMode === 0o500) {
+        const recordRaw = read(entry.record);
+        const journalRaw = read(entry.journal);
+        if (recordRaw !== null && journalRaw === null && !hasPendingIntents(entry)) {
+          const fastState = JSON.parse(recordRaw);
+          if (fastState?.schema === 1 && !fastState.retained?.length && !fastState.consumedIntents?.length) {
+            const fastSource = read(target);
+            const fastView = read(entry.view);
+            if ((fastSource ?? "") === fastState.source && fastView === fastState.view && valid(fastSource)) {
+              const fastWritable = stateIO({ operation: "settings-replaceable", path: target }).writable === true;
+              const expectedMode = fastWritable ? 0o700 : 0o500;
+              if (viewDirMode === expectedMode) {
+                return { entry, raced: false, writable: fastWritable, valid: true };
+              }
+            }
+          }
+        }
+      }
+    } catch (error) {
+      if (["EACCES", "EPERM"].includes(error.code)) refuseUnreadableSource(error);
+      // Any other transient race falls through to the locked transactional path.
+    }
+  }
   // Lock the actual authored target, so two lexical origins cannot write it
   // through independently acquired AIM locks. Each still has its own view.
   const lockTarget = path.join(entry.base, "codex-settings", `source-${digest(target)}`);
-  const release = await lockfile.lock(lockTarget, { realpath: false, retries: { retries: 30, minTimeout: 10, maxTimeout: 100 }, stale: 30_000 });
+  const release = await lockfile.lock(lockTarget, {
+    realpath: false,
+    retries: { retries: 150, factor: 1.2, minTimeout: 20, maxTimeout: 250, randomize: true },
+    stale: 30_000,
+  });
   let writable = true, sourceReadable = false;
   try {
     let sourceSnapshot;
@@ -121,7 +167,7 @@ export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, on
     }
     const viewSnapshot = read(entry.view);
     let source = sourceSnapshot, view = viewSnapshot;
-    fault("after-read");
+    injectFault("after-read");
     const initial = read(entry.record) === null;
     if (initial && view !== null) throw new Error(`Unowned Codex settings view for ${entry.origin}.`);
     const recovered = [];
@@ -206,10 +252,10 @@ export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, on
     }
     const transaction = { schema: 1, operations };
     atomicRecord(entry.journal, transaction);
-    fault("journal");
+    injectFault("journal");
     let raced = false;
     for (const op of operations) {
-      fault(`before-${op.kind}`);
+      injectFault(`before-${op.kind}`);
       if (op.expected === null) {
         try { fs.linkSync(op.staged, op.target); }
         catch (e) { if (e.code !== "EEXIST") throw e; raced = true; }
@@ -224,7 +270,7 @@ export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, on
           raced = true;
         } else fs.unlinkSync(op.staged);
       }
-      fault(`after-${op.kind}`);
+      injectFault(`after-${op.kind}`);
     }
     // A race keeps the old baseline so the displaced delta is still detectable.
     if (!raced) {
@@ -238,9 +284,9 @@ export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, on
         onWarning({ source: entry.origin, ...warning, reason: "concurrent settings edit" });
       }
     }
-    fault("before-baseline");
+    injectFault("before-baseline");
     atomicRecord(entry.record, state);
-    fault("after-baseline");
+    injectFault("after-baseline");
     removeRecord(entry.journal);
     for (const file of settled) fs.rmSync(file, { force: true });
     if (!raced) consumeCodexSettingsIntents(consumed);
@@ -262,18 +308,29 @@ export async function superviseCodexSettings(entries, options = {}) {
   // A missed-event fallback only checks the current inputs' metadata. It must
   // not start Python or acquire the source lock at idle. Events and explicit
   // flushes still settle in-flight edits and interrupted transactions.
+  // Parent directories are checked for permission/identity changes only (not
+  // mtime/ctime/size), so unrelated sibling writes in ~/.codex (history.jsonl,
+  // sessions, SQLite WAL) do not wake dozens of shared-account supervisors.
+  const statFile = file => {
+    try {
+      const st = fs.statSync(file, { bigint: true });
+      return [st.dev, st.ino, st.size, st.mode, st.mtimeNs, st.ctimeNs].map(String);
+    } catch (error) { return error.code; }
+  };
+  const statDirMeta = dir => {
+    try {
+      const st = fs.statSync(dir, { bigint: true });
+      return [st.dev, st.ino, st.mode, st.uid, st.gid].map(String);
+    } catch (error) { return error.code; }
+  };
   const signature = () => JSON.stringify(entries.map(entry => {
     let target;
     try { target = resolvedTarget(entry.origin); } catch (error) { target = error.code; }
-    return [target, ...[entry.origin, path.dirname(entry.origin),
-      ...(path.isAbsolute(target ?? "") ? [path.dirname(target)] : []),
-      entry.view, path.dirname(entry.view), entry.record, entry.journal,
-      path.join(entry.directory, "intents")].map(file => {
-      try {
-        const st = fs.statSync(file, { bigint: true });
-        return [st.dev, st.ino, st.size, st.mode, st.mtimeNs, st.ctimeNs].map(String);
-      } catch (error) { return error.code; }
-    })];
+    return [
+      target,
+      ...[entry.origin, entry.view, entry.record, entry.journal, path.join(entry.directory, "intents")].map(statFile),
+      ...[path.dirname(entry.origin), ...(path.isAbsolute(target ?? "") ? [path.dirname(target)] : []), path.dirname(entry.view)].map(statDirMeta),
+    ];
   }));
   const reconcile = () => {
     const job = running.then(async () => {
@@ -304,9 +361,24 @@ export async function superviseCodexSettings(entries, options = {}) {
     timers.add(timer);
   };
   try {
-    for (const directory of new Set(entries.flatMap(e => [path.dirname(e.origin), path.dirname(e.view)]))) {
+    const watchedNames = new Map();
+    for (const e of entries) {
+      for (const file of [e.origin, e.view]) {
+        const dir = path.dirname(file);
+        if (!watchedNames.has(dir)) watchedNames.set(dir, new Set());
+        watchedNames.get(dir).add(path.basename(file));
+      }
+    }
+    for (const [directory, names] of watchedNames) {
       let watcher;
-      try { watcher = fs.watch(directory, changed); }
+      const onEvent = (_eventType, filename) => {
+        if (filename != null) {
+          const name = String(filename);
+          if (!names.has(name) && !name.startsWith(".aim-codex-settings-")) return;
+        }
+        changed();
+      };
+      try { watcher = fs.watch(directory, onEvent); }
       catch (error) {
         if (error.code === "EACCES" && entries.some(e => path.dirname(e.origin) === directory)) continue;
         throw error;
