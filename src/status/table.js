@@ -376,9 +376,13 @@ export function withCodexCreditSpend(account) {
       || !Number.isFinite(previous?.balance) || latest.balance >= previous.balance) return money;
   const hours = (latest.observedAtMs - previous.observedAtMs) / HOUR_MS;
   const spendPerDay = (previous.balance - latest.balance) * 24 / hours;
-  return Number.isFinite(spendPerDay) ? {
-    ...money, credits: { ...money.credits, spendPerDay, spendObservedHours: hours },
-  } : money;
+  if (!Number.isFinite(spendPerDay) || spendPerDay <= 0) return money;
+  const daysLeft = latest.balance > 0 ? latest.balance / spendPerDay : 0;
+  const runsOutAtMs = Math.round(latest.observedAtMs + daysLeft * 24 * HOUR_MS);
+  return {
+    ...money,
+    credits: { ...money.credits, spendPerDay, spendObservedHours: hours, daysLeft, runsOutAtMs },
+  };
 }
 
 export function formatCodexCreditsLine({ usage, money }) {
