@@ -1,4 +1,5 @@
 import { prepareClaudeNativeRoute, nativeProxyEnvironment } from "../network/claude-native-route.js";
+import { mergeSessionStartHook } from "../session-owner.js";
 import fs from "node:fs";
 import { ClaudeRouteError } from "../network/claude-egress-policy.js";
 import { spawn } from "node:child_process";
@@ -252,11 +253,14 @@ export function syncManagedClaudeUserSettings({
   if (settings !== null && (typeof settings !== "object" || Array.isArray(settings))) {
     throw new Error("The normal Claude user settings are malformed.");
   }
-  const hooks = requireOptionalObjectField(settings, "hooks", "user hooks");
+  const hooks = mergeSessionStartHook(
+    requireOptionalObjectField(settings, "hooks", "user hooks"),
+    "claude",
+  );
   const statusLine = requireOptionalObjectField(settings, "statusLine", "user status-line settings");
   const attribution = requireOptionalObjectField(settings, "attribution", "user attribution settings");
   const payload = {
-    ...(hooks === null ? {} : { hooks }),
+    hooks,
     statusLine: buildManagedClaudeStatusLine(statusLine),
     ...(attribution === null ? {} : { attribution }),
     ...(typeof settings?.includeCoAuthoredBy === "boolean"

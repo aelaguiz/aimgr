@@ -1,0 +1,135 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  extractCodexResumeId,
+  mergeSessionStartHook,
+  pruneOldSessionOwners,
+  resolveSessionOwner,
+  sessionOwnersDir,
+  snapshotAgyConversationIds,
+  snapshotCodexSessionIds,
+  writeSessionOwner,
+} from "../src/session-owner.js";
+
+function tmpDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "aimgr-session-owner-"));
+}
+
+test("resolveSessionOwner reads PD_OWNER_* env, falls back to agent token file, and returns null for interactive Amir", () => {
+  assert.equal(resolveSessionOwner({}), null);
+  assert.deepEqual(
+    resolveSessionOwner({
+      PD_OWNER_POD: "system",
+      PD_OWNER_SEAT: "system-architect",
+      PD_OWNER_MEMBER: "M-278",
+      PD_LAUNCH_KIND: "pod_seat",
+      PD_PARENT_SESSION_ID: "parent-123",
+    }),
+    {
+      owner_pod: "system",
+      owner_seat: "system-architect",
+      owner_member: "M-278",
+      launch_kind: "pod_seat",
+      parent_session_id: "parent-123",
+    },
+  );
+  assert.deepEqual(
+    resolveSessionOwner({
+      POD_DASHBOARD_AGENT_TOKEN_FILE: "/tmp/tokens/social-studio.token",
+    }),
+    {
+      owner_pod: "social",
+      owner_seat: "social-studio",
+      owner_member: null,
+      launch_kind: "agent_token_fallback",
+      parent_session_id: null,
+    },
+  );
+});
+
+test("writeSessionOwner writes exact atomic JSON across claude, codex, and agy and prunes >30d files", () => {
+  const home = tmpDir();
+  const now = Date.parse("2026-12-09T11:00:00Z");
+  const env = {
+    PD_OWNER_POD: "system",
+    PD_OWNER_SEAT: "system-architect",
+    PD_OWNER_MEMBER: "M-278",
+    PD_LAUNCH_KIND: "pod_seat",
+  };
+  for (const rt of ["claude", "codex", "agy"]) {
+    const sid = `11111111-2222-3333-4444-${rt.padEnd(12, "0")}`;
+    const target = writeSessionOwner({ homeDir: home, runtime: rt, sessionId: sid, env, cwd: "/tmp/work", nowMs: now });
+    assert.ok(target && fs.existsSync(target));
+    const parsed = JSON.parse(fs.readFileSync(target, "utf8"));
+    assert.deepEqual(parsed, {
+      session_id: sid,
+      runtime: rt,
+      owner_pod: "system",
+      owner_seat: "system-architect",
+      owner_member: "M-278",
+      launch_kind: "pod_seat",
+      parent_session_id: null,
+      cwd: "/tmp/work",
+      recorded_at: "2026-12-09T11:00:00.000Z",
+    });
+  }
+
+  // Interactive Amir (no PD_OWNER_* and no agent token) writes nothing.
+  assert.equal(writeSessionOwner({ homeDir: home, runtime: "claude", sessionId: "amir-session-1", env: {} }), null);
+
+  // >30d pruning removes expired sidecar files only.
+  const claudeDir = sessionOwnersDir(home, "claude");
+  const oldFile = path.join(claudeDir, "old-session-1.json");
+  fs.writeFileSync(oldFile, "{}\n");
+  const oldTime = new Date(now - 35 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(oldFile, oldTime, oldTime);
+  const removed = pruneOldSessionOwners(claudeDir, { nowMs: now, force: true });
+  assert.equal(removed, 1);
+  assert.equal(fs.existsSync(oldFile), false);
+});
+
+test("session-owner.js CLI hook records stdin SessionStart payload without blocking", () => {
+  const home = tmpDir();
+  const script = path.resolve("src/session-owner.js");
+  const sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const res = spawnSync(process.execPath, [script, "claude"], {
+    input: JSON.stringify({ session_id: sid, cwd: "/Users/test/pod-work" }),
+    env: {
+      HOME: home,
+      PD_OWNER_POD: "feature",
+      PD_OWNER_SEAT: "feature-engineer-2",
+      PD_OWNER_MEMBER: "M-999",
+      PD_LAUNCH_KIND: "subagent",
+    },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0);
+  const written = path.join(home, ".aimgr", "session-owners", "claude", `${sid}.json`);
+  const parsed = JSON.parse(fs.readFileSync(written, "utf8"));
+  assert.equal(parsed.owner_pod, "feature");
+  assert.equal(parsed.owner_seat, "feature-engineer-2");
+  assert.equal(parsed.cwd, "/Users/test/pod-work");
+});
+
+test("mergeSessionStartHook is idempotent and snapshots detect Codex rollouts and AGY brains", () => {
+  const once = mergeSessionStartHook(null, "claude");
+  const twice = mergeSessionStartHook(once, "claude");
+  assert.equal(once.SessionStart.length, 1);
+  assert.equal(twice.SessionStart.length, 1);
+
+  const root = tmpDir();
+  const codexSessions = path.join(root, "sessions", "2026", "12", "09");
+  fs.mkdirSync(codexSessions, { recursive: true });
+  const cId = "12345678-1234-1234-1234-1234567890ab";
+  fs.writeFileSync(path.join(codexSessions, `rollout-2026-12-09T10-00-00-${cId}.jsonl`), "");
+  assert.deepEqual([...snapshotCodexSessionIds(root)], [cId]);
+  assert.equal(extractCodexResumeId(["exec", "resume", cId]), cId);
+
+  const agyId = "abcdef12-3456-7890-abcd-ef1234567890";
+  fs.mkdirSync(path.join(root, ".gemini", "antigravity-cli", "brain", agyId), { recursive: true });
+  assert.deepEqual([...snapshotAgyConversationIds(root)], [agyId]);
+});
