@@ -253,6 +253,20 @@ function codexRows(machines) {
       ...best.account.usage,
       observedAtMs: observedAt(best.account.usage, best.account),
     }, OPENAI_CODEX_PROVIDER);
+    if (usage?.credits?.hasCredits === true && !usage.credits.balanceVisible) {
+      const visible = freshest(
+        readings.filter(({ account }) => account.usage?.credits?.balanceVisible === true
+          && Number.isFinite(Number(account.usage.credits.balance))),
+        (account) => account.usage,
+      );
+      if (visible) {
+        usage.credits = {
+          ...usage.credits,
+          balance: visible.account.usage.credits.balance,
+          balanceVisible: true,
+        };
+      }
+    }
     const account = {
       label,
       provider: OPENAI_CODEX_PROVIDER,
