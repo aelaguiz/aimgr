@@ -89,3 +89,37 @@ Receipts in the session scratch `codex-175/`: `smoke/results-167b5b91.json`, `sm
 ## Not done
 
 - No machine is switched. A fleet rollout needs Amir's go, the Linux bundle built and checked on the home server, and every machine's bundle in place before the AIM commit reaches main (the December 2 lesson).
+
+## Addendum: 0.176.0, released the same day
+
+OpenAI tagged `rust-v0.176.0` (commit `131c5624e2f3`) at 9:48 Central on December 10. **0.176.0 sends nothing new about the person or the machine under our settings.** Its code is OpenAI's `main` as of December 8 ([#66512](https://github.com/openai/codex/pull/66512)) plus the version number: 244 commits after 0.175.0, every one of them but the version bump inside the 0.177.0-alpha.7 range read above. Its release notes name no model change.
+
+The 127 preview commits that 0.176 lacks were checked for fixes it ships without. None removes a disclosure that reaches OpenAI under our settings: [#66700](https://github.com/openai/codex/pull/66700) drops an MCP catalog-size metric (our metrics exporter is `none`), and [#66517](https://github.com/openai/codex/pull/66517) stops echoing hook-blocked shell and patch arguments, which the model itself wrote, back in model metadata.
+
+| From the preview | In 0.176.0 | Our coverage |
+| --- | --- | --- |
+| Statsig feature-flag fetch | Yes | Still `default_enabled: false` |
+| Dot conversations ([#66228](https://github.com/openai/codex/pull/66228)) | Yes | `tui_dots` still off |
+| Terminal resume record ([#66383](https://github.com/openai/codex/pull/66383)) | Yes | AIM's `-c` clears the reporter (`startup_orchestration.rs:306`); local terminal only |
+| Sidebar file previews, turn metadata database | Yes | Local display; `*.sqlite` grant covers the database |
+| Cloud requirement check relaxed ([#66328](https://github.com/openai/codex/pull/66328)) | Yes | Sandbox and web-search requirements no longer block Cloud. Under AIM Codex still refuses `--cloud` twice over. Tested: it stops at the command line with "--cloud cannot enforce the local config override mcp_oauth_credentials_store", because AIM always passes that `-c`. Behind that, `allow_remote_control` and `check_for_update_on_startup` in our requirements make it refuse with "Cloud cannot enforce managed execution requirements" (`app-server-client/src/cloud_backend/auth.rs:71`) |
+| MCP status lines on by default, plugin recommendation refetch, OTel gateway exporter | No | |
+
+Helpers rebuilt against the `rust-v0.176.0` archive (SHA-256 `c7ef2e74ba4e9d05c153cc013369a7c6a44c2baaff72b80770e2172620a93921`) with no source change; upstream's patch pins and toolchain are unchanged from 0.175, and every external package in the trimmed lock is at upstream's version. Built on Mini 7: config-state `241a63a9693339cd4e35f6b6d9e00797dfb497a78a149a99642be7f60d488469` (46,070,224 bytes), worktree `8a3ad4a5fc5fa03774e94b23263cbfa0f329d699d46c7e74c961b92ad7c5039a` (1,416,784 bytes); their 7 tests and AIM's Codex privacy tests (36, one skipped) pass. Branch `upgrade/codex-0.176`, commit `79b79e3`.
+
+### 0.176.0 on the M5
+
+npm published `@openai/codex@0.176.0-darwin-arm64` at 20:03 UTC on December 10. The tarball matches the registry's SHA-512 and has SHA-256 `c9bb2f2eb8be9413151785a33ad59665fb895cbcaff402d2f5c28fe72e07c2b8`; its file list is the same as 0.175's. `codex` (`1f79b78fa59b919b67ad481e587946ae2f41eec32b1dec64bc59e4be406333d1`, 286,138,768 bytes) and `codex-code-mode-host` (`1f391624c1ef8b43c630f4bd2676b9da749a89491655ef038973b8ab06f42420`, 59,679,024 bytes) carry OpenAI's Developer ID signature (team `2DC432GLL2`), which verifies. The bundle is built the same way as 0.175's, with the 0.176 helpers. Staged as artifact set `e5f048c3e4aa5ede756141f3ba92146c628efb84d2d7d5a628ad3ae8c7c80e42`, not activated; `active.json` still selects `87d1ca3a…`. `aim codex privacy status` pinned to it reports "Codex privacy runtime checks passed. Codex 0.176.0: approved runtime."
+
+| Test, account `pro7` | 0.176.0 |
+| --- | --- |
+| `exec` model turn | Pass |
+| Read a file, run a shell command, call a local stdio MCP tool, write a file | Pass |
+| `exec resume` of that thread recalls the MCP marker | Pass |
+| HTTP MCP tool (`aimgr-m5` `aim_machine_info`) and Homebrew stdio MCP (`herdr` `list_workspaces`) | Both completed |
+| `exec --cloud` | Refused before any chat (see the Cloud row above) |
+| Interactive TUI in a Herdr pane: launch, reply, `/quit` | Pass; it opened with the message box focused |
+
+The same as 0.175: the four ignored `[features]` keys, the `multi_agent` deprecation warning, the plugin hook that needs review (left untrusted, so it reports "Hook failed") and the Seatbelt denial of `uname`. The interactive screen also lists the `db` (BigQuery Toolbox through `mcp-remote`) and `freecad` MCP servers as failing to start. 0.173, the version every machine runs, shows the identical `db` handshake error ("expect initialized result, but received CallToolResult"), so 0.176 did not cause it.
+
+Receipts in the session scratch `codex-176/`: `smoke/results-e5f048c3.json`, per-case output, `smoke/mcp-176.*` and `smoke/cloud-176.err`.
