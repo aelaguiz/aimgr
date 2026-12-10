@@ -28,6 +28,13 @@ codex-worktree = { path = "vendor/codex/codex-rs/worktree" }
 codex-rollout = { path = "vendor/codex/codex-rs/rollout" }
 codex-thread-store = { path = "vendor/codex/codex-rs/thread-store" }
 codex-rmcp-client = { path = "vendor/codex/codex-rs/rmcp-client" }
+# Needed only to compile the unchanged upstream resume_permissions.rs (0.175 added
+# a resume-update helper there that this program never calls) and the upstream
+# owned-settings lookup. All three are already linked through codex-core.
+codex-app-server-protocol = { path = "vendor/codex/codex-rs/app-server-protocol" }
+codex-history = { path = "vendor/codex/codex-rs/history" }
+codex-utils-path-uri = { path = "vendor/codex/codex-rs/utils/path-uri" }
+color-eyre = "0.6"
 chrono = "0.4"
 tracing = "0.1"
 libc = "0.2.182"
@@ -39,7 +46,6 @@ toml = "0.9.5"
 [dev-dependencies]
 pretty_assertions = "1"
 tempfile = "3"
-color-eyre = "0.6"
 
 [build-dependencies]
 cc = "1"
@@ -56,7 +62,7 @@ codegen-units = 4
 [patch.crates-io]
 # Uncomment to debug local changes.
 # ratatui = { path = "../../ratatui" }
-crossterm = { git = "https://github.com/openai-oss-forks/crossterm", rev = "37ca4a27a9424ec5dbe6451f48c339d7b45f8d63" }
+crossterm = { git = "https://github.com/openai-oss-forks/crossterm", rev = "dba8a0c326f197ff20ad2653cbecd736eb8374d0" }
 # SQLx 0.9.0 excludes libsqlite3-sys 0.39. Keep its driver and Core traits on
 # the same reviewed source until a release includes transact-rs/sqlx#4502.
 sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }

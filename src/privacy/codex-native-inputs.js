@@ -4,9 +4,9 @@ import path from "node:path";
 
 const execute = promisify(execFile);
 // Upstream release commits of the reviewed config-state helpers: 0.166.0,
-// 0.169.0 and 0.173.0. Sessions on earlier approved bundles keep working after upgrade.
+// 0.169.0, 0.173.0 and 0.175.0. Sessions on earlier approved bundles keep working after upgrade.
 const REVIEWED_SOURCE_REVISIONS = new Set(["6ff1e1ca3b30fc8b914720681fcf5fe62e95f856", "d32063f96c2dff1dc96af839b3952abb6acfeda4",
-  "fcff6f6317b59220fa4a928b10c8f75cc706960d"]);
+  "fcff6f6317b59220fa4a928b10c8f75cc706960d", "e238de1bcd1053af0d24da373a37391f5dd4df63"]);
 
 /** The immutable AIM helper calls the pinned upstream configuration and state
  * libraries with outbound traffic denied before their first call. Its private

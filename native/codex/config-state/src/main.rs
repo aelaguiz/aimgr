@@ -7,7 +7,9 @@ mod saved;
 mod oss;
 extern crate codex_core as legacy_core;
 // Compile these pure selectors from the paired, unchanged upstream tree.
-// They have no app-server, authentication or transport owner.
+// They have no app-server, authentication or transport owner. Since 0.175
+// resume_permissions.rs also holds a resume-update builder over app-server
+// protocol types; this program never calls it.
 #[path = "../vendor/codex/codex-rs/tui/src/resume_permissions.rs"]
 mod resume_permissions;
 #[path = "../vendor/codex/codex-rs/app-server/src/request_processors/persisted_resume_settings.rs"]
@@ -32,7 +34,7 @@ unsafe extern "C" {
 }
 
 type Result<T> = std::result::Result<T, ()>;
-const REVISION: &str = "fcff6f6317b59220fa4a928b10c8f75cc706960d";
+const REVISION: &str = "e238de1bcd1053af0d24da373a37391f5dd4df63";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
