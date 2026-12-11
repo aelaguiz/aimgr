@@ -2,6 +2,8 @@
 
 December 10, 2026. **Codex 0.175.0 sends nothing new about the person or the machine under our settings, and it passes the same local tests on the M5 as 0.173.0.** It is staged on the M5 and not activated; every machine still runs 0.173.0 (approved December 2). Amir asked to get ready for a Codex release expected with OpenAI's model launch today by testing the newest Codex we don't have installed and reading its source. The source of what follows (0.175 to 0.177.0-alpha.7) was read as well, so the release that comes today needs only a short additional read.
 
+**Update, December 11:** every machine now runs Codex 0.177.1, the release that carries GPT-6.3 Astra. See the last addendum.
+
 ## Candidate
 
 | | Approved today | Candidate |
@@ -123,3 +125,60 @@ npm published `@openai/codex@0.176.0-darwin-arm64` at 20:03 UTC on December 10. 
 The same as 0.175: the four ignored `[features]` keys, the `multi_agent` deprecation warning, the plugin hook that needs review (left untrusted, so it reports "Hook failed") and the Seatbelt denial of `uname`. The interactive screen also lists the `db` (BigQuery Toolbox through `mcp-remote`) and `freecad` MCP servers as failing to start. 0.173, the version every machine runs, shows the identical `db` handshake error ("expect initialized result, but received CallToolResult"), so 0.176 did not cause it.
 
 Receipts in the session scratch `codex-176/`: `smoke/results-e5f048c3.json`, per-case output, `smoke/mcp-176.*` and `smoke/cloud-176.err`.
+
+## Addendum: 0.177.1, rolled out to every machine on December 11
+
+OpenAI serves `gpt-6.3-astra` only to Codex clients at 0.177 or newer: the model list a ChatGPT account gets depends on the client version it reports, so 0.173 and 0.176 never list it, while the desktop app already did. Amir asked to upgrade, then to "get it live on all the machines ... starting with my M5". **0.177.1 sends nothing new about the person or the machine under our settings, and every machine with AIM runs it.**
+
+### Source
+
+`rust-v0.177.1` is commit `68bee04c6246`: 42 commits after 0.176.0 (451 files, about 24,400 added lines). All but two are inside the 0.177.0-alpha.7 range read above. The two that are not:
+
+- [#66998](https://github.com/openai/codex/pull/66998) changes only OpenAI's release build: Linux x86-64 packages are compiled for the baseline CPU level and checked to start without AVX or BMI2. No code that runs on our machines changes.
+- [#66951](https://github.com/openai/codex/pull/66951) reads a new `safety_buffering_released` server event and hides the buffering notice. It parses what the server sends and sends nothing.
+
+Still off by default in 0.177.1: the Statsig feature-flag fetch (`StatsigGates`, `default_enabled: false`) and dot conversations (`tui_dots`). The host-identity grep over the added production Rust from 0.173.0 finds only the Statsig `os_info` call already covered. Skills discovery, which AIM mirrors, is unchanged: the file-system walk moved into a sandboxed variant with the same code.
+
+### Helpers and bytes
+
+Helpers rebuilt against the `rust-v0.177.1` archive (SHA-256 `0fb61cd1e953058fb6c5687b30e7f6eec2685a8b8ae4083b2161f29bb4b492d5`, identical to the tag's tree) with no source change. Upstream's patch pins are unchanged from 0.176, and all 1,056 external packages in the trimmed lock are at upstream's versions. Commit `69ea65a`, merged to main as `e64130f`.
+
+| | macOS (built on Mini 7) | Linux x64 (built on the home server) |
+| --- | --- | --- |
+| Package | `@openai/codex@0.177.1-darwin-arm64`, integrity `sha512-fkt62/+9me24/hk4qhAR/1TZa32xDOIjk9G3kG2F1ylcopsKMnvGlKELkLk3iSJL8XAkQ/M7hZYGEvQdwAbNPA==`, 43 files as before | `@openai/codex@0.177.1-linux-x64`, integrity `sha512-Mc+UOWLJuphmX1b19+VbfEF1nGslYIhrI5Rpn69LRFDmadZiC3GyfcV76y7VbT/7mh8/Kvkz9RRvtkceho5VGQ==` |
+| `codex` | `fc5f968354111f6318ab7efacac8562c464e9bbf0ea5610a10a88b71a56b2989`, 286,834,592 bytes, OpenAI Developer ID (`2DC432GLL2`) | 300,382,776 bytes |
+| `codex-code-mode-host` | `7b8a39001b59bf3f841420526b0ea403571ee00be43b600a06b7af9e914f4f5c`, 59,679,408 bytes | 58,927,640 bytes |
+| config-state | `191451785cac6beffcb142f1a1417c7a1eaeb14cb26a161e3e3f19e52c4f7845`, 46,138,816 bytes | `6a6e9a8fb02116909a6f163947c6e0a8fc32118ce57e5a5148dc60200446873e` |
+| worktree | `4cd6f8b3f6ec48fc72d516e9953c72bf05fd508aa49faa8be4edcd16448e2fdf`, 1,416,944 bytes | `40c481d41499e1777beea4b0e1413c9ac588576c103e6c9834fa85801a497fe0` |
+| Helper tests | 7 pass | 7 pass |
+| Artifact set | M5 `511fb396…`; every other Mac `eb57f1c9…` (same files; the policy records the merged source) | `2cc0bf9096fbbb1cb81d336f310a2bf1cea689ee2f1d3012b62dbef8b8daf89b` |
+
+Launcher, managed preferences, MCP keyring, process control, `mcp_maintenance.py` and `state_io.py` are the approved 0.173 bundles' bytes; their source has not changed since `9c149c3`.
+
+### Tests
+
+| Test | Result |
+| --- | --- |
+| M5, account `ads`, `-m gpt-6.3-astra`: read a file, run a shell command, call `herdr` `list_workspaces` and `aimgr-m5` `aim_machine_info`, write a file | Pass |
+| M5, `exec resume` of that thread | Pass; recalled the file's word and the workspace count |
+| M5, `exec --cloud` | Refused before any chat, as with 0.176 |
+| M5, account `growth`, `-m astra` | Pass |
+| Home server, pinned to `2cc0bf90…` before activation, `-m gpt-6.3-astra`: read a file, run a shell command, write a file | Pass |
+| M3 Max after rollout, `-m gpt-6.3-astra`, shell command | Pass |
+| `aim codex privacy status` on all 11 machines | "Codex privacy runtime checks passed. Codex 0.177.1: approved runtime." |
+
+The Seatbelt denial of `uname` still logs one `os_info` error at startup, as on 0.175 and 0.176.
+
+### Rollout
+
+The M5 went first, by hand, before the AIM commit reached main. The other Macs' bundle was copied to each of them while devcluster rolled out `e64130f`; installing the release activates the newest approved bundle. The home server's Linux bundle was built after the push and activated by running the release install there; until then it stayed on 0.173, which `e64130f` still accepts.
+
+| Machine | AIM | Codex runtime |
+| --- | --- | --- |
+| M5 | `e64130f` | `511fb396` |
+| M3 Max, M3 36 GB, Studio, Minis 1 to 5, Old M1 | `e64130f` | `eb57f1c9` |
+| Home server | `e64130f` | `2cc0bf90` |
+
+Mini 7 has no AIM.
+
+One problem in the rollout: the Mac bundles were copied in as `.incoming-*` folders inside `~/.local/share/aimgr/runtime-bundles`, and `scripts/choose-runtime.py` reads every folder there, including ones whose names start with a dot. On the M3 Max, Studio, Mini 4, Mini 5 and Old M1, devcluster's install ran while a copy was half done, found "missing or unapproved files", and kept the previous AIM. Those five installs were retried after the copies finished and passed. Copy a bundle to a folder outside `runtime-bundles` and move it in whole.
