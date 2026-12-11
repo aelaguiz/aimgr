@@ -5,7 +5,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { CLAUDE_STATUS_SEPARATOR } from "../../src/cli/commands/cluster.js";
 import { writeAimgrConfig } from "../../src/config/aimgr-config.js";
-import { connectRedisStore } from "../../src/coordination/redis-store.js";
+import { connectRedisStore, createApiCredential, readApiCredentialRecord, writeGeminiReading } from "../../src/coordination/redis-store.js";
 import { ANTHROPIC_API_PROVIDER, OPENAI_API_PROVIDER } from "../../src/core/constants.js";
 import { resolveAimgrRedisCachePath } from "../../src/io/paths.js";
 import { resolveBudgetMoney } from "../../src/pool/money.js";
@@ -122,11 +122,18 @@ test("aim status refreshes Anthropic cost readings, shows the same budget in tex
   const json = await status(["--json"]);
   const { accounts, pools, redisCredentials } = JSON.parse(json);
   const { apiKeys } = pools;
-  const { accountRows, ...summary } = apiKeys;
+  const { accountRows, providers, ...summary } = apiKeys;
   assert.deepEqual(summary, {
     unit: "USD", readings: "this machine", accounts: 3, ready: 1, budgetSpent: 1, unavailable: 1,
     totalBudget: 175, totalSpent: 37.5, totalLeft: 87.5, totalSpendPerDay: 18.75, totalSpentLast24h: 18.75, console: {},
   });
+  assert.deepEqual(Object.keys(providers), ["anthropic", "openai"]);
+  assert.equal(providers.anthropic.label, "Claude API keys");
+  assert.equal(providers.anthropic.totalSpent, 37.5);
+  assert.equal(providers.anthropic.accounts, 2);
+  assert.equal(providers.openai.label, "Codex API keys");
+  assert.equal(providers.openai.accounts, 1);
+  assert.equal(providers.openai.totalSpent, null);
   assert.equal(pools.claude.accounts, 0);
   assert.equal(pools.codex.accounts, 0);
   assert.deepEqual(redisCredentials, [], "API budget accounts and admin keys use the safe metadata view");
@@ -156,10 +163,10 @@ test("aim status refreshes Anthropic cost readings, shows the same budget in tex
 
   client.advanceTime(2 * MINUTE_MS);
   const output = await status([]);
-  const [, apiTable] = output.split("API KEYS (3)\n");
+  const [, apiTable] = output.split("CLAUDE API KEYS (2)\n");
   assert.match(apiTable, /^Anthropic credit \(Console\): unread\n/);
   assert.match(apiTable, /spend\/day\s+last 24h/);
-  assert.match(apiTable, /ready-budget\s+Anthropic\s+\$100\.00\s+\$12\.50\s+\$87\.50\s+\$6\.25\s+\$6\.25\s+\$90\.00 \(above remaining budget\)\s+no\s+ready\s+2m ago/);
+  assert.match(apiTable, /ready-budget\s+Anthropic\s+\$100\.00\s+\$12\.50\s+\$87\.50\s+\$6\.25\s+\$6\.25\s+\$90\.00 \(above remaining budget\)\s+ready\s+2m ago/);
   assert.match(apiTable, /spent-budget.*budget spent/);
   assert.doesNotMatch(apiTable, /Pace:|runs out|lasts until/);
   assert.equal(requests, 4, "a second status call uses the shared five-minute spend cache");
@@ -260,7 +267,8 @@ test("OpenAI cost readings are live in local status and shared with cluster stat
 
   client.advanceTime(2 * MINUTE_MS);
   const local = await readStatus("status", "--json");
-  assert.deepEqual(JSON.parse(local).pools.apiKeys, { ...cluster, readings: "this machine" });
+  assert.deepEqual(JSON.parse(local).pools.apiKeys, { ...cluster, readings: "this machine",
+    providers: { openai: { ...cluster.providers.openai, readings: "this machine" } } });
   const human = await readStatus("cluster", "status");
   assert.match(human, /codex-project\s+OpenAI\s+\$40\.00\s+\$25\.00\s+\$15\.00\s+\$12\.50\s+--.*ready\s+2m ago/);
   assert.equal(requests, 1);
@@ -273,7 +281,7 @@ test("OpenAI cost readings are live in local status and shared with cluster stat
   const expired = await readStatus("status", "--json");
   const expiredPool = JSON.parse(expired).pools.apiKeys;
   assert.equal(requests, 2);
-  assert.deepEqual(expiredPool, { ...cluster, readings: "this machine" }, "a failed refresh keeps the last reading");
+  assert.deepEqual(expiredPool, { ...cluster, readings: "this machine", providers: { openai: { ...cluster.providers.openai, readings: "this machine" } } }, "a failed refresh keeps the last reading");
   assert.doesNotMatch(expired, /statusPrivate/);
 });
 
@@ -327,7 +335,67 @@ test("aim cluster status deduplicates API accounts and keeps the newest successf
   assert.equal(operatorStatus, "ready");
   assert.equal(spentLast24h, 20);
   const text = await runCli(args, deps);
-  assert.match(text, /API KEYS \(2\)\nAnthropic credit \(Console\): \$10,144\.54 left, read 4m ago on Amir-M5/);
+  assert.match(text, /CLAUDE API KEYS \(1\)\nAnthropic credit \(Console\): \$10,144\.54 left, read 4m ago on Amir-M5/);
   assert.match(text, /team-budget.*\$25\.00.*\$75\.00.*\$12\.50\s+\$20\.00.*\$80\.00 \(above remaining budget\).*2m ago/);
   assert.doesNotMatch(text, /RAW_SECRET|9876/);
+});
+
+test("Gemini and Claude API keys have separate status totals in local and cluster JSON", async t => {
+  const homeDir = mkTempHome();
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(homeDir, ".devcluster"));
+  fs.writeFileSync(path.join(homeDir, ".devcluster", "machine"), "mini-4\n");
+  const client = new FakeRedisClient({ nowMs: NOW });
+  const keyPrefix = "aimgr:test:gemini-status";
+  writeAimgrConfig({ homeDir, config: { redis: { url: "redis://fake:6379", keyPrefix } } });
+  const store = await connectRedisStore({ client, keyPrefix });
+  const provider = "gemini-api";
+  const label = "gemini_fixture";
+  await createApiCredential(store, { provider, label, apiKey: "AIza-synthetic-key-1234",
+    gemini: { project: "example-project", billingAccount: "example-billing", googleAccount: "owner@example.test" } });
+  await createApiCredential(store, { provider: ANTHROPIC_API_PROVIDER, label: "claude_fixture",
+    apiKey: "sk-ant-api03-synthetic-claude-key-5678", budget: { dollars: 70, scopeType: "workspace", scopeId: "example-workspace" } });
+  const { createdAt } = await readApiCredentialRecord(store, { provider, label });
+  const reading = { provider: "gemini", tier: "Paid 1", tierCap: 500, eligibleCredits: 300,
+    monthSpent: 35, currency: "USD", readAt: new Date(NOW).toISOString(), readOn: "test-machine" };
+  await writeGeminiReading(store, { label, createdAt, reading, projectSpend: { spent: 35, spendPerDay: 12, spentLast24h: 8 } });
+  await client.set(store.keys.apiConsoleBalance("gemini"), JSON.stringify(reading));
+  const deps = {
+    connectRedisStoreImpl: async () => store,
+    nowImpl: () => NOW,
+    fetchImpl: () => assert.fail("status should not refresh Gemini spend or fetch without an Anthropic admin key"),
+    clusterRemoteStatusImpl: async () => '{"accounts":[]}\n' + CLAUDE_STATUS_SEPARATOR + '\n{"accounts":[]}\n',
+    readLocalAgyStatusImpl: () => ({ runtime: "supported", runtimeInstalled: true, localState: "available", connections: [] }),
+  };
+  const run = (...args) => runCli([...args, "--home", homeDir], deps);
+  for (const command of [["status"], ["cluster", "status"]]) {
+    const out = await run(...command, "--json");
+    const { apiKeys, agy } = JSON.parse(out).pools;
+    const readings = command[0] === "status" ? "this machine" : "every machine";
+    assert.equal(apiKeys.accounts, 2);
+    assert.equal(apiKeys.ready, 1);
+    assert.equal(apiKeys.totalSpent, 35);
+    assert.deepEqual(apiKeys.providers.gemini, {
+      label: "Gemini API keys", unit: "USD", readings, accounts: 1, ready: 1, budgetSpent: 0, unavailable: 0,
+      totalBudget: null, totalSpent: 35, totalLeft: null, totalSpendPerDay: 12, totalSpentLast24h: 8, console: { gemini: reading },
+    });
+    assert.deepEqual(apiKeys.providers.anthropic, {
+      label: "Claude API keys", unit: "USD", readings, accounts: 1, ready: 0, budgetSpent: 0, unavailable: 1,
+      totalBudget: 70, totalSpent: null, totalLeft: null, totalSpendPerDay: null, totalSpentLast24h: null, console: {},
+    });
+    const row = apiKeys.accountRows.find(row => row.label === label);
+    assert.equal(row.provider, provider);
+    assert.equal(row.target, "agy");
+    assert.equal(row.rotation, true);
+    assert.equal(row.monthSpent, reading.monthSpent);
+    assert.equal(row.tierCap, reading.tierCap);
+    assert.equal(row.eligibleCredits, reading.eligibleCredits);
+    assert.deepEqual(row.reading, reading);
+    assert.equal(agy.accounts, 0);
+    assert.equal(agy.accountRows[0].kind, "api-key");
+    assert.doesNotMatch(out, /synthetic-key|owner@example.test|example-billing/);
+    const human = await run(...command);
+    assert.match(human, /CLAUDE API KEYS \(1\)/);
+    assert.match(human, /GEMINI API KEYS \(1\)\nGemini \(AI Studio\): \$300\.00 eligible GCP credits, \$35\.00 of \$500\.00/);
+  }
 });

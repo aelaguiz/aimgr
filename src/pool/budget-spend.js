@@ -242,3 +242,23 @@ export async function readOpenAiBudgetSpend(store, record, options) {
     readCosts: readProjectCosts,
   }, options);
 }
+
+// AI Studio reports cumulative monthly project spend. Retain the observations
+// needed to calculate the latest pace and trailing day without inventing a
+// zero or a daily cost when there is no comparable reading.
+export function readGeminiSpend(project, previous, readAt) {
+  const now = Date.parse(readAt);
+  const samples = (previous?.samples ?? []).filter(sample =>
+    sample.readAt.slice(0, 7) === readAt.slice(0, 7) && sample.spent <= project.spent);
+  const last = samples.at(-1);
+  const cutoff = now - DAY_MS;
+  const baseline = samples.findLast(sample => Date.parse(sample.readAt) <= cutoff);
+  const spendPerDay = last && now > Date.parse(last.readAt)
+    ? (project.spent - last.spent) * DAY_MS / (now - Date.parse(last.readAt)) : null;
+  const spentLast24h = baseline ? Math.round((project.spent - baseline.spent) * 100) / 100 : null;
+  return {
+    ...project, spendPerDay, spentLast24h,
+    samples: [...(baseline ? [baseline] : []), ...samples.filter(sample => Date.parse(sample.readAt) > cutoff),
+      { readAt, spent: project.spent }],
+  };
+}

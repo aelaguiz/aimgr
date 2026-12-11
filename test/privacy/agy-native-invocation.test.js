@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -417,4 +417,49 @@ test("interactive run and resume pass through --model, --effort, and --mode with
     runAgyNative({ ...request, operation: "run", args: ["--model", "gemini-4-neon"] }, { ...deps, isInteractive: false }),
     /interactive terminal/,
   );
+});
+
+test("a Gemini key is staged only for its client and not inherited by tool shells or MCP", async t => {
+  const { calls, deps, request } = fixture(t);
+  const key = "AIza-synthetic-native-key-1234";
+  const launch = deps.spawnImpl;
+  const toolKeys = [];
+  deps.verifySharing = undefined;
+  deps.watchOwner = () => assert.fail("a key does not need an OAuth grant watcher");
+  deps.spawnImpl = (command, args, options) => {
+    const child = launch(command, args, options);
+    const call = calls.at(-1);
+    const staged = Object.fromEntries(call.environment.filter(Boolean).map(entry => {
+      const i = entry.indexOf("=");
+      return [entry.slice(0, i), entry.slice(i + 1)];
+    }));
+    if (command === "/usr/bin/python3") {
+      assert.equal(staged.GEMINI_API_KEY, key);
+      assert.ok(args.includes("--api-key"));
+    } else {
+      assert.equal(staged.GEMINI_API_KEY, key);
+      const shells = process.platform === "darwin" ? ["/bin/bash", "/bin/zsh"] : ["/bin/bash"];
+      const shellOutputs = shells.map(shell => execFileSync(shell, ["-c", 'printf "%s" "${GEMINI_API_KEY-unset}"'],
+        { env: staged, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+      assert.ok(shellOutputs.every(output => output === shellOutputs[0]));
+      const mcp = { ...staged };
+      for (const name of staged.JETSKI_MCP_ENV_RESTORE_VARS.split(",")) {
+        const restored = staged[staged.JETSKI_MCP_ENV_RESTORE_PREFIX + name];
+        if (restored === undefined) delete mcp[name];
+        else mcp[name] = restored;
+        delete mcp[staged.JETSKI_MCP_ENV_RESTORE_PREFIX + name];
+      }
+      toolKeys.push([shellOutputs[0], mcp.GEMINI_API_KEY ?? "unset"]);
+    }
+    assert.ok(!JSON.stringify(args).includes(key));
+    assert.ok(!JSON.stringify(options.env).includes(key));
+    return child;
+  };
+  const original = process.env.GEMINI_API_KEY;
+  const { GEMINI_API_KEY: callerKey, ...withoutKey } = request.env;
+  for (const env of [withoutKey, request.env]) {
+    await runAgyNative({ ...request, geminiApiKey: key, env }, deps);
+  }
+  assert.deepEqual(toolKeys, [["unset", "unset"], [callerKey, callerKey]]);
+  assert.equal(process.env.GEMINI_API_KEY, original);
 });

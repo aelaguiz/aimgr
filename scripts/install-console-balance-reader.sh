@@ -49,10 +49,9 @@ cat >"${TEMP_PLIST}" <<EOF
     <string>${LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-      <string>${AIM}</string>
-      <string>keys</string>
-      <string>balance</string>
-      <string>anthropic</string>
+      <string>/bin/bash</string>
+      <string>-c</string>
+      <string>"${AIM}" keys balance anthropic; claude_status=\$?; "${AIM}" keys balance gemini; gemini_status=\$?; exit \$((claude_status || gemini_status))</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

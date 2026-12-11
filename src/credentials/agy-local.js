@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import lockfile from "proper-lockfile";
+import { GEMINI_API_PROVIDER } from "../core/constants.js";
 
 const labelPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const markerFile = "connection.json";
@@ -76,10 +77,12 @@ function readMarker(file, label) {
     if (!isPrivateFile(stat) || stat.size > 256) throw stateError();
     const marker = JSON.parse(fs.readFileSync(fd, "utf8"));
     if (marker.version !== 1 || marker.label !== label
-      || Object.keys(marker).some(key => !["version", "label", "profileRef"].includes(key))) throw stateError();
+      || Object.keys(marker).some(key => !["version", "label", "profileRef", "kind", "provider"].includes(key))) throw stateError();
     if (Object.hasOwn(marker, "profileRef") && (typeof marker.profileRef !== "string" || !/^[a-z0-9][a-z0-9_-]{0,127}$/.test(marker.profileRef))) {
       throw stateError();
     }
+    if ((marker.kind !== undefined || marker.provider !== undefined)
+      && (marker.kind !== "api-key" || marker.provider !== GEMINI_API_PROVIDER)) throw stateError();
     return marker;
   } finally {
     fs.closeSync(fd);
@@ -198,8 +201,12 @@ function inspectConnection(connection, label) {
   if (!connection) return { label, status: "not-enrolled" };
   try {
     if (!directory(connection, { privateMode: true })) return { label, status: "not-enrolled" };
-    const { profileRef } = readMarker(path.join(connection, markerFile), label);
+    const { profileRef, kind, provider } = readMarker(path.join(connection, markerFile), label);
     const accountHome = path.join(connection, "home");
+    if (kind === "api-key") {
+      if (!directory(accountHome, { privateMode: true }) || nativeGrantExists(accountHome)) throw stateError();
+      return { label, status: "ready", accountHome, profileRef, kind, provider };
+    }
     const enrolled = nativeGrantExists(accountHome);
     const binding = ownerFile(accountHome);
     const expected = enrolled && lstat(binding) ? privateText(binding, 64) : null;
@@ -228,6 +235,62 @@ export function listAgyConnections(homeDir) {
   }
   return labels.filter(isAgyLabel).sort()
     .map((label) => inspectConnection(path.join(root, label), label));
+}
+
+export function agyKeyAccountHome(homeDir, label) {
+  validateAgyLabel(label);
+  return path.join(fs.realpathSync(homeDir), ".aimgr", "agy", label, "home");
+}
+
+export function prepareAgyKeyHome(homeDir, label, { profileRef } = {}) {
+  validateAgyLabel(label);
+  const root = rootDirectory(homeDir, true);
+  if (!root) throw stateError();
+  const connection = path.join(root, label);
+  // A caller may already have written model or workspace settings before
+  // the first launch. An unmarked home must not contain an OAuth grant.
+  const existing = lstat(path.join(connection, markerFile))
+    ? inspectConnection(connection, label) : { status: "not-enrolled" };
+  if (existing.status !== "not-enrolled" && existing.kind !== "api-key") throw stateError();
+  if (existing.kind === "api-key") assertAgyRouteMatches(label, profileRef, existing.profileRef);
+  const accountHome = path.join(connection, "home");
+  directory(connection, { create: true, privateMode: true });
+  directory(accountHome, { create: true, privateMode: true });
+  if (nativeGrantExists(accountHome)) throw stateError();
+  const gemini = path.join(accountHome, ".gemini");
+  const cli = path.join(gemini, "antigravity-cli");
+  directory(gemini, { create: true });
+  directory(cli, { create: true });
+  const file = path.join(cli, "settings.json");
+  const stat = lstat(file);
+  if (stat && (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1)) throw stateError();
+  const settings = stat ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  if (settings.modelProvider !== "gemini") {
+    fs.writeFileSync(file, `${JSON.stringify({ ...settings, modelProvider: "gemini" }, null, 2)}\n`, { mode: 0o600 });
+  }
+  if (existing.status === "not-enrolled") {
+    fs.writeFileSync(path.join(connection, markerFile), `${JSON.stringify({ version: 1, label, profileRef, kind: "api-key", provider: GEMINI_API_PROVIDER })}\n`, { mode: 0o600 });
+  }
+  return inspectConnection(connection, label);
+}
+
+// A key can have several explicitly started sessions; auto-selection sees
+// whether any of their supervising AIM processes is still alive.
+export function isAgyKeyInUse(accountHome) {
+  const directory = path.dirname(accountHome);
+  if (!lstat(directory)) return false;
+  return fs.readdirSync(directory).some(name => {
+    const match = /^session-(\d+)-[a-zA-Z0-9]+$/.exec(name);
+    if (!match) return false;
+    try { process.kill(Number(match[1]), 0); return true; }
+    catch { return false; }
+  });
+}
+
+export async function withAgyKeySession(accountHome, launch) {
+  const marker = fs.mkdtempSync(path.join(path.dirname(accountHome), `session-${process.pid}-`));
+  try { return await launch(); }
+  finally { fs.rmdirSync(marker); }
 }
 
 // Sessions on one account run side by side without this lock. It serializes the
@@ -312,6 +375,7 @@ export async function enrollAgyConnection(homeDir, label, signIn, { profileRef }
     const recoveredArchive = finishAgyReplacement(root, label, connection, pending);
     const existing = inspectConnection(connection, label);
     if (existing.status === "invalid-state") throw stateError();
+    if (existing.kind === "api-key") throw new Error("Gemini API keys do not use Antigravity sign-in.");
     if (existing.status === "ready") {
       return { alreadyEnrolled: true, archiveName: recoveredArchive };
     }

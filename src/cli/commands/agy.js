@@ -1,5 +1,9 @@
 import {
   assertAgyRouteMatches,
+  prepareAgyKeyHome,
+  withAgyKeySession,
+  listAgyConnections,
+  validateAgyLabel,
   enrollAgyConnection,
   readAgyConnection,
   withAgyConnection,
@@ -9,9 +13,10 @@ import { inspectAgyRuntime } from "../../privacy/agy-artifacts.js";
 import { runAgyNative } from "../../privacy/agy-native-invocation.js";
 import { readAimgrConfig } from "../../config/aimgr-config.js";
 import { ensureAgyAccountMetadata } from "../../coordination/agy-metadata.js";
-import { closeRedisStore, connectRedisStore } from "../../coordination/redis-store.js";
+import { GEMINI_API_PROVIDER } from "../../core/constants.js";
+import { closeRedisStore, connectRedisStore, readApiBudgetMetadata, readApiCredentialRecord } from "../../coordination/redis-store.js";
 import { agyProfileRef } from "../../network/agy-native-route.js";
-import { readLocalAgyStatus } from "../../status/agy-view.js";
+import { includeAgyKeys, readLocalAgyStatus } from "../../status/agy-view.js";
 import { clearAgyObservation, writeAgyUsageCache } from "../../status/agy-observation.js";
 import { collectAgyUsageStatus, refreshAgyUsage } from "../../status/agy-usage.js";
 import { renderLocalAgyStatusLines } from "../../status/table.js";
@@ -65,21 +70,59 @@ export async function handleAgy(context) {
     return;
   }
   const { config } = readAimgrConfig({ homeDir });
+  if (label !== undefined) validateAgyLabel(label);
+  async function withStore(use) {
+    const store = await (context.connectRedisStoreImpl ?? connectRedisStore)(config.redis);
+    try { return await use(store); }
+    finally { await closeRedisStore(store); }
+  }
+  const keys = config.redis.url
+    ? await withStore(readApiBudgetMetadata).catch(() => [])
+    : [];
+  const geminiKeys = keys.filter(record => record.provider === GEMINI_API_PROVIDER);
+  const keyFor = label => geminiKeys.find(record => record.label === label);
+  const keyConnection = label => {
+    const record = keyFor(label);
+    if (!record) return null;
+    const connection = prepareAgyKeyHome(homeDir, label, { profileRef: agyProfileRef(config, label) });
+    return { ...connection, gemini: record.gemini };
+  };
+  const readConnection = label => {
+    const key = keyConnection(label);
+    if (key) return key;
+    const connection = readAgyConnection(homeDir, label);
+    if (connection.kind === "api-key") throw new Error(`Gemini API key ${label} is not available in shared Redis.`);
+    return connection;
+  };
   const usageOptions = { homeDir, config, env, nowMs, runAgyNativeImpl: context.runAgyNativeImpl,
     readLocalAgyStatusImpl: context.readLocalAgyStatusImpl };
   if (operation === "status") {
-    const report = await collectAgyUsageStatus({ ...usageOptions, label });
+    const report = includeAgyKeys(await collectAgyUsageStatus({ ...usageOptions, label }), geminiKeys, homeDir, label);
     stdout.write(opts.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderLocalAgyStatusLines(report, nowMs).join("\n")}\n`);
     return;
   }
 
-  const runNative = context.runAgyNativeImpl ?? runAgyNative;
+  const launch = context.runAgyNativeImpl ?? runAgyNative;
+  const runNative = async (request) => {
+    if (!keyFor(request.label)) return launch(request);
+    const record = await withStore(store => readApiCredentialRecord(store, { provider: GEMINI_API_PROVIDER, label: request.label }));
+    if (!record?.credential?.apiKey) throw new Error("Gemini API key is no longer enrolled.");
+    return withAgyKeySession(request.accountHome, () => launch({ ...request, geminiApiKey: record.credential.apiKey }));
+  };
   const invocation = { operation, cwd, homeDir, config, env, stdout, stderr };
   if (fresh) {
     const result = await resumeFreshAgy({ label, sessionId, destination: opts.agyDestination, runNative, invocation,
+      readConnection, listConnections: () => [
+        ...listAgyConnections(homeDir).filter(connection => connection.kind !== "api-key"),
+        ...includeAgyKeys({ connections: [] }, geminiKeys, homeDir).connections.filter(key => key.availability === "ready"),
+      ].sort((a, b) => a.label.localeCompare(b.label)),
       isInteractive: context.isInteractive ?? (process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY) });
     if (result.exitCode !== 0) setExitCode(result.exitCode ?? 1);
     return;
+  }
+  if (keyFor(label) && ["login", "logout", "refresh"].includes(operation)) {
+    if (operation === "refresh") throw new Error("Read Gemini API key spend with `aim keys balance gemini`.");
+    throw new Error("Gemini API keys do not use Antigravity sign-in or sign-out.");
   }
   if (operation === "login") {
     const { redis } = config;
@@ -105,6 +148,7 @@ export async function handleAgy(context) {
 
   async function useConnection(connection) {
     const { label } = connection;
+    if (connection.kind === "api-key" && (logout || operation === "refresh")) throw new Error("Gemini API keys do not use Antigravity sign-out or quota checks.");
     if (autoSelect && connection.status !== "ready") return;
     if (connection.status === "not-enrolled") throw new Error(`Run \`aim agy login ${label}\` to enroll this connection.`);
     if (connection.status === "needs-sign-in") {
@@ -137,18 +181,18 @@ export async function handleAgy(context) {
   }
   if (autoSelect) {
     const readStatus = context.readLocalAgyStatusImpl ?? readLocalAgyStatus;
-    const { connections } = readStatus(homeDir, { config });
+    const { connections } = includeAgyKeys(readStatus(homeDir, { config }), geminiKeys, homeDir);
     const ready = connections.filter(row => row.availability === "ready");
     // Vary the starting account so equally available accounts share fresh sessions.
     const start = Math.floor(Math.random() * ready.length);
     for (let offset = 0; offset < ready.length; offset += 1) {
       const candidate = ready[(start + offset) % ready.length];
-      if (await useConnection(readAgyConnection(homeDir, candidate.label))) return;
+      if (await useConnection(readConnection(candidate.label))) return;
     }
     throw new Error("No Antigravity account is available on this machine. Run `aim agy status` to see why, or `aim agy login <label>` to add an account.");
   }
   // Any number of sessions can run on one account at once.
-  if (operation === "run" || resume) await useConnection(readAgyConnection(homeDir, label));
+  if (operation === "run" || resume) await useConnection(readConnection(label));
   else await withAgyConnection(homeDir, label, useConnection);
   if (operation === "refresh") {
     const report = readLocalAgyStatus(homeDir, { config, label });

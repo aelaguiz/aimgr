@@ -1,5 +1,5 @@
 import { normalizeBrowserBindingMode, normalizeInteractiveOAuthMode } from "../browser/bindings.js";
-import { ANTHROPIC_API_PROVIDER, BROWSER_MODE_AGENT_BROWSER, BROWSER_MODE_AIM_PROFILE, BROWSER_MODE_CHROME_PROFILE, OPENAI_CODEX_PROVIDER, REAUTH_MODE_BROWSER_MANAGED, REAUTH_MODE_MANUAL_CALLBACK, REAUTH_MODE_NATIVE_CLAUDE } from "../core/constants.js";
+import { ANTHROPIC_API_PROVIDER, GEMINI_API_PROVIDER, BROWSER_MODE_AGENT_BROWSER, BROWSER_MODE_AIM_PROFILE, BROWSER_MODE_CHROME_PROFILE, OPENAI_CODEX_PROVIDER, REAUTH_MODE_BROWSER_MANAGED, REAUTH_MODE_MANUAL_CALLBACK, REAUTH_MODE_NATIVE_CLAUDE } from "../core/constants.js";
 import { normalizeLabel } from "../core/normalize.js";
 import { formatDurationRough, parseExpiresAtToMs } from "../core/time.js";
 import { findCodexSessionWindow, findCodexWeekWindow } from "../pool/money.js";
@@ -410,18 +410,25 @@ export function formatStatusTable(rows) {
   ));
 }
 
-export function buildApiBudgetPool(accounts, readings, consoleBalance) {
+const API_PROVIDER_LABELS = {
+  anthropic: "Claude API keys",
+  gemini: "Gemini API keys",
+  openai: "Codex API keys",
+};
+
+export function buildApiBudgetPool(accounts, readings, consoleBalance, geminiBalance) {
   const accountRows = accounts.filter(({ money }) => money?.kind === "api_budget").map((account) => {
     const { label, provider, scopeType, scopeId, keyHint, error, money } = account;
     const { dollars: budget, ...spend } = money.budget;
     return {
       label,
       provider,
-      target: provider === ANTHROPIC_API_PROVIDER ? "claude" : "codex",
+      target: provider === ANTHROPIC_API_PROVIDER ? "claude" : provider === GEMINI_API_PROVIDER ? "agy" : "codex",
       status: money.state,
       operatorStatus: account.operator.status,
       budget,
       ...spend,
+      ...(provider === GEMINI_API_PROVIDER ? { rotation: true, ...account.reading, provider, reading: structuredClone(account.reading) } : {}),
       scopeType,
       scopeId,
       keyHint,
@@ -429,33 +436,52 @@ export function buildApiBudgetPool(accounts, readings, consoleBalance) {
       money: structuredClone(money),
     };
   });
-  const count = (state) => accountRows.filter(({ status }) => status === state).length;
-  const sum = (field) => {
-    const amounts = accountRows.map((row) => row[field]).filter(Number.isFinite);
-    if (amounts.length === 0 && accountRows.length > 0) return null;
-    return amounts.reduce((total, amount) => total + amount, 0);
-  };
-  return {
-    unit: "USD",
-    readings,
-    accounts: accountRows.length,
-    ready: count("ready"),
-    budgetSpent: count("budget_spent"),
-    unavailable: count("unavailable"),
-    totalBudget: accountRows.length ? sum("budget") : null,
-    totalSpent: sum("spent"),
-    totalLeft: accountRows.length ? sum("left") : null,
-    totalSpendPerDay: sum("spendPerDay"),
-    totalSpentLast24h: accountRows.length ? sum("spentLast24h") : null,
-    accountRows,
-    console: consoleBalance ? { anthropic: consoleBalance } : {},
-  };
+  const console = { ...(consoleBalance ? { anthropic: consoleBalance } : {}), ...(geminiBalance ? { gemini: geminiBalance } : {}) };
+  function totals(accountRows, console) {
+    const count = (state) => accountRows.filter(({ status }) => status === state).length;
+    const sum = (field) => {
+      const amounts = accountRows.map((row) => row[field]).filter(Number.isFinite);
+      if (amounts.length === 0 && accountRows.length > 0) return null;
+      return amounts.reduce((total, amount) => total + amount, 0);
+    };
+    return {
+      unit: "USD",
+      readings,
+      accounts: accountRows.length,
+      ready: count("ready"),
+      budgetSpent: count("budget_spent"),
+      unavailable: count("unavailable") + count("limited"),
+      totalBudget: accountRows.length ? sum("budget") : null,
+      totalSpent: sum("spent"),
+      totalLeft: accountRows.length ? sum("left") : null,
+      totalSpendPerDay: sum("spendPerDay"),
+      totalSpentLast24h: accountRows.length ? sum("spentLast24h") : null,
+      console,
+    };
+  }
+  const providers = {};
+  for (const [provider, label] of Object.entries(API_PROVIDER_LABELS)) {
+    const rows = accountRows.filter(row => row.provider === `${provider}-api`);
+    if (rows.length) providers[provider] = {
+      ...totals(rows, console[provider] ? { [provider]: structuredClone(console[provider]) } : {}), label,
+    };
+  }
+  return { ...totals(accountRows, console), accountRows, providers };
 }
 
 const API_BUDGET_DOLLARS = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 export function renderApiBudgetStatusLines(pool, now) {
-  const consoleBalance = pool?.console?.anthropic;
+  if (!pool) return [];
+  return Object.entries(API_PROVIDER_LABELS).flatMap(([provider, label]) => {
+    const accountRows = pool.accountRows.filter(row => row.provider === `${provider}-api`);
+    const reading = pool.console?.[provider];
+    if (!accountRows.length && (provider !== "anthropic" || !reading)) return [];
+    return renderApiProviderLines({ accounts: accountRows.length, accountRows }, provider, label, reading, now);
+  });
+}
+
+function renderApiProviderLines(pool, provider, label, consoleBalance, now) {
   if (!pool?.accounts && !consoleBalance) return [];
   const usd = (amount) => Number.isFinite(amount) ? API_BUDGET_DOLLARS.format(amount) : "--";
   const credit = consoleBalance
@@ -464,8 +490,12 @@ export function renderApiBudgetStatusLines(pool, now) {
   const showProviderLimit = pool.accountRows.some((row) => Number.isFinite(row.providerLimit));
   const showMayGoPast = pool.accountRows.some((row) => row.mayGoPast);
   return [
-    `API KEYS (${pool.accounts})`,
-    `Anthropic credit (Console): ${credit}`,
+    `${label.toUpperCase()} (${pool.accounts})`,
+    ...(provider === "anthropic" ? [`Anthropic credit (Console): ${credit}`] : provider === "gemini" ? [
+      consoleBalance
+        ? `Gemini (AI Studio): ${usd(consoleBalance.eligibleCredits)} eligible GCP credits, ${usd(consoleBalance.monthSpent)} of ${usd(consoleBalance.tierCap)} monthly billing tier cap, read ${formatDurationRough(Math.max(0, now - Date.parse(consoleBalance.readAt)))} ago on ${consoleBalance.readOn}`
+        : "Gemini (AI Studio): spend and credits unread",
+    ] : []),
     ...(pool.accounts ? formatStatusTable([
       ["account", "provider", "budget", "spent", "left", "spend/day", "last 24h",
         ...(showProviderLimit ? ["provider limit"] : []), ...(showMayGoPast ? ["may go past"] : []), "state", "updated"],
@@ -473,7 +503,7 @@ export function renderApiBudgetStatusLines(pool, now) {
         const readAt = parseExpiresAtToMs(row.readAt);
         return [
           row.label,
-          row.provider === ANTHROPIC_API_PROVIDER ? "Anthropic" : "OpenAI",
+          row.provider === ANTHROPIC_API_PROVIDER ? "Anthropic" : row.provider === GEMINI_API_PROVIDER ? "Gemini" : "OpenAI",
           row.budget === null ? "none" : usd(row.budget),
           usd(row.spent),
           usd(row.left),
@@ -562,6 +592,10 @@ export function agyUsageColumns(connections, now) {
   };
 }
 
+export function formatAgyKeyReading(connection, now) {
+  return connection.reading ? `API key · ${connection.room.toFixed(2)}% room · read ${formatDurationRough(Math.max(0, now - Date.parse(connection.reading.readAt)))} ago on ${connection.reading.readOn}` : "API key · spend unread";
+}
+
 export function renderLocalAgyStatusLines({ runtime, runtimeInstalled, localState, connections }, now) {
   const quota = agyUsageColumns(connections, now);
   const installed = runtimeInstalled === true ? " · runtime installed"
@@ -574,7 +608,7 @@ export function renderLocalAgyStatusLines({ runtime, runtimeInstalled, localStat
       ["label", "local state", "availability", ...quota.headers],
       ...connections.map((connection) => [
         connection.label,
-        AGY_GRANT_STATE_TEXT[connection.status],
+        connection.kind === "api-key" ? formatAgyKeyReading(connection, now) : AGY_GRANT_STATE_TEXT[connection.status],
         formatAgyAvailability(connection, { actions: true }),
         ...quota.values(connection),
       ]),
@@ -596,7 +630,7 @@ function renderCompactAgyStatus(agy, now) {
     const { label, status, observation } = connection;
     const planAge = agyPlanAge(observation, now);
     return [
-      `agy/${label}=${AGY_GRANT_STATE_TEXT[status].replaceAll(" ", "-")}`,
+      `agy/${label}=${connection.kind === "api-key" ? JSON.stringify(formatAgyKeyReading(connection, now)) : AGY_GRANT_STATE_TEXT[status].replaceAll(" ", "-")}`,
       `availability=${JSON.stringify(formatAgyAvailability(connection, { actions: true }))}`,
       ...(observation?.plan ? [`plan=${JSON.stringify(observation.plan)}`] : []),
       ...(planAge ? [`plan_observed=${JSON.stringify(planAge)}`] : []),

@@ -161,15 +161,17 @@ async function readStatusReport(child, signalChild) {
 
 /** The admitted launcher enforces the privacy policy and starts native agy.
  * Sign-in inherits the terminal. ACP keeps its protocol on separate pipes. */
-async function checkAgyAccount({ planOwner, artifact, config, label, profileRef, platform, home, env, isInteractive, prepareRoute, spawnImpl }) {
+async function checkAgyAccount({ planOwner, artifact, config, label, profileRef, platform, home, env, geminiApiKey, isInteractive, prepareRoute, spawnImpl }) {
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
   let fd, route;
   try {
     const args = ["v1", "sharing", home, scratch, scratch, "3", "0", "--"];
     route = await prepareRoute({ config, label, profileRef, artifact, args, platform });
-    fd = stageLaunchEnvironment(nativeEnvironment({ ...env, TERM: "xterm-256color" }, home, route.proxyUrl, route.httpsFilter), scratch);
+    const vendorEnv = nativeEnvironment({ ...env, TERM: "xterm-256color" }, home, route.proxyUrl, route.httpsFilter);
+    if (geminiApiKey) vendorEnv.GEMINI_API_KEY = geminiApiKey;
+    fd = stageLaunchEnvironment(vendorEnv, scratch);
     const checker = fileURLToPath(new URL("../../scripts/agy-account-sharing.py", import.meta.url));
-    const checkArgs = planOwner ? ["--plan-screen"] : [];
+    const checkArgs = planOwner ? ["--plan-screen"] : geminiApiKey ? ["--api-key"] : [];
     const stdio = planOwner ? ["ignore", "pipe", "ignore"] : [isInteractive ? "inherit" : "ignore", "ignore", "inherit"];
     const child = spawnImpl("/usr/bin/python3", ["-I", checker, scratch, ...checkArgs, route.command, ...route.args], {
       cwd: scratch, env: { PATH: "/usr/bin:/bin" }, stdio: [...stdio, fd],
@@ -191,7 +193,7 @@ async function checkAgyAccount({ planOwner, artifact, config, label, profileRef,
   }
 }
 
-export async function runAgyNative({ operation, label, accountHome, cwd, homeDir, config, profileRef, env, args, sessionId, history, onCreated, stdout, stderr, modelOnly = false }, {
+export async function runAgyNative({ operation, label, accountHome, cwd, homeDir, config, profileRef, env, geminiApiKey, args, sessionId, history, onCreated, stdout, stderr, modelOnly = false }, {
   platform = process.platform,
   arch = process.arch,
   isInteractive = process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY,
@@ -213,6 +215,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   const managed = acp || status;
   const privateWorkspace = status || login || logout;
   if (!login && !interactive && !acp && !status && operation !== "run") throw new Error("Unsupported Antigravity operation.");
+  if (geminiApiKey && (login || logout || status)) throw new Error("Gemini API keys do not use Google sign-in or quota checks.");
   if (status && args?.length) throw new Error("Antigravity quota checks take no native launch arguments.");
   if (interactive && !isInteractive) throw new Error("Antigravity chat requires an interactive terminal. Use `-- --print <prompt>` for headless runs.");
   const launchArgs = (operation === "run" || operation === "resume")
@@ -225,7 +228,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) throw new Error("Invalid Antigravity conversation ID.");
     // Confirm the conversation belongs to this account before handing over to Google's TUI.
     const lookup = await runAgyNative({ operation: "lookup", label, accountHome, cwd, homeDir, config,
-      profileRef, env, args: [], sessionId, stdout, stderr },
+      profileRef, env, geminiApiKey, args: [], sessionId, stdout, stderr },
       { platform, arch, isInteractive, admitArtifact, spawnImpl, askAddress, resolveWorkingDirectories, prepareRoute, runAcp, watchOwner, verifySharing });
     if (lookup.exitCode !== 0) return lookup;
     nativeArgs.push(`--conversation=${sessionId}`);
@@ -243,8 +246,8 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     if (!planOwner) return { exitCode: 1 };
     return checkAgyAccount({ planOwner, artifact, config, label, profileRef, platform, home, env, prepareRoute, spawnImpl });
   }
-  if (["run", "import", "resume"].includes(operation)) {
-    const sharing = await verifySharing({ artifact, config, label, profileRef, platform, home, env, isInteractive, prepareRoute, spawnImpl });
+  if (geminiApiKey || ["run", "import", "resume"].includes(operation)) {
+    const sharing = await verifySharing({ artifact, config, label, profileRef, platform, home, env, geminiApiKey, isInteractive, prepareRoute, spawnImpl });
     if (sharing.exitCode !== 0) return sharing;
   }
   const project = (privateWorkspace || modelOnly) ? null : fs.realpathSync(cwd);
@@ -287,6 +290,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     const launcherArgs = ["v1", launcherOperation, home, workspace, scratch, "3", String(roots.length), ...roots, "--", ...nativeArgs];
     route = await prepareRoute({ config, label, profileRef, artifact, args: launcherArgs, platform });
     const vendorEnv = nativeEnvironment(env, home, route.proxyUrl, route.httpsFilter);
+    if (geminiApiKey) vendorEnv.GEMINI_API_KEY = geminiApiKey;
     envFd = stageLaunchEnvironment(tools ? toolEnvironment(env, vendorEnv, scratch) : vendorEnv, scratch);
     if (login) {
       const finish = platform === "darwin"
@@ -294,7 +298,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
         : "Decline optional data collection if prompted and exit after you see your signed-in account.";
       stderr.write(`Open the URL from agy in the existing BrowserOS profile for ${label}. Paste Google's code into agy. ${finish}\n`);
     }
-    if (interactive) {
+    if (interactive && !geminiApiKey) {
       closeWatcher = watchOwner(home, () => {
         signedOut = true;
         child?.kill("SIGKILL");

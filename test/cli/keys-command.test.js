@@ -12,7 +12,7 @@ import {
   updateApiBudgetCredential,
   writeApiBudgetSpend,
 } from "../../src/coordination/redis-store.js";
-import { ANTHROPIC_API_PROVIDER, OPENAI_API_PROVIDER } from "../../src/core/constants.js";
+import { ANTHROPIC_API_PROVIDER, GEMINI_API_PROVIDER, OPENAI_API_PROVIDER } from "../../src/core/constants.js";
 import { runCli } from "../helpers/cli-runner.js";
 import { mkTempHome, writeJson } from "../helpers/files.js";
 import { FakeRedisClient } from "../helpers/fake-redis.js";
@@ -34,9 +34,9 @@ async function fixture(t) {
   const keyPrefix = "aimgr:test:keys:";
   writeAimgrConfig({ homeDir: home, config: { redis: { url: wire.url, keyPrefix } } });
   const store = await connectRedisStore({ client: wire.database, keyPrefix });
-  const run = (args, key, now = NOW) => runCli([...args, "--home", home], {
+  const run = (args, key, now = NOW, deps = {}) => runCli([...args, "--home", home], {
     stdin: Readable.from(key === undefined ? [] : [`${key}\n`]),
-    nowImpl: () => Date.parse(now),
+    nowImpl: () => Date.parse(now), ...deps,
   });
   return { home, wire, store, run };
 }
@@ -260,4 +260,42 @@ test("keys add defaults to no budget and keys budget none clears a set budget", 
   assert.equal(cleared.budget.dollars, null);
   assert.equal(cleared.budget.scopeId, "ws_123");
   assert.equal(JSON.parse(await run(["list", "--json"])).accounts[0].budget.dollars, null);
+});
+
+test("Gemini keys validate against Google once, enroll one per project and have no budget or member", async t => {
+  const { store, run } = await fixture(t);
+  const key = "AIza-synthetic-gemini-only-1234";
+  const metadata = { project: "example-project", billingAccount: "example-billing", googleAccount: "owner@example.test" };
+  const args = label => ["keys", "add", "gemini", label, "--project", metadata.project,
+    "--billing-account", metadata.billingAccount, "--google-account", metadata.googleAccount];
+  const requests = [];
+  const fetchImpl = async (url, { headers }) => {
+    requests.push({ url, headers });
+    return new Response(null, { status: 200 });
+  };
+  const invoke = (args, input = key, fetch = fetchImpl) => run(args, input, NOW, { fetchImpl: fetch });
+  await assert.rejects(invoke(args("refused"), key, async () => new Response(null, { status: 403 })), /Google refused/);
+  assert.equal(await readApiCredentialRecord(store, { provider: GEMINI_API_PROVIDER, label: "refused" }), null);
+  await assert.rejects(invoke([...args("member"), "--member", "test/member"]), /Unknown option/);
+  await assert.rejects(invoke([...args("budget"), "--budget", "10"]), /no AI Manager budget/);
+  await assert.rejects(invoke(args("UPPER")), /lowercase/);
+  await store.client.sAdd(store.keys.agyAccountLabels(), "signed-in");
+  await assert.rejects(invoke(args("signed-in")), /already in use/);
+  requests.length = 0;
+  assert.match(await invoke(args("gemini_test")), /Added API key/);
+  assert.deepEqual(requests, [{ url: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", headers: { "x-goog-api-key": key } }]);
+  const record = await readApiCredentialRecord(store, { provider: GEMINI_API_PROVIDER, label: "gemini_test" });
+  assert.equal(record.credential.apiKey, key);
+  assert.deepEqual(record.gemini, metadata);
+  assert.equal(record.budget, undefined);
+  await assert.rejects(invoke(args("duplicate")), /already enrolled for this Google project/);
+  await assert.rejects(invoke(["keys", "limit", "gemini_test", "none"]), /no budget/);
+  await assert.rejects(invoke(["keys", "budget", "gemini_test", "10"]), /no budget/);
+  assert.doesNotMatch(await invoke(["keys", "list", "--json"]), new RegExp(key));
+  assert.doesNotMatch(await invoke(["redis", "snapshot"]), /gemini_test|synthetic-gemini/);
+  const rotated = key + "-rotated";
+  await invoke(["keys", "rotate", "gemini_test"], rotated);
+  assert.equal((await readApiCredentialRecord(store, record)).credential.apiKey, rotated);
+  await invoke(["keys", "remove", "gemini_test"]);
+  assert.equal(await readApiCredentialRecord(store, record), null);
 });

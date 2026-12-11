@@ -108,7 +108,7 @@ These hold on every invocation.
     spending workspace credits. `aim` picks accounts with plan allowance first
     and falls back to workspace credits only when none has allowance; do not
     pick an `on credits` account by hand while allowance accounts have room.
-  - API-key budget accounts (`API KEYS` in `aim status` and `aim cluster status`)
+  - Claude and Codex API-key budget accounts (`CLAUDE API KEYS` and `CODEX API KEYS` in `aim status` and `aim cluster status`)
     are never picked automatically and **start only through their pod** (the pod
     launcher passes `--member <pod>/<member>` for a seat bound to that account
     in its roster). Do not pass a budget account label to `aim claude run` or
@@ -117,6 +117,7 @@ These hold on every invocation.
     watcher stops running seats on it) unless `may go past` is enabled.
     Set `--budget` only when Amir names a figure. `aim keys budget <label> none` clears it, and the key runs until provider credit runs out.
     `aim keys balance anthropic` reads Console credit through BrowserOS neo's Work profile on the M5, where a scheduled reader refreshes it every 15 minutes.
+  - Gemini API keys are different: `aim agy run` picks them automatically alongside signed-in Google accounts. They need no pod seat, member flag, budget or local sign-in; `aim agy status --json` reports their billing-tier room and availability. `aim keys balance gemini` reads AI Studio on the same schedule.
 
 - **Never run credential, enrollment, or Redis-admin commands.** Not
   `aim login`, `aim claude capture-native`, `aim claude import-native`,

@@ -5,7 +5,7 @@ import { readLocalClaudeCredential } from "../credentials/claude-local.js";
 import { readClaudeEnvironment } from "../privacy/claude-environment.js";
 import { redactRedisEndpoint } from "../core/sanitize.js";
 import { readAimgrConfig } from "../config/aimgr-config.js";
-import { ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER, API_BUDGET_PROVIDERS, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
+import { ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER, API_BUDGET_PROVIDERS, GEMINI_API_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { normalizeCodexPlan } from "../core/codex-plan.js";
 import { isObject } from "../core/normalize.js";
 import { parseExpiresAtToMs, formatExpiresIn } from "../core/time.js";
@@ -27,7 +27,7 @@ import { getAnthropicCredentialView } from "../credentials/anthropic.js";
 import { decodeJwtPayload } from "../credentials/jwt.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
 import { readAnthropicBudgetSpend, readOpenAiBudgetSpend } from "../pool/budget-spend.js";
-import { projectConsoleBalance, readConsoleBalance } from "../pool/console-balance.js";
+import { projectConsoleBalance, projectGeminiReading, readConsoleBalance, readGeminiConsoleBalance } from "../pool/console-balance.js";
 import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney, resolveAccountMoney, resolveBudgetMoney } from "../pool/money.js";
 import { collectCodexUsageSnapshots, probeUsageSnapshotsByProvider } from "../pool/usage.js";
 import { loadLocalState } from "../state/local-state.js";
@@ -35,7 +35,7 @@ import { readClaudeCliTargetStatus } from "../targets/claude-status.js";
 import { readCodexCliTargetStatus } from "../targets/codex-cli.js";
 import { collectClaudeRedisAccountUsageStatus, formatClaudePlan, recentClaudeUsageMoney } from "./claude-redis-view.js";
 import { describeClaudeEgress, projectClaudeEgress, claudeProxyHealthProblem, hasNoLocalClaudeRoute } from "./claude-egress.js";
-import { includeAgyRoster, parseAgyStatusReport } from "./agy-view.js";
+import { includeAgyKeys, includeAgyRoster, geminiKeyAvailability, parseAgyStatusReport } from "./agy-view.js";
 import { collectAgyUsageStatus } from "./agy-usage.js";
 import { supportsAgyPlatform } from "../privacy/agy-artifacts.js";
 import { readClaudeProxyHealth } from "./claude-proxy-health.js";
@@ -128,6 +128,23 @@ export function projectApiBudgetAccount(value, { spendReading = value?.budget?.s
   const label = safeToken(value?.label);
   if (!label || !API_BUDGET_PROVIDERS.includes(provider)) return null;
 
+  if (provider === GEMINI_API_PROVIDER) {
+    const reading = projectGeminiReading(value.reading);
+    const project = value.projectSpend ?? value.money?.budget;
+    const amount = value => Number.isFinite(value) && value >= 0 ? value : null;
+    const state = geminiKeyAvailability(reading);
+    const { money } = resolveBudgetMoney({ budget: { dollars: null } }, {
+      spendReading: reading ? { spent: amount(project?.spent), spendPerDay: amount(project?.spendPerDay),
+        spentLast24h: amount(project?.spentLast24h), currency: reading.currency, readAt: reading.readAt, readOn: reading.readOn } : null,
+    });
+    money.state = state;
+    return {
+      label, provider, rotation: true, target: "agy", reading,
+      scopeType: "project", scopeId: safeToken(value.gemini?.project ?? value.scopeId),
+      keyHint: typeof value.keyHint === "string" && /^\*{3}[a-zA-Z0-9_-]{4}$/.test(value.keyHint) ? value.keyHint : null,
+      error: null, operator: { status: state }, money,
+    };
+  }
   const reportedBudget = value.money?.kind === "api_budget" ? value.money.budget : null;
   const budget = value.budget ?? reportedBudget;
   if (!isObject(budget)) return null;
@@ -265,6 +282,7 @@ export function buildRedisDiagnosticCacheView(view) {
     statePath: safeText(view?.statePath) ?? "redis:unavailable",
     accounts: (Array.isArray(view?.accounts) ? view.accounts : []).slice(0, 512).map(projectStatusAccount).filter(Boolean),
     consoleBalance: projectConsoleBalance(view?.consoleBalance),
+    geminiBalance: projectGeminiReading(view?.geminiBalance),
     codexCli: projectTarget(view?.codexCli, "codex"),
     claudeCli: projectTarget(view?.claudeCli, "claude"),
     redis: projectRedisSummary(view?.redis),
@@ -507,7 +525,7 @@ export async function buildRedisStatusView({
   // These pools hold this machine's own readings only (see buildStatusPool).
   // The whole pool is `aim cluster status --json`.
   const withPools = (view, claudeUsageStatus) => {
-    const { consoleBalance, ...statusView } = view;
+    const { consoleBalance, geminiBalance, ...statusView } = view;
     const tables = buildStatusAccountTables(view, { claudeUsageStatus, includeBlocked });
     const agy = parseAgyStatusReport(view.agy);
     const pools = {
@@ -515,7 +533,7 @@ export async function buildRedisStatusView({
       codex: tables.codex.pool,
       // API key spend, including the last 24 hours, and Console credit can come from shared Redis readings.
       // Each reading's readOn identifies the machine that took it.
-      apiKeys: buildApiBudgetPool(view.accounts, "this machine", consoleBalance),
+      apiKeys: buildApiBudgetPool(view.accounts, "this machine", consoleBalance, geminiBalance),
       agy: {
         readings: "this machine",
         ...withAgyPoolSummary(agy?.connections.map(({ observation, ...connection }) => ({
@@ -607,11 +625,13 @@ export async function buildRedisStatusView({
     }
 
     const cachedAccounts = readCachedRedisStatusView({ homeDir, cachePath }).view?.accounts;
-    const [apiBudgetMetadata, consoleBalance] = await Promise.all([
+    const [apiBudgetMetadata, consoleBalance, geminiBalance] = await Promise.all([
       readApiBudgetMetadata(store).catch(() => null),
       readConsoleBalance(store).catch(() => null),
+      readGeminiConsoleBalance(store).catch(() => null),
     ]);
     const apiBudgetAccounts = await Promise.all((apiBudgetMetadata ?? []).map(async (record) => {
+      if (record.provider === GEMINI_API_PROVIDER) return projectApiBudgetAccount(record);
       const readSpend = record.provider === ANTHROPIC_API_PROVIDER ? readAnthropicBudgetSpend : readOpenAiBudgetSpend;
       try {
         const spendReading = await readSpend(store, record, { fetchImpl, nowMs });
@@ -634,7 +654,7 @@ export async function buildRedisStatusView({
       ...buildClaudeAccounts(claudeUsageStatus),
       ...apiBudgetAccounts.filter(Boolean),
     ].sort((left, right) => left.label.localeCompare(right.label));
-    const agy = includeAgyRoster(await localAgyStatus, agyRoster);
+    const agy = includeAgyKeys(includeAgyRoster(await localAgyStatus, agyRoster), apiBudgetMetadata ?? [], homeDir);
     const knownAccounts = new Set(snapshot.credentials.map((record) => `${record.provider}:${record.label}`));
     for (const { label } of agy.connections) knownAccounts.add(`antigravity:${label}`);
     const accountNotes = notes?.filter((record) => knownAccounts.has(`${record.provider}:${record.label}`))
@@ -645,6 +665,7 @@ export async function buildRedisStatusView({
       statePath: `redis:${snapshot.keyPrefix}`,
       accounts,
       consoleBalance,
+      geminiBalance,
       accountNotes,
       agy,
       ...targets,

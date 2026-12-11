@@ -126,9 +126,9 @@ export class FakeRedisClient {
       return keys.flatMap((index, i) => [...(this.sets.get(index) ?? [])].flatMap((recordKey) => {
         const raw = this.values.get(recordKey);
         if (!raw) return [];
-        const { provider, label, createdAt, identity, budget } = JSON.parse(raw);
+        const { provider, label, createdAt, identity, budget, gemini, reading, projectSpend } = JSON.parse(raw);
         if (provider !== args[i] || recordKey !== `${args.at(-1)}${provider}:${label}`) throw new Error("Invalid API budget index.");
-        return [JSON.stringify({ provider, label, createdAt, keyHint: identity.keyHint, budget })];
+        return [JSON.stringify({ provider, label, createdAt, keyHint: identity.keyHint, budget, gemini, reading, projectSpend })];
       }));
     }
     if (script.includes("AIMGR_API_ADMIN_STATUS_V1")) {
@@ -145,6 +145,8 @@ export class FakeRedisClient {
       if (action === "create") {
         if (current || this.sets.get(agyIndex)?.has(value.label) || [...(this.sets.get(globalIndex) ?? [])]
           .some((other) => other.endsWith(`:${value.label}`) && this.values.has(other))) return "duplicate_label";
+        if (value.provider === "gemini-api" && [...(this.sets.get(providerIndex) ?? [])].some(other =>
+          JSON.parse(this.values.get(other) ?? "null")?.gemini.project === value.gemini.project)) return "duplicate_project";
       } else if (action === "admin") {
         if (current) {
           current.credential = value.credential;
@@ -171,6 +173,11 @@ export class FakeRedisClient {
             budget.providerLimitCheckedAt = value === null ? null : observedAt;
             break;
           case "may-go-past": budget.mayGoPast = value; break;
+          case "gemini-reading":
+            if (current.reading?.readAt >= value.reading.readAt) return "written";
+            current.reading = value.reading;
+            current.projectSpend = value.projectSpend;
+            break;
           case "spend":
             if (["scopeType", "scopeId", "startDate", "currency"].some((field) => budget[field] !== value[field])) {
               return "scope_changed";

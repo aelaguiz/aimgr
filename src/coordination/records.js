@@ -1,6 +1,7 @@
 import { normalizeEgressPolicy } from "../network/claude-egress-policy.js";
-import { AIMGR_REDIS_DEFAULT_KEY_PREFIX, API_ADMIN_PROVIDERS } from "../core/constants.js";
+import { AIMGR_REDIS_DEFAULT_KEY_PREFIX, API_ADMIN_PROVIDERS, GEMINI_API_PROVIDER } from "../core/constants.js";
 import { isObject, normalizeLabel, normalizeProviderId } from "../core/normalize.js";
+import { validateAgyLabel } from "../credentials/agy-local.js";
 import { API_ADMIN_LABEL } from "../providers/api-budget.js";
 
 function normalizeVersion(value) {
@@ -51,7 +52,8 @@ export function normalizeCredentialRecord(record = {}, { now = new Date().toISOS
   const source = isObject(record) ? record : {};
   const provider = normalizeProviderId(source.provider);
   if (!provider) throw new Error("Redis credential record is missing provider.");
-  const label = API_ADMIN_PROVIDERS.includes(provider) && source.label === API_ADMIN_LABEL
+  if (provider === GEMINI_API_PROVIDER) validateAgyLabel(source.label);
+  const label = provider === GEMINI_API_PROVIDER ? source.label : API_ADMIN_PROVIDERS.includes(provider) && source.label === API_ADMIN_LABEL
     ? API_ADMIN_LABEL : normalizeLabel(source.label);
   const credential = isObject(source.credential) ? source.credential : {};
   return {
@@ -61,6 +63,11 @@ export function normalizeCredentialRecord(record = {}, { now = new Date().toISOS
     credential,
     identity: isObject(source.identity) ? source.identity : isObject(source.stableIdentity) ? source.stableIdentity : {},
     policy: normalizeCredentialPolicy(source),
+    ...(provider === GEMINI_API_PROVIDER ? {
+      gemini: source.gemini,
+      ...(source.reading ? { reading: source.reading } : {}),
+      ...(source.projectSpend ? { projectSpend: source.projectSpend } : {}),
+    } : {}),
     ...(source.budget !== undefined ? { budget: source.budget } : {}),
     health: hasCredentialMaterial(credential)
       ? isObject(source.health)

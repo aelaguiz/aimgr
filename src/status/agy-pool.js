@@ -43,7 +43,7 @@ export function agyPoolRow(observation) {
 // Claude and Codex pools (summarizePoolCapacity and projectLastsUntil), so every pool reads the same way.
 // Google gives each account's own weekly rate (agy-pace.js); the pool's pace is their sum.
 export function summarizeAgyPool(accountRows, nowMs) {
-  const rows = accountRows.map(({ observation }) => agyPoolRow(observation));
+  const rows = accountRows.filter(({ kind }) => kind !== "api-key").map(({ observation }) => agyPoolRow(observation));
   const { unknownPlans, ...summary } = summarizePoolCapacity(rows.map((row) => ({
     weight: row.weight,
     planKey: row.plan,

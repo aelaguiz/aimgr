@@ -90,7 +90,7 @@ new Redis prefix with `aim redis import --in <snapshot.json>`. Generic import ac
 candidate records, but rejects Claude credential and identity material. Managed Claude primary
 credentials stay local. Existing separate Prime/Pi Anthropic grants remain Redis-backed and refresh on demand.
 New shared-grant enrollment through `aim login` has been removed.
-Snapshots and exports omit API-key budget accounts and their provider admin keys.
+Snapshots and exports omit API-key accounts and their provider admin keys.
 
 ## Runtime Commands
 
@@ -513,6 +513,27 @@ the balance with its reading age and machine.
 `aim keys rotate atlas` reads the replacement key from standard input and keeps the budget and
 spend history. Use `aim keys budget atlas <dollars>` to set a budget,
 `aim keys budget atlas none` to clear it, and `aim keys remove atlas` to remove the account.
+
+Gemini API keys are Antigravity accounts, not seat-bound budget accounts. Enroll
+one key per Google project using standard input:
+
+```bash
+aim keys add gemini gemini-work --project PROJECT_ID --billing-account BILLING_ID --google-account GOOGLE_ACCOUNT < /path/to/gemini-key
+aim agy run
+aim agy run gemini-work
+aim keys balance gemini
+```
+
+AIM validates the key with Google's models endpoint before enrolling it. The
+key joins the automatic Antigravity rotation on every machine without sign-in,
+a pod member or an AIM budget. The native client gets the key only through its
+private launch environment. The scheduled Console reader also reads AI Studio
+when a Gemini key is enrolled. Status shows eligible credits, the billing
+tier cap, monthly project spend and reading age, not Google's prepaid balance.
+A reading at the billing tier cap marks the key limited; missing or old
+readings alone do not prevent selection. `aim keys rotate`, `list` and
+`remove` also work for Gemini keys. Status separates Claude, Gemini and Codex
+API-key dollars; Antigravity quota totals count only signed-in accounts.
 
 ### Claude detached sessions and existing daemons
 

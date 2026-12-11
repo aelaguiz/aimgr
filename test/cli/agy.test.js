@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { writeAimgrConfig } from "../../src/config/aimgr-config.js";
 import { ensureAgyAccountMetadata, readAgyAccountMetadata } from "../../src/coordination/agy-metadata.js";
-import { connectRedisStore } from "../../src/coordination/redis-store.js";
+import { connectRedisStore, createApiCredential, readApiCredentialRecord, writeGeminiReading } from "../../src/coordination/redis-store.js";
 import { supportsAgyPlatform } from "../../src/privacy/agy-artifacts.js";
 import { readLocalAgyStatus } from "../../src/status/agy-view.js";
 import { runCli, runCliWithExitCode } from "../helpers/cli.js";
@@ -308,12 +308,17 @@ test("Antigravity publishes only a verified, durable connection label and can re
   const store = await connectRedisStore({ client, keyPrefix });
   let sharedAvailable = false;
   let redisAttempts = 0;
-  let publishingLabel = "first";
   const grantModesAtPublish = [];
+  const add = client.sAdd.bind(client);
+  client.sAdd = (key, label) => {
+    if (key === store.keys.agyAccountLabels()) {
+      grantModesAtPublish.push(fs.statSync(grantPath(path.join(deps.root, label, "home"))).mode & 0o777);
+    }
+    return add(key, label);
+  };
   deps.connectRedisStoreImpl = async (config) => {
     redisAttempts += 1;
     assert.equal(config.keyPrefix, keyPrefix);
-    grantModesAtPublish.push(fs.statSync(grantPath(path.join(deps.root, publishingLabel, "home"))).mode & 0o777);
     if (!sharedAvailable) throw new Error("Redis failure with sensitive connection details");
     return store;
   };
@@ -326,7 +331,7 @@ test("Antigravity publishes only a verified, durable connection label and can re
     ...deps,
     runAgyNativeImpl: () => ({ exitCode: 0, account: "first@synthetic.invalid" }),
   }), /state is unsafe/);
-  assert.equal(redisAttempts, 0);
+  assert.equal(redisAttempts, 2); // Shared key collision checks, no roster writes.
   assert.deepEqual(await readAgyAccountMetadata(store), []);
 
   const output = await runCli(["agy", "login", "first"], { ...deps, runAgyNativeImpl: enroll });
@@ -334,17 +339,16 @@ test("Antigravity publishes only a verified, durable connection label and can re
   assert.doesNotMatch(output, /sensitive|@synthetic|private-route/);
   assert.deepEqual(await readAgyAccountMetadata(store), []);
   assert.match(await runCli(["agy", "status", "first"], deps), /local grant present/);
-  assert.equal(redisAttempts, 1);
+  assert.equal(redisAttempts, 5);
   assert.match(await runCli(["agy", "login", "first"], deps), /already enrolled locally\. The shared roster is unavailable/);
 
   sharedAvailable = true;
   for (let count = 0; count < 2; count += 1) {
     assert.match(await runCli(["agy", "login", "first"], deps), /already enrolled locally\. The label is in the shared roster/);
   }
-  publishingLabel = "second";
   assert.match(await runCli(["agy", "login", "second"], { ...deps, runAgyNativeImpl: enroll }), /Enrolled Antigravity connection second locally\. The label is in the shared roster/);
-  assert.equal(redisAttempts, 5);
-  assert.deepEqual(grantModesAtPublish, [0o600, 0o600, 0o600, 0o600, 0o600]);
+  assert.equal(redisAttempts, 13);
+  assert.deepEqual(grantModesAtPublish, [0o600, 0o600, 0o600]);
   assert.deepEqual(await readAgyAccountMetadata(store), [{ label: "first" }, { label: "second" }]);
   assert.deepEqual([...client.sets], [[`${keyPrefix}agy:accountLabels`, new Set(["first", "second"])]]);
   assert.equal(client.values.size, 0);
@@ -637,4 +641,102 @@ for (const fromHome of [false, true]) test(`resume-fresh from ${fromHome ? "home
   await assert.rejects(runCli(["agy", "resume-fresh", "a", source, "--to", "alias"], {
     ...deps, cwd, isInteractive: true, runAgyNativeImpl: options.runNative,
   }), /same Google account/);
+});
+
+test("shared Gemini keys join Antigravity status and rotation, with lazy homes and cap-based availability", async t => {
+  const deps = fixture(t);
+  const homeDir = deps.env.HOME;
+  const keyPrefix = "aimgr:test:gemini-rotation";
+  writeAimgrConfig({ homeDir, config: { redis: { url: "redis://fake.invalid:6379", keyPrefix } } });
+  const store = await connectRedisStore({ client: new FakeRedisClient(), keyPrefix });
+  deps.connectRedisStoreImpl = async () => store;
+  const label = "gemini_test";
+  const provider = "gemini-api";
+  const apiKey = "AIza-synthetic-rotation-1234";
+  const observedAt = "2026-12-11T12:00:00.000Z";
+  await createApiCredential(store, { provider, label, apiKey, observedAt,
+    gemini: { project: "fixture-project", billingAccount: "fixture-billing", googleAccount: "owner@example.test" } });
+  const accountHome = path.join(deps.root, label, "home");
+  const status = async () => JSON.parse(await runCli(["agy", "status", "--json"], deps)).connections[0];
+  assert.deepEqual(await status(), { label, provider, kind: "api-key", status: "ready", availability: "ready",
+    room: null, accountHome, reading: null });
+  assert.equal(fs.existsSync(accountHome), false);
+  await assert.rejects(runCli(["agy", "login", label], deps), /do not use Antigravity sign-in/);
+  await assert.rejects(runCli(["agy", "logout", label], deps), /do not use Antigravity sign-in/);
+  await assert.rejects(runCli(["agy", "refresh", label], deps), /keys balance gemini/);
+  const sessionId = "af42bcee-b692-49ea-923e-3b8c864fc044";
+  const settingsPath = path.join(accountHome, ".gemini", "antigravity-cli", "settings.json");
+  const settings = { model: "Gemini test", trustedWorkspaces: ["/test/workspace"] };
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(settingsPath, JSON.stringify(settings));
+  const launches = [];
+  const runAgyNativeImpl = async request => {
+    launches.push(request.operation);
+    assert.equal(request.geminiApiKey, apiKey);
+    assert.equal(request.accountHome, accountHome);
+    assert.equal((await status()).availability, "in-use");
+    assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath)), { ...settings, modelProvider: "gemini" });
+    return { exitCode: 0 };
+  };
+  await runCli(["agy", "run", "--", "--print=hello"], { ...deps, runAgyNativeImpl });
+  await runCli(["agy", "resume", label, sessionId, "--", "--print=hello"], { ...deps, runAgyNativeImpl });
+  assert.deepEqual(launches, ["run", "resume"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(deps.root, label, "connection.json"))), {
+    version: 1, label, kind: "api-key", provider,
+  });
+  assert.equal((await status()).availability, "ready");
+  const { createdAt } = await readApiCredentialRecord(store, { provider, label });
+  const reading = { provider: "gemini", tier: "Paid 1", tierCap: 500, eligibleCredits: 1234,
+    monthSpent: 25, currency: "USD", readAt: observedAt, readOn: "test-machine" };
+  await writeGeminiReading(store, { label, createdAt, reading, projectSpend: { spent: 25 } });
+  assert.deepEqual(await status(), { label, provider, kind: "api-key", status: "ready", availability: "ready",
+    room: 95, accountHome, reading });
+  assert.match(await runCli(["agy", "status"], deps), /API key.*95\.00% room.*test-machine/);
+  await writeGeminiReading(store, { label, createdAt, reading: { ...reading, monthSpent: reading.tierCap,
+    readAt: "2026-12-11T13:00:00.000Z" }, projectSpend: { spent: reading.tierCap } });
+  assert.equal((await status()).availability, "limited");
+  assert.equal((await status()).room, 0);
+  await assert.rejects(runCli(["agy", "run", "--", "--print=hello"], deps), /No Antigravity account is available/);
+});
+
+test("resume-fresh transfers a conversation between a Gemini key and a distinct signed-in account", async t => {
+  const deps = fixture(t);
+  const homeDir = deps.env.HOME;
+  const keyPrefix = "aimgr:test:gemini-handoff";
+  writeAimgrConfig({ homeDir, config: { redis: { url: "redis://fake.invalid:6379", keyPrefix } } });
+  const store = await connectRedisStore({ client: new FakeRedisClient(), keyPrefix });
+  deps.connectRedisStoreImpl = async () => store;
+  const apiKey = "AIza-synthetic-handoff-1234";
+  await createApiCredential(store, { provider: "gemini-api", label: "key", apiKey,
+    gemini: { project: "example-project", billingAccount: "example-billing", googleAccount: "key@example.test" } });
+  await runCli(["agy", "login", "signed-in"], {
+    ...deps, runAgyNativeImpl({ accountHome }) {
+      writeFakeGrant(accountHome, JSON.stringify({ id_token_email: "other@example.test" }));
+      return { exitCode: 0, account: "other@example.test" };
+    },
+  });
+  const source = "53395568-650d-41c5-88d2-4c1d6b079c9a";
+  const destination = "0947b33d-987c-42b2-84de-0698b7b4f4ee";
+  const seen = [];
+  const runner = {
+    ...deps, cwd: homeDir, isInteractive: true,
+    runAgyNativeImpl({ label, operation, geminiApiKey, history, onCreated, sessionId }) {
+      seen.push([label, operation]);
+      assert.equal(geminiApiKey, label === "key" ? apiKey : undefined);
+      if (operation === "export") return { exitCode: 0, history: [{ type: "text", text: "Continue the fixture." }] };
+      if (operation === "import") {
+        assert.equal(history[0].text, "Continue the fixture.");
+        onCreated(destination);
+        return { exitCode: 0, sessionId: destination };
+      }
+      assert.equal(sessionId, destination);
+      return { exitCode: 0 };
+    },
+  };
+  await runCli(["agy", "resume-fresh", "key", source, "--to", "signed-in"], runner);
+  await runCli(["agy", "resume-fresh", "signed-in", source, "--to", "key"], runner);
+  assert.deepEqual(seen, [
+    ["key", "export"], ["signed-in", "import"], ["signed-in", "resume"],
+    ["signed-in", "export"], ["key", "import"], ["key", "resume"],
+  ]);
 });

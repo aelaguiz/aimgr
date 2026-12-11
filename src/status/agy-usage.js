@@ -51,13 +51,14 @@ export async function collectAgyUsageStatus({
 }) {
   const report = readLocalAgyStatusImpl(homeDir, { config, label });
   const ready = report.connections.filter((connection) => connection.availability === "ready"
+    && connection.kind !== "api-key"
     && (!connection.observation || shouldRefresh({
       observation: connection.observation, lastAttemptAtMs: connection.observation.observedAtMs,
     }, nowMs)));
   async function refresh({ label: accountLabel }) {
     try {
       await withAgyConnection(homeDir, accountLabel, async (connection) => {
-        if (connection.status !== "ready") return;
+        if (connection.status !== "ready" || connection.kind === "api-key") return;
         const old = readAgyUsageCache(connection.accountHome);
         if (!shouldRefresh(old, nowMs)) return;
         let observation = old?.observation;

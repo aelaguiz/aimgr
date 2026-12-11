@@ -99,6 +99,8 @@ const API_KEY_ADD_OPTIONS = new Map([
   ["--budget", "apiKeyBudget"],
   ["--workspace", "apiKeyWorkspace"],
   ["--project", "apiKeyProject"],
+  ["--billing-account", "apiKeyBillingAccount"],
+  ["--google-account", "apiKeyGoogleAccount"],
   ["--start-date", "apiKeyStartDate"],
   ["--provider-limit", "apiKeyProviderLimit"],
   ["--currency", "apiKeyCurrency"],

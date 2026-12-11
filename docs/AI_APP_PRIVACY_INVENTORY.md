@@ -486,3 +486,15 @@ Antigravity uses the shell’s physical current directory for project operations
 In the 1.5.18 native terminal, first-run consumer setup offered interaction-data sharing with its checkbox selected. After clearing it in a disconnected disposable account, `/config` showed **Enable Telemetry off**. The same client recorded a failed server read and a failed update. An offline rendering therefore cannot establish the account’s saved preference. The native headless `/config` report completed with zero model turns and omitted the account telemetry setting. Its structured settings cannot establish the preference either. Google documents the account setting and the separate ACP-only disable switch. [Antigravity settings](https://antigravity.google/docs/settings?tab=cli) · [Native terminal and usage tests](ANTIGRAVITY_NATIVE_TERMINAL_AND_USAGE_2026-11-28.md).
 
 The two-account 1.5.18 pilot independently reread the saved preference in Google’s authenticated client. The new launcher waits for the native post-login refresh before opening the settings menu and rejects an unsuccessful read. In the same pilot the Linux client attempted a separate HTTPS telemetry POST to `play.googleapis.com` on shutdown with interaction sharing off. The test route rejected the connection. The payload was not observed. The Linux launcher now gives that hostname a loopback address in its private hosts file. On macOS a direct launch supplies a per-launch HTTPS filter which rejects that destination. An assigned SOCKS launch excludes the destination from the proxy and retains its existing direct-network denial. [Test results](ANTIGRAVITY_NATIVE_TERMINAL_AND_USAGE_2026-11-28.md#results-with-two-live-test-accounts)
+
+**Gemini API-key mode (December 11, 2026).** A key identifies its owner's
+Google account to Google on model requests. AIM keeps the key in Redis and
+stages it only for Google's client through the existing private descriptor
+handoff; the account home stores the provider choice, not the key. The shell
+and MCP environment restoration removes AIM's key, preserving a caller's own
+key if present. In the December 11 live key-mode check recorded in the
+[Gemini API key plan](GEMINI_API_KEYS_FOR_ANTIGRAVITY_2026-12-11.md), the
+launcher refused the separate Clearcut upload. The same filter and sharing
+check apply to key-mode launches. First-run setup clears the sharing checkbox
+and verifies the saved setting. This is not a claim that Google cannot
+associate key-mode requests with the key owner's identity.

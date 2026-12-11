@@ -104,3 +104,50 @@ else: display(" (Antigravity Starter Quota)\r\n")
     assert.equal(plan, expected ?? null, mode);
   }
 });
+
+test("unattended Gemini key setup unticks sharing and selects Done through the actual PTY", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-key-setting-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fd = fs.openSync("/dev/null", "r");
+  t.after(() => fs.closeSync(fd));
+  const client = String.raw`import os, sys, time, tty
+from pathlib import Path
+root=Path(sys.argv[1])
+tty.setraw(0)
+def screen(text):
+ print(text, flush=True)
+def expect(expected):
+ actual=b''
+ while len(actual)<len(expected): actual+=os.read(0,len(expected)-len(actual))
+ with (root/'keys').open('a') as out: out.write(actual.hex()+'\n')
+ assert actual==expected,(actual,expected)
+if not (root/'setup').exists():
+ screen('Choose your color scheme')
+ expect(b'\r')
+ screen('Terms of Service & Data Use\n> [x] Yes, I agree to help improve Antigravity CLI ...')
+ expect(b'\r')
+ screen('> [ ] Yes, I agree to help improve Antigravity CLI ...')
+ expect(b'\t')
+ screen('> Previous')
+ expect(b'\x1b[C')
+ screen('> Done')
+ expect(b'\r')
+ (root/'setup').touch()
+(root/'privacy.log').write_text('OAuth: authenticated successfully as \nExperiments refreshed after login\n')
+screen('? for shortcuts')
+expect(b'/config\r')
+screen('Enable Telemetry off')
+time.sleep(10)
+`;
+  const invoke = flags => spawnSync("/usr/bin/python3", ["-I", checker, dir, ...flags, "/usr/bin/python3", "-I", "-c", client, dir], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe", fd], timeout: 8000,
+  });
+  const signedIn = invoke([]);
+  assert.equal(signedIn.status, 1);
+  assert.match(signedIn.stderr, /Finish Google’s first-run setup once/);
+  assert.equal(fs.existsSync(path.join(dir, "setup")), false);
+  const key = invoke(["--api-key"]);
+  assert.equal(key.status, 0, key.stderr);
+  assert.equal(fs.readFileSync(path.join(dir, "keys"), "utf8"),
+    ["0d", "0d", "09", "1b5b43", "0d", "2f636f6e6669670d", "2f636f6e6669670d", ""].join("\n"));
+});

@@ -1,8 +1,9 @@
 import os from "node:os";
-import { readApiCredentialRecord } from "../coordination/redis-store.js";
-import { ANTHROPIC_ADMIN_PROVIDER } from "../core/constants.js";
+import { readApiCredentialRecord, readApiBudgetMetadata, writeGeminiReading } from "../coordination/redis-store.js";
+import { ANTHROPIC_ADMIN_PROVIDER, GEMINI_API_PROVIDER } from "../core/constants.js";
 import { isObject } from "../core/normalize.js";
 import { API_ADMIN_LABEL, normalizeApiKey } from "../providers/api-budget.js";
+import { readGeminiSpend } from "./budget-spend.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MCP_PROTOCOL_VERSION = "2025-06-18";
@@ -80,7 +81,7 @@ async function readRpcResult(response, id) {
   return message.result;
 }
 
-async function readConsolePage(mcpUrl, fetchImpl, organizationId) {
+async function runBrowserCode(mcpUrl, fetchImpl, code, errorMessage = NEO_ERROR) {
   const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
   const request = (method, body, timeoutMs = 15_000) => fetchImpl(mcpUrl, {
     method, headers: { ...headers }, redirect: "error", signal: AbortSignal.timeout(timeoutMs), body,
@@ -90,8 +91,6 @@ async function readConsolePage(mcpUrl, fetchImpl, organizationId) {
     if (!response.ok) throw new Error(NEO_ERROR);
     return response;
   };
-  const url = `https://platform.claude.com/api/organizations/${organizationId}/prepaid/credits`;
-  const code = `const p = await browser.open(${JSON.stringify(url)}); try { return await p.read(); } finally { await p.close(); }`;
   try {
     const initialized = await post({ id: 1, method: "initialize", params: {
       protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "aimgr", version: "1" },
@@ -108,7 +107,7 @@ async function readConsolePage(mcpUrl, fetchImpl, organizationId) {
     if (isError === true || structuredContent?.ok !== true) throw new Error(NEO_ERROR);
     return structuredContent.value;
   } catch {
-    throw new Error(NEO_ERROR);
+    throw new Error(errorMessage);
   } finally {
     if (headers["Mcp-Session-Id"]) {
       try { await request("DELETE"); } catch { /* Session cleanup is best effort. */ }
@@ -150,12 +149,100 @@ export async function readAnthropicConsoleBalance(store, {
   fetchImpl = globalThis.fetch, nowMs = Date.now(), hostname = os.hostname(),
 } = {}) {
   const organization = await readOrganization(store, fetchImpl);
-  const text = await readConsolePage(mcpUrl, fetchImpl, organization.organizationId);
+  const url = `https://platform.claude.com/api/organizations/${organization.organizationId}/prepaid/credits`;
+  const code = `const p = await browser.open(${JSON.stringify(url)}); try { return await p.read(); } finally { await p.close(); }`;
+  const text = await runBrowserCode(mcpUrl, fetchImpl, code);
   const credits = parseConsoleCredits(text);
   const reading = projectConsoleBalance({
     provider: "anthropic", ...organization, ...credits, readAt: new Date(nowMs).toISOString(), readOn: hostname,
   });
   if (!reading) throw new Error(BALANCE_ERROR);
   await store.client.set(store.keys.apiConsoleBalance(), JSON.stringify(reading));
+  return reading;
+}
+
+const GEMINI_READ_ERROR = "AI Studio did not return Gemini spend and billing tier; check the enrolled Google account in BrowserOS neo.";
+const DOLLAR_AMOUNT = "\\$([\\d,]+(?:\\.\\d{1,2})?)";
+const dollars = value => Number(value.replaceAll(",", ""));
+
+export function parseGeminiBilling(text) {
+  const credits = new RegExp(DOLLAR_AMOUNT + "\\s+eligible GCP credits").exec(text);
+  const tier = new RegExp("(Paid \\d+)\\s*·\\s*" + DOLLAR_AMOUNT + "\\s+Billing Account Tier Cap").exec(text);
+  if (!credits || !tier) throw new Error(GEMINI_READ_ERROR);
+  return { tier: tier[1], tierCap: dollars(tier[2]), eligibleCredits: dollars(credits[1]) };
+}
+
+export function parseGeminiSpend(text) {
+  const spend = new RegExp("Monthly spend cap(?:Experimental)?\\s+Set spend cap\\s+" + DOLLAR_AMOUNT
+    + "\\s*/\\s*(?:-|" + DOLLAR_AMOUNT + ")").exec(text);
+  if (!spend) throw new Error(GEMINI_READ_ERROR);
+  return { spent: dollars(spend[1]), projectCap: spend[2] === undefined ? null : dollars(spend[2]) };
+}
+
+export function projectGeminiReading(value) {
+  const { provider, tier, tierCap, eligibleCredits, monthSpent, currency, readAt, readOn } = value ?? {};
+  if (provider !== "gemini" || typeof tier !== "string" || !/^Paid \d+$/.test(tier) || !isAmount(tierCap) || tierCap === 0
+    || !isAmount(eligibleCredits) || !isAmount(monthSpent) || currency !== "USD"
+    || !isTimestamp(readAt) || !isText(readOn)) return null;
+  return { provider, tier, tierCap, eligibleCredits, monthSpent, currency,
+    readAt: new Date(readAt).toISOString(), readOn };
+}
+
+export async function readGeminiConsoleBalance(store) {
+  const raw = await store.client.get(store.keys.apiConsoleBalance("gemini"));
+  try { return projectGeminiReading(JSON.parse(raw)); }
+  catch { return null; }
+}
+
+function studioUrl(page, field, value, googleAccount) {
+  const url = new URL(`https://aistudio.google.com/${page}`);
+  url.searchParams.set(field, value);
+  url.searchParams.set("authuser", googleAccount);
+  return url.toString();
+}
+
+export async function refreshGeminiConsoleBalance(store, {
+  mcpUrl = process.env.AIM_BROWSEROS_MCP_URL || "http://127.0.0.1:9010/mcp",
+  fetchImpl = globalThis.fetch, nowMs = Date.now(), hostname = os.hostname(),
+} = {}) {
+  const keys = (await readApiBudgetMetadata(store)).filter(key => key.provider === GEMINI_API_PROVIDER);
+  if (!keys.length) return null;
+  const { billingAccount, googleAccount } = keys[0].gemini;
+  // A console reading describes one billing account, not a sum of unrelated
+  // tier caps and credits.
+  if (keys.some(key => key.gemini.billingAccount !== billingAccount)) {
+    throw new Error("Gemini console balance requires enrolled projects on the same billing account.");
+  }
+  const urls = [
+    [studioUrl("billing", "billing", billingAccount, googleAccount), "Billing Account Tier Cap"],
+    ...keys.map(({ gemini }) => [studioUrl("spend", "project", gemini.project, gemini.googleAccount), "Monthly spend cap"]),
+  ];
+  const code = `const results = []; for (const [url, marker] of ${JSON.stringify(urls)}) {
+    const page = await browser.open(url);
+    try {
+      const deadline = Date.now() + 20000;
+      let text;
+      do {
+        text = await page.evaluateInPage(() => document.body.innerText);
+        if (text.includes(marker)) break;
+        await new Promise(resolve => setTimeout(resolve, 200));
+      } while (Date.now() < deadline);
+      results.push(text);
+    } finally { await page.close(); }
+  } return results;`;
+  const [billingText, ...spendTexts] = await runBrowserCode(mcpUrl, fetchImpl, code, GEMINI_READ_ERROR);
+  const billing = parseGeminiBilling(billingText);
+  const projects = keys.map((_, index) => parseGeminiSpend(spendTexts[index]));
+  const readAt = new Date(nowMs).toISOString();
+  const monthSpent = Math.round(projects.reduce((sum, project) => sum + project.spent, 0) * 100) / 100;
+  const reading = projectGeminiReading({ provider: "gemini", ...billing, monthSpent,
+    currency: "USD", readAt, readOn: hostname });
+  if (!reading) throw new Error(GEMINI_READ_ERROR);
+  for (const [index, key] of keys.entries()) {
+    const projectSpend = readGeminiSpend(projects[index], key.projectSpend, readAt);
+    const result = await writeGeminiReading(store, { label: key.label, createdAt: key.createdAt, reading, projectSpend });
+    if (!result.ok) throw new Error("A Gemini API key changed while reading AI Studio.");
+  }
+  await store.client.set(store.keys.apiConsoleBalance("gemini"), JSON.stringify(reading));
   return reading;
 }

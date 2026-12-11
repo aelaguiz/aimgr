@@ -4,9 +4,9 @@ import os from "node:os";
 import test from "node:test";
 import { InitializeRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { writeAimgrConfig } from "../../src/config/aimgr-config.js";
-import { buildRedisKeys, createApiCredential } from "../../src/coordination/redis-store.js";
+import { buildRedisKeys, createApiCredential, readApiCredentialRecord } from "../../src/coordination/redis-store.js";
 import { ANTHROPIC_ADMIN_PROVIDER } from "../../src/core/constants.js";
-import { readAnthropicConsoleBalance, readConsoleBalance } from "../../src/pool/console-balance.js";
+import { readAnthropicConsoleBalance, readConsoleBalance, parseGeminiBilling, parseGeminiSpend, refreshGeminiConsoleBalance, readGeminiConsoleBalance } from "../../src/pool/console-balance.js";
 import { runCli } from "../helpers/cli-runner.js";
 import { FakeRedisClient } from "../helpers/fake-redis.js";
 import { mkTempHome } from "../helpers/files.js";
@@ -140,4 +140,94 @@ test("aim keys balance anthropic prints the Console balance and grants or JSON",
   const expires = new Intl.DateTimeFormat("en-US", { dateStyle: "medium" }).format(Date.parse("2026-12-07T00:00:00Z"));
   assert.ok(output.includes(`  API credit (Team): $30.94 of $300.00, expires ${expires}\n`));
   assert.deepEqual(JSON.parse(await runCli([...args, "--json"], deps)), { ...EXPECTED, readOn: os.hostname() });
+});
+
+test("AI Studio parsers read the visible billing and experimental monthly spend text", () => {
+  assert.deepEqual(parseGeminiBilling("$1,234.56 eligible GCP credits\nPaid 1\n· $500 Billing Account Tier Cap"),
+    { tier: "Paid 1", tierCap: 500, eligibleCredits: 1234.56 });
+  assert.deepEqual(parseGeminiSpend("Monthly spend capExperimental\nSet spend cap\n$0.27\n/\n-"),
+    { spent: 0.27, projectCap: null });
+  assert.deepEqual(parseGeminiSpend("Monthly spend capExperimental\nSet spend cap\n$0.27\n/\n$45.00"),
+    { spent: 0.27, projectCap: 45 });
+  assert.throws(() => parseGeminiSpend("Monthly spend cap"), /AI Studio did not return/);
+});
+
+test("Gemini balance reads all enrolled projects in one BrowserOS run and shares the billing reading", async t => {
+  const store = { client: new FakeRedisClient(), keys: buildRedisKeys("aimgr:test:gemini-console") };
+  const provider = "gemini-api";
+  for (const label of ["one", "two"]) {
+    await createApiCredential(store, { provider, label, apiKey: "AIza-synthetic-console-1234",
+      gemini: { project: "fixture-" + label, billingAccount: "fixture-billing", googleAccount: "owner@example.test" } });
+  }
+  const opened = [], closed = [];
+  let runCalls = 0;
+  let next = false;
+  const browser = {
+    async open(url) {
+      opened.push(url);
+      const parsed = new URL(url);
+      assert.equal(parsed.searchParams.get("authuser"), "owner@example.test");
+      let text;
+      if (parsed.pathname === "/billing") {
+        assert.equal(parsed.searchParams.get("billing"), "fixture-billing");
+        text = "$1,234.56 eligible GCP credits\nPaid 1\n· $500 Billing Account Tier Cap";
+      } else {
+        const one = parsed.searchParams.get("project") === "fixture-one";
+        const spent = one ? (next ? 14 : 10) : (next ? 26 : 20);
+        text = "Monthly spend capExperimental\nSet spend cap\n$" + spent + "\n/\n-";
+      }
+      let reads = 0;
+      return {
+        async evaluateInPage(fn) {
+          assert.equal(fn.toString(), "() => document.body.innerText");
+          return reads++ ? text : "Loading";
+        },
+        async close() { closed.push(url); },
+      };
+    },
+  };
+  const fetchImpl = async (url, { method, body }) => {
+    assert.equal(url, MCP_URL);
+    if (method === "DELETE") return new Response(null, { status: 202 });
+    const rpc = JSON.parse(body);
+    if (rpc.method === "initialize") return Response.json({ jsonrpc: "2.0", id: 1, result: {} }, { headers: { "mcp-session-id": "fixture" } });
+    if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+    assert.equal(rpc.params.name, "run");
+    runCalls++;
+    const execute = new Function("browser", "return (async () => {" + rpc.params.arguments.code + "})()");
+    const value = await execute(browser);
+    return Response.json({ jsonrpc: "2.0", id: 2, result: { structuredContent: { ok: true, value } } });
+  };
+  const nowMs = Date.parse("2026-12-11T00:00:00.000Z");
+  const read = time => refreshGeminiConsoleBalance(store, { nowMs: time, fetchImpl, hostname: "fixture-machine", mcpUrl: MCP_URL });
+  const expected = { provider: "gemini", tier: "Paid 1", tierCap: 500, eligibleCredits: 1234.56, monthSpent: 30,
+    currency: "USD", readAt: new Date(nowMs).toISOString(), readOn: "fixture-machine" };
+  assert.deepEqual(await read(nowMs), expected);
+  assert.equal(runCalls, 1);
+  assert.deepEqual(closed, opened);
+  assert.equal(opened.length, 3);
+  for (const label of ["one", "two"]) {
+    const record = await readApiCredentialRecord(store, { provider, label });
+    assert.deepEqual(record.reading, expected);
+    assert.equal(record.projectSpend.spendPerDay, null);
+  }
+  assert.deepEqual(await readGeminiConsoleBalance(store), expected);
+  next = true;
+  const second = await read(nowMs + 86_400_000);
+  assert.equal(second.monthSpent, 40);
+  const one = await readApiCredentialRecord(store, { provider, label: "one" });
+  assert.equal(one.projectSpend.spent, 14);
+  assert.equal(one.projectSpend.spendPerDay, 4);
+  assert.equal(one.projectSpend.spentLast24h, 4);
+  assert.equal(runCalls, 2);
+  assert.deepEqual(closed, opened);
+  const homeDir = mkTempHome();
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  writeAimgrConfig({ homeDir, config: { redis: { url: "redis://fake.invalid:6379", keyPrefix: store.keys.prefix } } });
+  const output = await runCli(["keys", "balance", "gemini", "--json", "--home", homeDir], {
+    connectRedisStoreImpl: async () => store, fetchImpl, nowImpl: () => nowMs + 2 * 86_400_000,
+  });
+  const cliReading = JSON.parse(output);
+  assert.deepEqual(cliReading, { ...second, readAt: new Date(nowMs + 2 * 86_400_000).toISOString(), readOn: os.hostname() });
+  assert.equal(runCalls, 3);
 });
