@@ -7,7 +7,7 @@ import { writeAimgrConfig } from "../../src/config/aimgr-config.js";
 import { buildRedisKeys, createApiCredential, readApiCredentialRecord } from "../../src/coordination/redis-store.js";
 import { ANTHROPIC_ADMIN_PROVIDER } from "../../src/core/constants.js";
 import { readAnthropicConsoleBalance, readConsoleBalance, parseGeminiBilling, parseGeminiSpend, refreshGeminiConsoleBalance, readGeminiConsoleBalance } from "../../src/pool/console-balance.js";
-import { runCli } from "../helpers/cli-runner.js";
+import { runCli, runCliWithExitCode } from "../helpers/cli-runner.js";
 import { FakeRedisClient } from "../helpers/fake-redis.js";
 import { mkTempHome } from "../helpers/files.js";
 
@@ -152,83 +152,216 @@ test("AI Studio parsers read the visible billing and experimental monthly spend 
   assert.throws(() => parseGeminiSpend("Monthly spend cap"), /AI Studio did not return/);
 });
 
-test("Gemini balance reads all enrolled projects in one BrowserOS run and shares the billing reading", async t => {
+const GEMINI_NOW = Date.parse("2026-12-11T00:00:00.000Z");
+const geminiReading = (nowMs, monthSpent, tierCap = 500, eligibleCredits = 1234.56) => ({
+  provider: "gemini", tier: "Paid 1", tierCap, eligibleCredits, monthSpent, currency: "USD",
+  readAt: new Date(nowMs).toISOString(), readOn: "fixture-machine",
+});
+
+async function geminiFixture(t, keys, { failedProfile, closedProfile } = {}) {
   const store = { client: new FakeRedisClient(), keys: buildRedisKeys("aimgr:test:gemini-console") };
-  const provider = "gemini-api";
-  for (const label of ["one", "two"]) {
-    await createApiCredential(store, { provider, label, apiKey: "AIza-synthetic-console-1234",
-      gemini: { project: "fixture-" + label, billingAccount: "fixture-billing", googleAccount: "owner@example.test" } });
+  const homeDir = mkTempHome();
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  writeAimgrConfig({ homeDir, config: { redis: { url: "redis://fake.invalid:6379" } } });
+  for (const [label, billingAccount, browserProfile, googleAccount = label + "@example.test"] of keys) {
+    await createApiCredential(store, { provider: "gemini-api", label, apiKey: "AIza-synthetic-console-1234",
+      gemini: { project: "fixture-" + label, billingAccount, googleAccount, browserProfile } });
   }
-  const opened = [], closed = [];
-  let runCalls = 0;
-  let next = false;
-  const browser = {
-    async open(url) {
-      opened.push(url);
-      const parsed = new URL(url);
-      assert.equal(parsed.searchParams.get("authuser"), "owner@example.test");
-      let text;
-      if (parsed.pathname === "/billing") {
-        assert.equal(parsed.searchParams.get("billing"), "fixture-billing");
-        text = "$1,234.56 eligible GCP credits\nPaid 1\n· $500 Billing Account Tier Cap";
-      } else {
-        const one = parsed.searchParams.get("project") === "fixture-one";
-        const spent = one ? (next ? 14 : 10) : (next ? 26 : 20);
-        text = "Monthly spend capExperimental\nSet spend cap\n$" + spent + "\n/\n-";
-      }
-      let reads = 0;
-      return {
-        async evaluateInPage(fn) {
-          assert.equal(fn.toString(), "() => document.body.innerText");
-          // BrowserOS neo wraps the page result as { value }.
-          return { value: reads++ ? text : "Monthly spend cap" };
-        },
-        async close() { closed.push(url); },
-      };
-    },
-  };
-  const fetchImpl = async (url, { method, body }) => {
+
+  const calls = [], opened = [], closed = [];
+  const sessions = new Map();
+  let nowMs = GEMINI_NOW;
+  function page(profile) {
+    let current;
+    return {
+      async goto(url) {
+        current = url;
+        opened.push([profile, url]);
+      },
+      async info() { return { windowId: 9 }; },
+      async evaluateInPage(fn) {
+        assert.equal(fn.toString(), "() => document.body.innerText");
+        const url = new URL(current);
+        if (url.pathname === "/billing") {
+          return { value: url.searchParams.get("billing") === "billing-two"
+            ? "$75 eligible GCP credits\nPaid 1 · $250 Billing Account Tier Cap"
+            : "$1,234.56 eligible GCP credits\nPaid 1 · $500 Billing Account Tier Cap" };
+        }
+        const first = url.searchParams.get("project") === "fixture-one";
+        const spent = first ? 10 : 20;
+        return { value: "Monthly spend capExperimental\nSet spend cap\n$" + (spent + (nowMs > GEMINI_NOW ? 4 : 0)) + "\n/\n-" };
+      },
+      async close() { closed.push(profile); },
+    };
+  }
+  const fetchImpl = async (url, { method, headers, body }) => {
     assert.equal(url, MCP_URL);
-    if (method === "DELETE") return new Response(null, { status: 202 });
+    const sessionId = headers["Mcp-Session-Id"];
+    if (method === "DELETE") {
+      calls.push([sessionId, "DELETE"]);
+      assert.ok(sessions.delete(sessionId));
+      return new Response(null, { status: 202 });
+    }
     const rpc = JSON.parse(body);
-    if (rpc.method === "initialize") return Response.json({ jsonrpc: "2.0", id: 1, result: {} }, { headers: { "mcp-session-id": "fixture" } });
-    if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
-    assert.equal(rpc.params.name, "run");
-    runCalls++;
-    const execute = new Function("browser", "return (async () => {" + rpc.params.arguments.code + "})()");
-    const value = await execute(browser);
-    return Response.json({ jsonrpc: "2.0", id: 2, result: { structuredContent: { ok: true, value } } });
+    const reply = (result, headers) => Response.json({ jsonrpc: "2.0", id: rpc.id, result }, { headers });
+    if (rpc.method === "initialize") {
+      assert.equal(sessionId, undefined);
+      const id = String(calls.length);
+      sessions.set(id, {});
+      calls.push([id, "initialize"]);
+      return reply({}, { "mcp-session-id": id });
+    }
+    const session = sessions.get(sessionId);
+    assert.ok(session);
+    if (rpc.method === "notifications/initialized") {
+      calls.push([sessionId, rpc.method]);
+      return new Response(null, { status: 202 });
+    }
+    const { name, arguments: args } = rpc.params;
+    calls.push([sessionId, name, args.action ?? null, args.name ?? null]);
+    const structured = value => reply({ structuredContent: value });
+    if (name === "browser_target" && args.action === "set") {
+      if (args.name === failedProfile) return reply({ isError: true });
+      session.binding = { name: args.name, browserProfileId: "profile-" + args.name };
+      session.windowId = args.name === closedProfile ? null : 7;
+      return structured({ action: "set", binding: session.binding });
+    }
+    assert.ok(session.binding);
+    if (name === "browser_target") {
+      assert.equal(args.action, "get");
+      return structured({ action: "get", bound: true, binding: session.binding,
+        status: { profile: session.binding, windows: session.windowId === null ? [] : [session.windowId],
+          placementWindowId: session.windowId, error: null } });
+    }
+    if (name === "browser_profiles") {
+      assert.deepEqual(args, { action: "load" });
+      session.loaded = true;
+      return structured({ action: "load", profile: session.binding, loaded: true });
+    }
+    if (name === "windows") {
+      assert.deepEqual(args, { action: "create" });
+      assert.equal(session.loaded, true);
+      assert.equal(session.windowId, null);
+      session.windowId = 9;
+      return structured({ windowId: session.windowId });
+    }
+    assert.equal(name, "run");
+    const { name: profile } = session.binding;
+    const browser = {
+      async open(url) {
+        assert.notEqual(profile, closedProfile);
+        const tab = page(profile);
+        await tab.goto(url);
+        return tab;
+      },
+      pages: { async list() { return [{ pageId: 10, url: "chrome://newtab/" }]; } },
+      page(id) {
+        assert.equal(id, 10);
+        return page(profile);
+      },
+    };
+    const execute = new Function("browser", "return (async () => {" + args.code + "})()");
+    return structured({ ok: true, value: await execute(browser) });
   };
-  const nowMs = Date.parse("2026-12-11T00:00:00.000Z");
-  const read = time => refreshGeminiConsoleBalance(store, { nowMs: time, fetchImpl, hostname: "fixture-machine", mcpUrl: MCP_URL });
-  const expected = { provider: "gemini", tier: "Paid 1", tierCap: 500, eligibleCredits: 1234.56, monthSpent: 30,
-    currency: "USD", readAt: new Date(nowMs).toISOString(), readOn: "fixture-machine" };
-  assert.deepEqual(await read(nowMs), expected);
-  assert.equal(runCalls, 1);
-  assert.deepEqual(closed, opened);
-  assert.equal(opened.length, 3);
+  return { store, calls, opened, closed,
+    read: (time = GEMINI_NOW) => {
+      nowMs = time;
+      return refreshGeminiConsoleBalance(store, { nowMs, fetchImpl, hostname: "fixture-machine", mcpUrl: MCP_URL });
+    },
+    cli: (...args) => runCliWithExitCode(["keys", "balance", "gemini", "--home", homeDir, ...args], {
+      connectRedisStoreImpl: async () => store, fetchImpl, nowImpl: () => nowMs,
+    }),
+  };
+}
+
+test("Gemini reads two billing accounts in their own BrowserOS profiles", async t => {
+  const { store, calls, opened, closed, read, cli } = await geminiFixture(t, [
+    ["one", "billing-one", "Owner One"],
+    ["two", "billing-two", "Owner Two"],
+  ], { closedProfile: "Owner Two" });
+  const one = geminiReading(GEMINI_NOW, 10);
+  const two = geminiReading(GEMINI_NOW, 20, 250, 75);
+  assert.deepEqual(await read(), [{ billingAccount: "billing-one", reading: one }, { billingAccount: "billing-two", reading: two }]);
+  const toolCalls = calls.filter(call => call.length === 4);
+  assert.deepEqual(toolCalls, [
+    ["0", "browser_target", "set", "Owner One"],
+    ["0", "browser_target", "get", null],
+    ["0", "run", null, null],
+    ["6", "browser_target", "set", "Owner Two"],
+    ["6", "browser_target", "get", null],
+    ["6", "browser_profiles", "load", null],
+    ["6", "windows", "create", null],
+    ["6", "browser_target", "get", null],
+    ["6", "run", null, null],
+  ]);
+  assert.deepEqual(opened.map(([profile, url]) => [profile, decodeURIComponent(new URL(url).search)]), [
+    ["Owner One", "?billing=billing-one&authuser=one@example.test"],
+    ["Owner One", "?project=fixture-one&authuser=one@example.test"],
+    ["Owner Two", "?billing=billing-two&authuser=two@example.test"],
+    ["Owner Two", "?project=fixture-two&authuser=two@example.test"],
+  ]);
+  assert.deepEqual(closed, ["Owner One", "Owner One", "Owner Two"]);
+  assert.deepEqual(JSON.parse(await store.client.get("aimgr:test:gemini-console:api-console-balance:gemini:billing-one")), one);
+  assert.deepEqual(await readGeminiConsoleBalance(store, "billing-two"), two);
   for (const label of ["one", "two"]) {
-    const record = await readApiCredentialRecord(store, { provider, label });
+    const record = await readApiCredentialRecord(store, { provider: "gemini-api", label });
+    const expected = label === "one" ? one : two;
     assert.deepEqual(record.reading, expected);
-    assert.equal(record.projectSpend.spendPerDay, null);
+    assert.equal(record.projectSpend.spent, expected.monthSpent);
   }
-  assert.deepEqual(await readGeminiConsoleBalance(store), expected);
-  next = true;
-  const second = await read(nowMs + 86_400_000);
-  assert.equal(second.monthSpent, 40);
-  const one = await readApiCredentialRecord(store, { provider, label: "one" });
+  assert.equal(await store.client.get(store.keys.apiConsoleBalance("gemini")), null);
+  const json = await cli("--json");
+  assert.equal(json.exitCode, 0);
+  assert.deepEqual(JSON.parse(json.stdout), [
+    { billingAccount: "billing-one", reading: { ...one, readOn: os.hostname() } },
+    { billingAccount: "billing-two", reading: { ...two, readOn: os.hostname() } },
+  ]);
+});
+
+test("Gemini reads one billing account's projects using a configured login and retains spend pace", async t => {
+  const { store, opened, calls, read } = await geminiFixture(t, [
+    ["one", "billing-one"],
+    ["two", "billing-one", "Owner Two"],
+  ]);
+  const [first] = await read();
+  assert.deepEqual(first.reading, geminiReading(GEMINI_NOW, 30));
+  assert.equal(calls.filter(([, name]) => name === "run").length, 1);
+  assert.equal(opened.length, 3);
+  assert.ok(opened.every(([profile, url]) => profile === "Owner Two"
+    && new URL(url).searchParams.get("authuser") === "two@example.test"));
+  const [second] = await read(GEMINI_NOW + 86_400_000);
+  assert.equal(second.reading.monthSpent, 38);
+  const one = await readApiCredentialRecord(store, { provider: "gemini-api", label: "one" });
   assert.equal(one.projectSpend.spent, 14);
   assert.equal(one.projectSpend.spendPerDay, 4);
   assert.equal(one.projectSpend.spentLast24h, 4);
-  assert.equal(runCalls, 2);
-  assert.deepEqual(closed, opened);
-  const homeDir = mkTempHome();
-  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
-  writeAimgrConfig({ homeDir, config: { redis: { url: "redis://fake.invalid:6379", keyPrefix: store.keys.prefix } } });
-  const output = await runCli(["keys", "balance", "gemini", "--json", "--home", homeDir], {
-    connectRedisStoreImpl: async () => store, fetchImpl, nowImpl: () => nowMs + 2 * 86_400_000,
-  });
-  const cliReading = JSON.parse(output);
-  assert.deepEqual(cliReading, { ...second, readAt: new Date(nowMs + 2 * 86_400_000).toISOString(), readOn: os.hostname() });
-  assert.equal(runCalls, 3);
+});
+
+test("Gemini skips an unconfigured billing account without any MCP calls", async t => {
+  const { store, calls, read, cli } = await geminiFixture(t, [["one", "billing-one"]]);
+  assert.deepEqual(await read(), [{ billingAccount: "billing-one", reading: null, skipped: "no browser profile" }]);
+  assert.equal(await readGeminiConsoleBalance(store, "billing-one"), null);
+  assert.deepEqual(await cli(), { stdout: "Gemini (AI Studio, billing-one): no browser profile\n", exitCode: 0 });
+  assert.deepEqual(calls, []);
+});
+
+test("a Gemini binding failure and a profile conflict leave other billing accounts readable", async t => {
+  const { store, calls, opened, cli } = await geminiFixture(t, [
+    ["one", "billing-one", "Missing Profile"],
+    ["two", "billing-two", "Owner Two"],
+    ["three", "billing-three", "Owner Three"],
+    ["four", "billing-three", "Owner Four"],
+  ], { failedProfile: "Missing Profile" });
+  const output = await cli();
+  assert.equal(output.exitCode, 1);
+  assert.match(output.stdout, /Gemini \(AI Studio, billing-one\): read failed \(Could not prepare BrowserOS neo profile "Missing Profile"\.\)/);
+  assert.match(output.stdout, /Gemini \(AI Studio, billing-two\): \$75\.00 eligible GCP credits, \$20\.00 of \$250\.00/);
+  assert.match(output.stdout, /Gemini \(AI Studio, billing-three\): read failed \(Keys name different BrowserOS neo profiles\.\)/);
+  assert.equal(output.stdout.trim().split("\n").length, 3);
+  assert.deepEqual(calls.filter(call => call[0] === "0").map(call => call[1]),
+    ["initialize", "notifications/initialized", "browser_target", "DELETE"]);
+  assert.deepEqual(opened.map(([profile]) => profile), ["Owner Two", "Owner Two"]);
+  assert.equal(await readGeminiConsoleBalance(store, "billing-one"), null);
+  assert.equal((await readGeminiConsoleBalance(store, "billing-two")).monthSpent, 20);
+  assert.equal(await readGeminiConsoleBalance(store, "billing-three"), null);
 });

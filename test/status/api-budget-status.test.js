@@ -340,7 +340,7 @@ test("aim cluster status deduplicates API accounts and keeps the newest successf
   assert.doesNotMatch(text, /RAW_SECRET|9876/);
 });
 
-test("Gemini and Claude API keys have separate status totals in local and cluster JSON", async t => {
+test("local and cluster status give each Gemini key its own billing account's reading", async t => {
   const homeDir = mkTempHome();
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(homeDir, ".devcluster"));
@@ -352,14 +352,26 @@ test("Gemini and Claude API keys have separate status totals in local and cluste
   const provider = "gemini-api";
   const label = "gemini_fixture";
   await createApiCredential(store, { provider, label, apiKey: "AIza-synthetic-key-1234",
-    gemini: { project: "example-project", billingAccount: "example-billing", googleAccount: "owner@example.test" } });
+    gemini: { project: "example-project", billingAccount: "example-billing", googleAccount: "owner@example.test", browserProfile: "Owner One" } });
+  await createApiCredential(store, { provider, label: "other_gemini", apiKey: "AIza-synthetic-key-5678",
+    gemini: { project: "other-project", billingAccount: "other-billing", googleAccount: "other@example.test", browserProfile: "Owner Two" } });
+  await createApiCredential(store, { provider, label: "unread_gemini", apiKey: "AIza-synthetic-key-9012",
+    gemini: { project: "unread-project", billingAccount: "unread-billing", googleAccount: "unread@example.test" } });
   await createApiCredential(store, { provider: ANTHROPIC_API_PROVIDER, label: "claude_fixture",
     apiKey: "sk-ant-api03-synthetic-claude-key-5678", budget: { dollars: 70, scopeType: "workspace", scopeId: "example-workspace" } });
   const { createdAt } = await readApiCredentialRecord(store, { provider, label });
   const reading = { provider: "gemini", tier: "Paid 1", tierCap: 500, eligibleCredits: 300,
     monthSpent: 35, currency: "USD", readAt: new Date(NOW).toISOString(), readOn: "test-machine" };
-  await writeGeminiReading(store, { label, createdAt, reading, projectSpend: { spent: 35, spendPerDay: 12, spentLast24h: 8 } });
-  await client.set(store.keys.apiConsoleBalance("gemini"), JSON.stringify(reading));
+  await writeGeminiReading(store, { label, createdAt, reading, projectSpend: { spent: 35, spendPerDay: 12, spendObservedHours: 3, spentLast24h: 8 } });
+  const other = { ...reading, tier: "Paid 2", tierCap: 2000, monthSpent: 2000, eligibleCredits: 150 };
+  const otherRecord = await readApiCredentialRecord(store, { provider, label: "other_gemini" });
+  // A rate stored before rates carried their hours is not shown.
+  await writeGeminiReading(store, { ...otherRecord, reading, projectSpend: { spent: 2000, spendPerDay: 453 } });
+  const unread = await readApiCredentialRecord(store, { provider, label: "unread_gemini" });
+  await writeGeminiReading(store, { ...unread, reading: other, projectSpend: { spent: 2000 } });
+  await client.set(store.keys.apiConsoleBalance("gemini"), JSON.stringify(other));
+  await client.set(store.keys.geminiConsoleBalance("example-billing"), JSON.stringify(reading));
+  await client.set(store.keys.geminiConsoleBalance("other-billing"), JSON.stringify(other));
   const deps = {
     connectRedisStoreImpl: async () => store,
     nowImpl: () => NOW,
@@ -372,12 +384,13 @@ test("Gemini and Claude API keys have separate status totals in local and cluste
     const out = await run(...command, "--json");
     const { apiKeys, agy } = JSON.parse(out).pools;
     const readings = command[0] === "status" ? "this machine" : "every machine";
-    assert.equal(apiKeys.accounts, 2);
-    assert.equal(apiKeys.ready, 1);
-    assert.equal(apiKeys.totalSpent, 35);
+    assert.equal(apiKeys.accounts, 4);
+    assert.equal(apiKeys.ready, 2);
+    assert.equal(apiKeys.totalSpent, 2035);
     assert.deepEqual(apiKeys.providers.gemini, {
-      label: "Gemini API keys", unit: "USD", readings, accounts: 1, ready: 1, budgetSpent: 0, unavailable: 0,
-      totalBudget: null, totalSpent: 35, totalLeft: null, totalSpendPerDay: 12, totalSpentLast24h: 8, console: { gemini: reading },
+      label: "Gemini API keys", unit: "USD", readings, accounts: 3, ready: 2, budgetSpent: 0, unavailable: 1,
+      totalBudget: null, totalSpent: 2035, totalLeft: null, totalSpendPerDay: 12, totalSpentLast24h: 8,
+      console: { gemini: { "example-billing": reading, "other-billing": other } },
     });
     assert.deepEqual(apiKeys.providers.anthropic, {
       label: "Claude API keys", unit: "USD", readings, accounts: 1, ready: 0, budgetSpent: 0, unavailable: 1,
@@ -391,11 +404,25 @@ test("Gemini and Claude API keys have separate status totals in local and cluste
     assert.equal(row.tierCap, reading.tierCap);
     assert.equal(row.eligibleCredits, reading.eligibleCredits);
     assert.deepEqual(row.reading, reading);
+    assert.equal(row.spendPerDay, 12);
+    assert.equal(row.spendObservedHours, 3);
     assert.equal(agy.accounts, 0);
     assert.equal(agy.accountRows[0].kind, "api-key");
-    assert.doesNotMatch(out, /synthetic-key|owner@example.test|example-billing/);
+    const rowFor = label => apiKeys.accountRows.find(row => row.label === label);
+    const agyFor = label => agy.accountRows.find(row => row.label === label);
+    assert.deepEqual(rowFor("other_gemini").reading, other);
+    assert.equal(rowFor("other_gemini").status, "limited");
+    assert.equal(rowFor("other_gemini").spendPerDay, null);
+    assert.equal(rowFor("unread_gemini").reading, null);
+    assert.equal(rowFor("unread_gemini").status, "ready");
+    assert.equal(agyFor(label).room, 93);
+    assert.equal(agyFor("other_gemini").room, 0);
+    assert.equal(agyFor("unread_gemini").room, null);
+    assert.doesNotMatch(out, /synthetic-key|@example\.test|Owner One|Owner Two/);
     const human = await run(...command);
     assert.match(human, /CLAUDE API KEYS \(1\)/);
-    assert.match(human, /GEMINI API KEYS \(1\)\nGemini \(AI Studio\): \$300\.00 eligible GCP credits, \$35\.00 of \$500\.00/);
+    assert.match(human, /GEMINI API KEYS \(3\)\nGemini \(AI Studio, example-billing\): \$300\.00 eligible GCP credits, \$35\.00 of \$500\.00/);
+    assert.match(human, /Gemini \(AI Studio, other-billing\): \$150\.00 eligible GCP credits, \$2,000\.00 of \$2,000\.00/);
+    assert.match(human, /unread_gemini.*spend unread/);
   }
 });

@@ -250,14 +250,17 @@ export function readGeminiSpend(project, previous, readAt) {
   const now = Date.parse(readAt);
   const samples = (previous?.samples ?? []).filter(sample =>
     sample.readAt.slice(0, 7) === readAt.slice(0, 7) && sample.spent <= project.spent);
-  const last = samples.at(-1);
   const cutoff = now - DAY_MS;
   const baseline = samples.findLast(sample => Date.parse(sample.readAt) <= cutoff);
-  const spendPerDay = last && now > Date.parse(last.readAt)
-    ? (project.spent - last.spent) * DAY_MS / (now - Date.parse(last.readAt)) : null;
+  // Measure from the trailing day's first reading, once the readings span an
+  // hour: two readings minutes apart turn a few cents into a daily rate.
+  const first = baseline ?? samples[0];
+  const span = first ? now - Date.parse(first.readAt) : 0;
+  const spendPerDay = span >= HOUR_MS ? (project.spent - first.spent) * DAY_MS / span : null;
+  const spendObservedHours = spendPerDay === null ? null : span / HOUR_MS;
   const spentLast24h = baseline ? Math.round((project.spent - baseline.spent) * 100) / 100 : null;
   return {
-    ...project, spendPerDay, spentLast24h,
+    ...project, spendPerDay, spendObservedHours, spentLast24h,
     samples: [...(baseline ? [baseline] : []), ...samples.filter(sample => Date.parse(sample.readAt) > cutoff),
       { readAt, spent: project.spent }],
   };

@@ -416,7 +416,7 @@ const API_PROVIDER_LABELS = {
   openai: "Codex API keys",
 };
 
-export function buildApiBudgetPool(accounts, readings, consoleBalance, geminiBalance) {
+export function buildApiBudgetPool(accounts, readings, consoleBalance, geminiBalances) {
   const accountRows = accounts.filter(({ money }) => money?.kind === "api_budget").map((account) => {
     const { label, provider, scopeType, scopeId, keyHint, error, money } = account;
     const { dollars: budget, ...spend } = money.budget;
@@ -428,7 +428,8 @@ export function buildApiBudgetPool(accounts, readings, consoleBalance, geminiBal
       operatorStatus: account.operator.status,
       budget,
       ...spend,
-      ...(provider === GEMINI_API_PROVIDER ? { rotation: true, ...account.reading, provider, reading: structuredClone(account.reading) } : {}),
+      ...(provider === GEMINI_API_PROVIDER ? { rotation: true, ...account.reading, provider,
+        billingAccount: account.billingAccount, reading: structuredClone(account.reading) } : {}),
       scopeType,
       scopeId,
       keyHint,
@@ -436,7 +437,8 @@ export function buildApiBudgetPool(accounts, readings, consoleBalance, geminiBal
       money: structuredClone(money),
     };
   });
-  const console = { ...(consoleBalance ? { anthropic: consoleBalance } : {}), ...(geminiBalance ? { gemini: geminiBalance } : {}) };
+  const gemini = Object.fromEntries(Object.entries(geminiBalances ?? {}).filter(([, reading]) => reading));
+  const console = { ...(consoleBalance ? { anthropic: consoleBalance } : {}), ...(Object.keys(gemini).length ? { gemini } : {}) };
   function totals(accountRows, console) {
     const count = (state) => accountRows.filter(({ status }) => status === state).length;
     const sum = (field) => {
@@ -484,17 +486,18 @@ export function renderApiBudgetStatusLines(pool, now) {
 function renderApiProviderLines(pool, provider, label, consoleBalance, now) {
   if (!pool?.accounts && !consoleBalance) return [];
   const usd = (amount) => Number.isFinite(amount) ? API_BUDGET_DOLLARS.format(amount) : "--";
-  const credit = consoleBalance
-    ? `${usd(consoleBalance.balance)} left, read ${formatDurationRough(Math.max(0, now - Date.parse(consoleBalance.readAt)))} ago on ${consoleBalance.readOn}`
-    : "unread";
+  const readTime = ({ readAt, readOn }) => `read ${formatDurationRough(Math.max(0, now - Date.parse(readAt)))} ago on ${readOn}`;
+  const credit = provider === "anthropic" && consoleBalance
+    ? `${usd(consoleBalance.balance)} left, ${readTime(consoleBalance)}` : "unread";
+  const gemini = provider === "gemini" ? Object.entries(consoleBalance ?? {}) : [];
   const showProviderLimit = pool.accountRows.some((row) => Number.isFinite(row.providerLimit));
   const showMayGoPast = pool.accountRows.some((row) => row.mayGoPast);
   return [
     `${label.toUpperCase()} (${pool.accounts})`,
     ...(provider === "anthropic" ? [`Anthropic credit (Console): ${credit}`] : provider === "gemini" ? [
-      consoleBalance
-        ? `Gemini (AI Studio): ${usd(consoleBalance.eligibleCredits)} eligible GCP credits, ${usd(consoleBalance.monthSpent)} of ${usd(consoleBalance.tierCap)} monthly billing tier cap, read ${formatDurationRough(Math.max(0, now - Date.parse(consoleBalance.readAt)))} ago on ${consoleBalance.readOn}`
-        : "Gemini (AI Studio): spend and credits unread",
+      ...(gemini.length ? gemini.map(([billingAccount, reading]) =>
+        `Gemini (AI Studio, ${billingAccount}): ${usd(reading.eligibleCredits)} eligible GCP credits, ${usd(reading.monthSpent)} of ${usd(reading.tierCap)} monthly billing tier cap, ${readTime(reading)}`)
+        : ["Gemini (AI Studio): spend and credits unread"]),
     ] : []),
     ...(pool.accounts ? formatStatusTable([
       ["account", "provider", "budget", "spent", "left", "spend/day", "last 24h",
@@ -505,7 +508,7 @@ function renderApiProviderLines(pool, provider, label, consoleBalance, now) {
           row.label,
           row.provider === ANTHROPIC_API_PROVIDER ? "Anthropic" : row.provider === GEMINI_API_PROVIDER ? "Gemini" : "OpenAI",
           row.budget === null ? "none" : usd(row.budget),
-          usd(row.spent),
+          row.provider === GEMINI_API_PROVIDER && !row.reading ? "spend unread" : usd(row.spent),
           usd(row.left),
           usd(row.spendPerDay),
           usd(row.spentLast24h),

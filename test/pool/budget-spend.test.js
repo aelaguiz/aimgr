@@ -3,7 +3,7 @@ import test from "node:test";
 import { ANTHROPIC_ADMIN_PROVIDER, ANTHROPIC_API_PROVIDER } from "../../src/core/constants.js";
 import { buildRedisKeys, createApiCredential, readApiCredentialRecord,
   updateApiBudgetCredential } from "../../src/coordination/redis-store.js";
-import { readAnthropicBudgetSpend } from "../../src/pool/budget-spend.js";
+import { readAnthropicBudgetSpend, readGeminiSpend } from "../../src/pool/budget-spend.js";
 import { FakeRedisClient } from "../helpers/fake-redis.js";
 
 const now = Date.parse("2026-12-04T21:15:00Z");
@@ -244,4 +244,22 @@ test("missing admin key and unsupported scope fail before any HTTP request", asy
   await assert.rejects(readAnthropicBudgetSpend(store, {
     ...before, budget: { ...before.budget, scopeType: "project" },
   }, { ...fresh, fetchImpl }), /requires a workspace scope/);
+});
+
+test("Gemini spend gets a rate only once its readings span an hour, measured over the trailing day", () => {
+  const at = ms => new Date(Date.parse("2026-12-11T16:00:00Z") + ms).toISOString();
+  const first = readGeminiSpend({ spent: 0 }, null, at(0));
+  assert.equal(first.spendPerDay, null);
+  // Two readings 80 seconds apart, with spend rising 42 cents, give no rate.
+  const close = readGeminiSpend({ spent: 0.42 }, first, at(80_000));
+  assert.equal(close.spendPerDay, null);
+  assert.equal(close.spendObservedHours, null);
+  const hour = readGeminiSpend({ spent: 1 }, close, at(3_600_000));
+  assert.equal(hour.spendPerDay, 24);
+  assert.equal(hour.spendObservedHours, 1);
+  // A day later the rate runs from the reading at the start of the trailing day.
+  const day = readGeminiSpend({ spent: 7 }, hour, at(25 * 3_600_000));
+  assert.equal(day.spendPerDay, 6);
+  assert.equal(day.spendObservedHours, 24);
+  assert.equal(day.spentLast24h, 6);
 });

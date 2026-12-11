@@ -18,17 +18,17 @@ import {
 import { validateAgyLabel, isAgyLabel } from "../../credentials/agy-local.js";
 import { normalizeLabel } from "../../core/normalize.js";
 import { readTextFromStream } from "../../io/streams.js";
-import { readAnthropicConsoleBalance, refreshGeminiConsoleBalance } from "../../pool/console-balance.js";
+import { readAnthropicConsoleBalance, readGeminiConsoleBalances, refreshGeminiConsoleBalance } from "../../pool/console-balance.js";
 import { normalizeApiBudget, normalizeApiDollars, normalizeApiScopeId, validateGeminiApiKey } from "../../providers/api-budget.js";
 
-const USAGE = "Usage: aim keys add|rotate|budget|limit|may-go-past|list|remove|admin|balance ...";
+const USAGE = "Usage: aim keys add|rotate|budget|limit|may-go-past|browser-profile|list|remove|admin|balance ...";
 const KEY_PROVIDERS = new Map([
   ["anthropic", { api: ANTHROPIC_API_PROVIDER, admin: ANTHROPIC_ADMIN_PROVIDER }],
   ["gemini", { api: GEMINI_API_PROVIDER }],
   ["openai", { api: OPENAI_API_PROVIDER, admin: OPENAI_ADMIN_PROVIDER }],
 ]);
 const ARG_COUNTS = new Map([["add", 2], ["admin", 1], ["rotate", 1], ["budget", 2], ["limit", 2],
-  ["may-go-past", 2], ["list", 0], ["remove", 1], ["balance", 1]]);
+  ["may-go-past", 2], ["browser-profile", 2], ["list", 0], ["remove", 1], ["balance", 1]]);
 const DOLLARS = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const READ_TIME = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
 const GRANT_DATE = new Intl.DateTimeFormat("en-US", { dateStyle: "medium" });
@@ -57,6 +57,11 @@ function budgetFromOptions(opts, observedAt, providerApi) {
   }, { now: observedAt });
 }
 
+function browserProfileName(value) {
+  if (!value.trim() || /[\x00-\x1f\x7f]/.test(value)) throw new Error("Invalid BrowserOS neo profile name.");
+  return value;
+}
+
 function geminiFromOptions(opts) {
   if (["apiKeyBudget", "apiKeyProviderLimit", "apiKeyStartDate", "apiKeyMayGoPast", "apiKeyCurrency", "apiKeyWorkspace"]
     .some(option => opts[option] !== undefined)) {
@@ -70,11 +75,16 @@ function geminiFromOptions(opts) {
     project: normalizeApiScopeId(opts.apiKeyProject, "--project ID"),
     billingAccount: normalizeApiScopeId(opts.apiKeyBillingAccount, "--billing-account ID"),
     googleAccount,
+    ...(opts.apiKeyBrowserProfile === undefined ? {} : { browserProfile: browserProfileName(opts.apiKeyBrowserProfile) }),
   };
 }
 
 async function listKeys(store, { opts, stdout }) {
   const [accounts, admin] = await Promise.all([readApiBudgetMetadata(store), readApiAdminStatus(store)]);
+  const balances = await readGeminiConsoleBalances(store, accounts);
+  for (const account of accounts) {
+    if (account.provider === GEMINI_API_PROVIDER) account.reading = balances[account.gemini.billingAccount];
+  }
   if (opts.json) {
     stdout.write(`${JSON.stringify({ accounts, admin }, null, 2)}\n`);
     return;
@@ -111,11 +121,16 @@ async function showConsoleBalance(store, { opts, stdout, fetchImpl, nowMs }) {
   }
 }
 
-async function showGeminiBalance(store, { opts, stdout, fetchImpl, nowMs }) {
-  const reading = await refreshGeminiConsoleBalance(store, { fetchImpl, nowMs });
-  if (opts.json) stdout.write(`${JSON.stringify(reading, null, 2)}\n`);
-  else if (!reading) stdout.write("No Gemini API keys configured.\n");
-  else stdout.write(`Gemini (AI Studio): ${DOLLARS.format(reading.eligibleCredits)} eligible GCP credits, ${DOLLARS.format(reading.monthSpent)} of ${DOLLARS.format(reading.tierCap)} monthly billing tier cap, read ${READ_TIME.format(Date.parse(reading.readAt))} on ${reading.readOn}\n`);
+async function showGeminiBalance(store, { opts, stdout, fetchImpl, nowMs, setExitCode }) {
+  const results = await refreshGeminiConsoleBalance(store, { fetchImpl, nowMs });
+  if (opts.json) stdout.write(`${JSON.stringify(results, null, 2)}\n`);
+  else if (!results.length) stdout.write("No Gemini API keys configured.\n");
+  else for (const { billingAccount, reading, error } of results) {
+    const prefix = `Gemini (AI Studio, ${billingAccount}):`;
+    if (reading) stdout.write(`${prefix} ${DOLLARS.format(reading.eligibleCredits)} eligible GCP credits, ${DOLLARS.format(reading.monthSpent)} of ${DOLLARS.format(reading.tierCap)} monthly billing tier cap, read ${READ_TIME.format(Date.parse(reading.readAt))} on ${reading.readOn}\n`);
+    else stdout.write(`${prefix} ${error ? `read failed (${error})` : "no browser profile"}\n`);
+  }
+  if (results.some(({ error }) => error)) setExitCode(1);
 }
 
 export async function handleKeys(context) {
@@ -136,12 +151,14 @@ export async function handleKeys(context) {
   const providers = enrolling ? KEY_PROVIDERS.get(first) : null;
   if (enrolling && (!providers || (action === "admin" && !providers.admin))) throw new Error("Choose a supported key provider (anthropic, openai or gemini; no Gemini admin key).");
   const gemini = geminiAdd ? geminiFromOptions(opts) : undefined;
+  if (!geminiAdd && opts.apiKeyBrowserProfile !== undefined) throw new Error("--browser-profile is for Gemini keys only.");
   if (!geminiAdd && (opts.apiKeyBillingAccount !== undefined || opts.apiKeyGoogleAccount !== undefined)) {
     throw new Error("--billing-account and --google-account are for Gemini keys only.");
   }
   const budget = action === "add" && !geminiAdd ? budgetFromOptions(opts, observedAt, providers.api) : undefined;
   let value = second;
   if (action === "budget") value = second === "none" ? null : normalizeApiDollars(second);
+  if (action === "browser-profile") value = second === "none" ? null : browserProfileName(second);
   if (action === "limit") value = second === "none" ? null : normalizeApiDollars(second, "Provider limit");
   if (action === "may-go-past") {
     if (second !== "on" && second !== "off") throw new Error("May go past budget must be on or off.");

@@ -282,11 +282,11 @@ test("Gemini keys validate against Google once, enroll one per project and have 
   await store.client.sAdd(store.keys.agyAccountLabels(), "signed-in");
   await assert.rejects(invoke(args("signed-in")), /already in use/);
   requests.length = 0;
-  assert.match(await invoke(args("gemini_test")), /Added API key/);
+  assert.match(await invoke([...args("gemini_test"), "--browser-profile", "Test Profile"]), /Added API key/);
   assert.deepEqual(requests, [{ url: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", headers: { "x-goog-api-key": key } }]);
   const record = await readApiCredentialRecord(store, { provider: GEMINI_API_PROVIDER, label: "gemini_test" });
   assert.equal(record.credential.apiKey, key);
-  assert.deepEqual(record.gemini, metadata);
+  assert.deepEqual(record.gemini, { ...metadata, browserProfile: "Test Profile" });
   assert.equal(record.budget, undefined);
   await assert.rejects(invoke(args("duplicate")), /already enrolled for this Google project/);
   await assert.rejects(invoke(["keys", "limit", "gemini_test", "none"]), /no budget/);
@@ -297,6 +297,14 @@ test("Gemini keys validate against Google once, enroll one per project and have 
   const rotated = "AQ.Ab8-synthetic.rotated_key";
   await invoke(["keys", "rotate", "gemini_test"], rotated);
   assert.equal((await readApiCredentialRecord(store, record)).credential.apiKey, rotated);
+  await invoke(["keys", "browser-profile", "gemini_test", "none"]);
+  assert.deepEqual((await readApiCredentialRecord(store, record)).gemini, metadata);
+  await invoke(["keys", "browser-profile", "gemini_test", "Work"]);
+  const updated = await readApiCredentialRecord(store, record);
+  assert.deepEqual(updated.gemini, { ...metadata, browserProfile: "Work" });
+  assert.equal(updated.credential.apiKey, rotated);
+  await invoke(["keys", "add", "anthropic", "claude-fixture", "--workspace", "fixture"], ANTHROPIC_KEY);
+  await assert.rejects(invoke(["keys", "browser-profile", "claude-fixture", "Work"]), /Only Gemini API keys/);
   await invoke(["keys", "remove", "gemini_test"]);
   assert.equal(await readApiCredentialRecord(store, record), null);
 });
