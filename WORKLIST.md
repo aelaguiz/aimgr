@@ -4,8 +4,6 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
-- **[Status shows wrong figures for Gemini API keys across billing accounts — #95](https://github.com/aelaguiz/aimgr/issues/95).** The reader covers every billing account and spend rates need an hour of readings ([#96](https://github.com/aelaguiz/aimgr/pull/96)); `machines top` counts only sign-ins in the Antigravity pool and sums the billing accounts. Left: readings for the keys whose Google account has no BrowserOS profile named.
-
 - **[Codex sessions print "settings reload failed: Lock file is already being held" when many run on one machine — #71](https://github.com/aelaguiz/aimgr/issues/71).** Every session reloads on any file change in `~/.codex`; ignoring unrelated files ends the noise.
 
 - **[Codex on the Mac panics when started outside its -C folder if a provider auth table has no cwd — #70](https://github.com/aelaguiz/aimgr/issues/70).** The shared settings fix covers today's `refuseless` provider; a durable launcher or AIM fix keeps a later provider from bringing the panic back.
