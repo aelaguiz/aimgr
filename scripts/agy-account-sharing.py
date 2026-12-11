@@ -128,7 +128,9 @@ def check(command, log, console, plan_screen=False, api_key=False):
                         key, key_setup = b'\r', 'terms'
                     elif key_setup in ('start', 'terms') and re.search(rb'>\s*\[x\]\s*Yes, I agree to help improve', screen, re.I):
                         key, key_setup = b'\r', 'unchecked'
-                    elif key_setup in ('start', 'terms', 'unchecked') and re.search(rb'>\s*\[ \]\s*Yes, I agree to help improve', screen, re.I):
+                    # The client redraws only the cells that change, so unticking
+                    # rewrites just the box, as " ]".
+                    elif key_setup == 'unchecked' and b' ]' in screen:
                         key, key_setup = b'\t', 'previous'
                     elif key_setup == 'previous' and re.search(rb'>\s*Previous\b', screen):
                         key, key_setup = b'\x1b[C', 'done'
