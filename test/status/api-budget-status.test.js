@@ -362,10 +362,11 @@ test("local and cluster status give each Gemini key its own billing account's re
   const { createdAt } = await readApiCredentialRecord(store, { provider, label });
   const reading = { provider: "gemini", tier: "Paid 1", tierCap: 500, eligibleCredits: 300,
     monthSpent: 35, currency: "USD", readAt: new Date(NOW).toISOString(), readOn: "test-machine" };
-  await writeGeminiReading(store, { label, createdAt, reading, projectSpend: { spent: 35, spendPerDay: 12, spentLast24h: 8 } });
+  await writeGeminiReading(store, { label, createdAt, reading, projectSpend: { spent: 35, spendPerDay: 12, spendObservedHours: 3, spentLast24h: 8 } });
   const other = { ...reading, tier: "Paid 2", tierCap: 2000, monthSpent: 2000, eligibleCredits: 150 };
   const otherRecord = await readApiCredentialRecord(store, { provider, label: "other_gemini" });
-  await writeGeminiReading(store, { ...otherRecord, reading, projectSpend: { spent: 2000 } });
+  // A rate stored before rates carried their hours is not shown.
+  await writeGeminiReading(store, { ...otherRecord, reading, projectSpend: { spent: 2000, spendPerDay: 453 } });
   const unread = await readApiCredentialRecord(store, { provider, label: "unread_gemini" });
   await writeGeminiReading(store, { ...unread, reading: other, projectSpend: { spent: 2000 } });
   await client.set(store.keys.apiConsoleBalance("gemini"), JSON.stringify(other));
@@ -403,12 +404,15 @@ test("local and cluster status give each Gemini key its own billing account's re
     assert.equal(row.tierCap, reading.tierCap);
     assert.equal(row.eligibleCredits, reading.eligibleCredits);
     assert.deepEqual(row.reading, reading);
+    assert.equal(row.spendPerDay, 12);
+    assert.equal(row.spendObservedHours, 3);
     assert.equal(agy.accounts, 0);
     assert.equal(agy.accountRows[0].kind, "api-key");
     const rowFor = label => apiKeys.accountRows.find(row => row.label === label);
     const agyFor = label => agy.accountRows.find(row => row.label === label);
     assert.deepEqual(rowFor("other_gemini").reading, other);
     assert.equal(rowFor("other_gemini").status, "limited");
+    assert.equal(rowFor("other_gemini").spendPerDay, null);
     assert.equal(rowFor("unread_gemini").reading, null);
     assert.equal(rowFor("unread_gemini").status, "ready");
     assert.equal(agyFor(label).room, 93);

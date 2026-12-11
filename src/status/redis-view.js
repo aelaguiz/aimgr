@@ -133,11 +133,14 @@ export function projectApiBudgetAccount(value, { spendReading = value?.budget?.s
     const project = value.projectSpend ?? value.money?.budget;
     const amount = value => Number.isFinite(value) && value >= 0 ? value : null;
     const state = geminiKeyAvailability(reading);
+    // A rate counts only with the hours it was measured over.
+    const spendObservedHours = amount(project?.spendObservedHours);
     const { money } = resolveBudgetMoney({ budget: { dollars: null } }, {
-      spendReading: reading ? { spent: amount(project?.spent), spendPerDay: amount(project?.spendPerDay),
+      spendReading: reading ? { spent: amount(project?.spent), spendPerDay: spendObservedHours === null ? null : amount(project?.spendPerDay),
         spentLast24h: amount(project?.spentLast24h), currency: reading.currency, readAt: reading.readAt, readOn: reading.readOn } : null,
     });
     money.state = state;
+    money.budget.spendObservedHours = reading ? spendObservedHours : null;
     return {
       label, provider, rotation: true, target: "agy", reading,
       billingAccount: safeToken(value.gemini?.billingAccount ?? value.billingAccount),

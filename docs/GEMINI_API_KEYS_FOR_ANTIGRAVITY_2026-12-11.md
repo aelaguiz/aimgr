@@ -64,7 +64,7 @@ When either happens, the key shows as limited and the rotation skips it, the way
 - It records each reading with its time and machine:
   - From the Billing page: promotional credits left, the tier and the tier cap.
   - From the Spend page, for each enrolled key's project: month-to-date spend and the project cap if one is set.
-  - The pace (dollars a day) comes from successive spend readings, the way the Claude key's pace does.
+  - The pace (dollars a day) runs from the first reading of the trailing 24 hours to the latest, and appears only once those readings span at least an hour. Status gives the hours it covers as `spendObservedHours`.
 - The scheduled reader that refreshes the Anthropic Console every 15 minutes (`scripts/install-console-balance-reader.sh`) reads AI Studio in the same pass.
 - Readings go to shared Redis by billing account, and each key's project spend goes in its record. Every machine shows the last reading for each billing account and how old it is. In status JSON, `console.gemini` is keyed by billing account ID.
 - A reading that is old or missing doesn't take the key out of the rotation. Status shows the reading's age, so a stalled reader can be seen.
