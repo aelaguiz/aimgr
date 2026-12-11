@@ -1,5 +1,5 @@
 import { prepareClaudeNativeRoute, nativeProxyEnvironment } from "../network/claude-native-route.js";
-import { mergeSessionStartHook } from "../session-owner.js";
+import { mergeSessionStartHook, resolveParentSessionId } from "../session-owner.js";
 import fs from "node:fs";
 import { ClaudeRouteError } from "../network/claude-egress-policy.js";
 import { spawn } from "node:child_process";
@@ -603,6 +603,8 @@ export function buildContainedLaunchEnvironment({ preparedLaunch, env }) {
   // spawned agents/background children inherit their own admitted handoffs
   // directly and must not pass through this root credential cleanup.
   const launchEnv = cleanClaudeRootEnvironment(env ?? {});
+  const parentSessionId = resolveParentSessionId(env ?? {});
+  if (parentSessionId) launchEnv.PD_PARENT_SESSION_ID = parentSessionId;
   launchEnv.HOME = preparedLaunch.userHomeDir;
   launchEnv.CLAUDE_CONFIG_DIR = preparedLaunch.configDir;
   launchEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR = preparedLaunch.configDir;

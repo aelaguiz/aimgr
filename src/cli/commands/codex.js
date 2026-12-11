@@ -29,6 +29,7 @@ import { CODEX_BUDGET_THREAD_BOUNDARY, codexBudgetAccountPaths, codexBudgetHomeL
   codexSharedHome, prepareCodexAccountState } from "../../privacy/codex-account-state.js";
 import { assertCodexMaintenanceClear } from "../../privacy/codex-maintenance.js";
 import { inspectCodexPrivacyStatus, formatCodexPrivacyStatus } from "../../privacy/codex-status.js";
+import { resolveParentSessionId } from "../../session-owner.js";
 import {
   MAX_COPY_MB_DEFAULT,
   CodexThreadCopyError,
@@ -125,8 +126,11 @@ function codexRunArgs({ positional, afterDoubleDash, homeDir, budget = false }) 
 // Keep the selected account's prepared home through launch and handoff.
 function codexLaunchEnv(context, prepared) {
   if (!prepared?.codexHome) throw new Error("Codex launch has no prepared account home.");
+  const baseEnv = context.env ?? {};
+  const parentSessionId = resolveParentSessionId(baseEnv);
   return {
-    ...(context.env ?? {}),
+    ...baseEnv,
+    ...(parentSessionId ? { PD_PARENT_SESSION_ID: parentSessionId } : {}),
     CODEX_HOME: prepared.codexHome,
   };
 }

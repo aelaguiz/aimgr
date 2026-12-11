@@ -8,6 +8,7 @@ import {
   extractCodexResumeId,
   mergeSessionStartHook,
   pruneOldSessionOwners,
+  resolveParentSessionId,
   resolveSessionOwner,
   sessionOwnersDir,
   snapshotAgyConversationIds,
@@ -132,4 +133,62 @@ test("mergeSessionStartHook is idempotent and snapshots detect Codex rollouts an
   const agyId = "abcdef12-3456-7890-abcd-ef1234567890";
   fs.mkdirSync(path.join(root, ".gemini", "antigravity-cli", "brain", agyId), { recursive: true });
   assert.deepEqual([...snapshotAgyConversationIds(root)], [agyId]);
+});
+
+test("resolveParentSessionId falls back across Claude/Codex/AGY env vars and excludes self-match", () => {
+  assert.equal(resolveParentSessionId({}), null);
+  assert.equal(
+    resolveParentSessionId({
+      PD_PARENT_SESSION_ID: "explicit-parent",
+      CLAUDE_CODE_SESSION_ID: "claude-1",
+      CODEX_THREAD_ID: "codex-1",
+    }),
+    "explicit-parent",
+  );
+  assert.equal(resolveParentSessionId({ CLAUDE_CODE_SESSION_ID: "claude-1" }), "claude-1");
+  assert.equal(resolveParentSessionId({ CLAUDE_SESSION_ID: "claude-legacy-1" }), "claude-legacy-1");
+  assert.equal(resolveParentSessionId({ CODEX_THREAD_ID: "codex-thread-1" }), "codex-thread-1");
+  assert.equal(resolveParentSessionId({ ANTIGRAVITY_CONVERSATION_ID: "agy-conv-1" }), "agy-conv-1");
+
+  // Standing seat whose own session ID matches the env var must not self-parent.
+  assert.equal(
+    resolveParentSessionId({ CLAUDE_CODE_SESSION_ID: "self-sid-1" }, { excludeSessionId: "self-sid-1" }),
+    null,
+  );
+  // If self-match is skipped, next distinct parent env var still resolves.
+  assert.equal(
+    resolveParentSessionId(
+      { CLAUDE_CODE_SESSION_ID: "child-sid-1", ANTIGRAVITY_CONVERSATION_ID: "parent-agy-1" },
+      { excludeSessionId: "child-sid-1" },
+    ),
+    "parent-agy-1",
+  );
+
+  const home = tmpDir();
+  const childSid = "22222222-3333-4444-5555-666666666666";
+  const target = writeSessionOwner({
+    homeDir: home,
+    runtime: "codex",
+    sessionId: childSid,
+    env: {
+      PD_OWNER_POD: "system",
+      PD_OWNER_SEAT: "system-architect",
+      ANTIGRAVITY_CONVERSATION_ID: "parent-agy-uuid",
+    },
+  });
+  const parsed = JSON.parse(fs.readFileSync(target, "utf8"));
+  assert.equal(parsed.parent_session_id, "parent-agy-uuid");
+
+  const selfTarget = writeSessionOwner({
+    homeDir: home,
+    runtime: "claude",
+    sessionId: childSid,
+    env: {
+      PD_OWNER_POD: "system",
+      PD_OWNER_SEAT: "system-architect",
+      CLAUDE_CODE_SESSION_ID: childSid,
+    },
+  });
+  const selfParsed = JSON.parse(fs.readFileSync(selfTarget, "utf8"));
+  assert.equal(selfParsed.parent_session_id, null);
 });
