@@ -49,9 +49,11 @@ cat >"${TEMP_PLIST}" <<EOF
     <string>${LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-      <string>/bin/bash</string>
-      <string>-c</string>
-      <string>"${AIM}" keys balance anthropic; claude_status=\$?; "${AIM}" keys balance gemini; gemini_status=\$?; exit \$((claude_status || gemini_status))</string>
+      <!-- Anthropic only: reading AI Studio opened BrowserOS windows on Amir's screen every 15 minutes (December 11, 2026). -->
+      <string>${AIM}</string>
+      <string>keys</string>
+      <string>balance</string>
+      <string>anthropic</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

@@ -65,8 +65,10 @@ and MCP servers.
 `aim agy status --json` includes a key's availability, remaining share of the
 billing tier cap, and the time and machine of the AI Studio reading. No
 `/usage` quota or plan query is needed. An active local session marks a key
-in use for auto-selection; the billing tier cap marks it limited. Use
-`aim keys balance gemini` to refresh Google's spend and eligible credits.
+in use for auto-selection; the billing tier cap marks it limited. Nothing
+refreshes Google's spend and eligible credits on a schedule. `aim keys balance
+gemini` reads them, but it opens BrowserOS windows on the M5, so run it only
+when Amir asks.
 
 The supported runtimes are macOS arm64 and Linux x64. The release installer
 activates the matching reviewed bundle from `~/.local/share/aimgr/runtime-bundles/`.

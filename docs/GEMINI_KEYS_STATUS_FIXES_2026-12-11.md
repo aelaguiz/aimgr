@@ -55,6 +55,8 @@ This step doesn't depend on the others, so it goes first.
 
 ### 4. The seven unread keys get readings
 
+Cancelled. On December 11, 2026 Amir stopped the scheduled AI Studio reads: for each profile without a window, the reader opened a BrowserOS window on his M5 screen every 15 minutes. He would rather not know the keys' balances until a key fails. The scheduled job now reads only the Anthropic Console, and `aim keys balance gemini` runs only when he asks. The plan below is kept as it was written.
+
 Each of these keys needs its BrowserOS profile named with `aim keys browser-profile`. For each key, find the neo profile signed in to its Google account. A Google account with no signed-in profile needs that sign-in first. That sign-in is a step for Amir only if Google asks for a phone or a passkey.
 
 ### 5. Check the live screens

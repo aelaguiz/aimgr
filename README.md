@@ -527,12 +527,15 @@ aim keys balance gemini
 AIM validates the key with Google's models endpoint before enrolling it. The
 key joins the automatic Antigravity rotation on every machine without sign-in,
 a pod member or an AIM budget. The native client gets the key only through its
-private launch environment. The scheduled Console reader also reads AI Studio
-for each billing account with a BrowserOS neo profile configured. Set or clear
+private launch environment. `aim keys balance gemini` reads AI Studio for
+each billing account with a BrowserOS neo profile configured. Set or clear
 that profile with `aim keys browser-profile <label> <name|none>`. Use the
-profile where the key's Google account is signed in. Status shows eligible
+profile where the key's Google account is signed in. Nothing runs it on a
+schedule: it opens a BrowserOS window for each profile without one, and on
+December 11, 2026 Amir stopped the scheduled reads because those windows kept
+appearing on his screen. Run it only when Amir asks. Status shows eligible
 credits, the billing tier cap, monthly project spend and reading age per
-billing account.
+billing account from the last reading.
 A reading at the billing tier cap marks the key limited; missing or old
 readings alone do not prevent selection. `aim keys rotate`, `list` and
 `remove` also work for Gemini keys. Status separates Claude, Gemini and Codex

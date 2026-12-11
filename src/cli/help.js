@@ -26,7 +26,7 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "  aim keys list [--json] | aim keys remove <label>",
     "  aim keys add gemini <label> --project <id> --billing-account <id> --google-account <email> [--browser-profile <name>]  # key on stdin, automatically joins Antigravity rotation",
     "  aim keys browser-profile <label> <name|none>  # set or clear a Gemini key's BrowserOS neo profile",
-    "  aim keys balance gemini [--json]  # read AI Studio spend, tier and credits per billing account in its BrowserOS neo profile",
+    "  aim keys balance gemini [--json]  # read AI Studio spend, tier and credits per billing account in its BrowserOS neo profile (opens a window per profile; not scheduled)",
     "  aim keys balance anthropic [--json]  # read Anthropic Console credit through BrowserOS neo on this machine and share it with the fleet",
     "  aim label rebind <label> --provider <provider> --confirm",
     "  aim login <label> --provider xai  # attach SuperGrok OAuth onto a label (device-code)",
