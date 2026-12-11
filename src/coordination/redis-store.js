@@ -5,12 +5,14 @@ import {
   normalizeKeyPrefix,
   normalizeMetaRecord,
 } from "./records.js";
+import { validateAgyLabel } from "../credentials/agy-local.js";
 import { normalizeLabel, normalizeProviderId } from "../core/normalize.js";
 import {
   ANTHROPIC_ADMIN_PROVIDER,
   ANTHROPIC_PROVIDER,
   API_ADMIN_PROVIDERS,
   API_BUDGET_PROVIDERS,
+  GEMINI_API_PROVIDER,
   OPENAI_ADMIN_PROVIDER,
   OPENAI_CODEX_PROVIDER,
 } from "../core/constants.js";
@@ -37,7 +39,7 @@ export function buildRedisKeys(keyPrefix) {
     accountNotes: () => `${prefix}accountNotes`,
     accountNote: ({ provider, label }) => `${prefix}accountNote:${provider}:${label}`,
     poolUsage: ({ pool, label }) => `${prefix}poolUsage:${pool}:${label}`,
-    apiConsoleBalance: () => `${prefix}api-console-balance:anthropic`,
+    apiConsoleBalance: (provider = "anthropic") => `${prefix}api-console-balance:${provider}`,
     apiSpendRead: ({ provider, label, window }) => `${prefix}api-spend-read:${provider}:${label}:${window}`,
     apiSpendHold: ({ provider, label }) => `${prefix}api-spend-hold:${provider}:${label}`,
     agyAccountLabels: () => `${prefix}agy:accountLabels`,
@@ -298,7 +300,8 @@ export async function readCredentialRecordsByProvider(store, provider) {
 
 export async function readApiCredentialRecord(store, { provider, label }) {
   if (!API_KEY_PROVIDERS.includes(provider)) throw new Error("Invalid API key provider.");
-  const expectedLabel = API_ADMIN_PROVIDERS.includes(provider) ? API_ADMIN_LABEL : normalizeLabel(label);
+  if (provider === GEMINI_API_PROVIDER) validateAgyLabel(label);
+  const expectedLabel = provider === GEMINI_API_PROVIDER ? label : API_ADMIN_PROVIDERS.includes(provider) ? API_ADMIN_LABEL : normalizeLabel(label);
   const key = store.keys.credential({ provider, label: expectedLabel });
   let raw;
   try {
@@ -327,7 +330,7 @@ for i,index in ipairs(KEYS) do
         return redis.error_reply('Invalid API budget index.')
       end
       table.insert(result,cjson.encode({provider=provider,label=record.label,createdAt=record.createdAt,
-        keyHint=record.identity.keyHint,budget=record.budget}))
+        keyHint=record.identity.keyHint,budget=record.budget,gemini=record.gemini,reading=record.reading,projectSpend=record.projectSpend}))
     end
   end
 end
@@ -336,13 +339,13 @@ return result`, {
     arguments: [...API_BUDGET_PROVIDERS, `${store.keys.prefix}credential:`],
   }).catch(() => { throw new Error("Could not read API budget metadata safely."); });
   return rows.map((row) => {
-    const { provider, label, createdAt, keyHint, budget } = JSON.parse(row);
+    const { provider, label, createdAt, keyHint, budget, gemini, reading, projectSpend } = JSON.parse(row);
     return {
       provider,
       label,
       createdAt,
       keyHint: typeof keyHint === "string" && /^\*\*\*[A-Za-z0-9_-]{4}$/.test(keyHint) ? keyHint : null,
-      budget: normalizeApiBudget(budget),
+      ...(provider === GEMINI_API_PROVIDER ? { gemini, reading: reading ?? null, projectSpend: projectSpend ?? null } : { budget: normalizeApiBudget(budget) }),
     };
   }).sort((left, right) => left.label.localeCompare(right.label));
 }
@@ -379,6 +382,12 @@ if action=='create' then
   for _,key in ipairs(redis.call('SMEMBERS',KEYS[2])) do
     if string.sub(key,-#suffix)==suffix and redis.call('EXISTS',key)==1 then return 'duplicate_label' end
   end
+  if value.provider=='gemini-api' then
+    for _,key in ipairs(redis.call('SMEMBERS',KEYS[3])) do
+      local existing=redis.call('GET',key)
+      if existing and cjson.decode(existing).gemini.project==value.gemini.project then return 'duplicate_project' end
+    end
+  end
 elseif action~='admin' then
   if not current then return 'missing' end
   if current.createdAt~=createdAt then return 'scope_changed' end
@@ -402,6 +411,10 @@ elseif action~='admin' then
     end
   elseif action=='may-go-past' then
     current.budget.mayGoPast=value
+  elseif action=='gemini-reading' then
+    if current.reading and current.reading.readAt>=value.reading.readAt then return 'written' end
+    current.reading=value.reading
+    current.projectSpend=value.projectSpend
   elseif action=='spend' then
     local budget=current.budget
     if budget.scopeType~=value.scopeType or budget.scopeId~=value.scopeId or budget.startDate~=value.startDate
@@ -440,7 +453,7 @@ function apiKeyMaterial(raw, provider) {
   return { apiKey, keyHint: apiKeyHint(apiKey), keyFingerprint: buildApiKeyFingerprint(apiKey) };
 }
 
-export async function createApiCredential(store, { provider, label, apiKey: raw, budget, observedAt = new Date().toISOString() }) {
+export async function createApiCredential(store, { provider, label, apiKey: raw, budget, gemini, observedAt = new Date().toISOString() }) {
   if (!API_KEY_PROVIDERS.includes(provider)) throw new Error("Invalid API key provider.");
   const admin = API_ADMIN_PROVIDERS.includes(provider);
   const { apiKey, keyHint, keyFingerprint } = apiKeyMaterial(raw, provider);
@@ -450,7 +463,7 @@ export async function createApiCredential(store, { provider, label, apiKey: raw,
     credential: { apiKey },
     identity: { keyFingerprint, keyHint },
     policy: { pool: { enabled: false } },
-    ...(admin ? {} : { budget: normalizeApiBudget(budget, { now: observedAt }) }),
+    ...(admin ? {} : provider === GEMINI_API_PROVIDER ? { gemini } : { budget: normalizeApiBudget(budget, { now: observedAt }) }),
   }, { now: observedAt });
   return writeApiCredential(store, { provider, label: record.label, action: admin ? "admin" : "create", value: record, observedAt });
 }
@@ -458,6 +471,10 @@ export async function createApiCredential(store, { provider, label, apiKey: raw,
 export async function updateApiBudgetCredential(store, { provider, label, createdAt, action, value, observedAt = new Date().toISOString() }) {
   if (!API_BUDGET_PROVIDERS.includes(provider)) throw new Error("Invalid API budget provider.");
   if (!createdAt) throw new Error("Missing API key enrollment time.");
+  if (provider === GEMINI_API_PROVIDER) {
+    validateAgyLabel(label);
+    if (!["rotate", "remove"].includes(action)) throw new Error("Gemini API keys have no budget or provider limit in AI Manager.");
+  }
   switch (action) {
     case "rotate": value = apiKeyMaterial(value, provider); break;
     case "budget": value = value === null ? null : normalizeApiDollars(value); break;
@@ -468,7 +485,12 @@ export async function updateApiBudgetCredential(store, { provider, label, create
     case "remove": break;
     default: throw new Error("Invalid API key operation.");
   }
-  return writeApiCredential(store, { provider, label: normalizeLabel(label), action, value, createdAt, observedAt });
+  return writeApiCredential(store, { provider, label: provider === GEMINI_API_PROVIDER ? label : normalizeLabel(label), action, value, createdAt, observedAt });
+}
+
+export async function writeGeminiReading(store, { label, createdAt, reading, projectSpend }) {
+  return writeApiCredential(store, { provider: GEMINI_API_PROVIDER, label, createdAt,
+    action: "gemini-reading", value: { reading, projectSpend }, observedAt: reading.readAt });
 }
 
 export async function writeApiBudgetSpend(store, { provider, label, createdAt, budget, spend }) {

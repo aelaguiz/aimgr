@@ -1,4 +1,6 @@
-import { isAgyLabel, listAgyConnections, readAgyConnection, validateAgyLabel } from "../credentials/agy-local.js";
+import { projectGeminiReading } from "../pool/console-balance.js";
+import { GEMINI_API_PROVIDER } from "../core/constants.js";
+import { agyKeyAccountHome, isAgyLabel, listAgyConnections, readAgyConnection, validateAgyLabel } from "../credentials/agy-local.js";
 import { checkAgyNativeRouteConfiguration } from "../network/agy-native-route.js";
 import { hasAgyRuntime, supportsAgyPlatform } from "../privacy/agy-artifacts.js";
 import { parseAgyObservation, readAgyObservation } from "./agy-observation.js";
@@ -57,7 +59,7 @@ export function readLocalAgyStatus(homeDir, {
     const connections = label === undefined ? [] : [{ label, status: "unknown", availability: "unknown" }];
     return { ...localRuntime, localState: "unavailable", connections };
   }
-  const connections = localConnections.map((connection) => {
+  const connections = localConnections.filter(connection => connection.kind !== "api-key").map((connection) => {
     const { label, status, accountHome } = connection;
     const readiness = readConnectionAvailability(connection, { ...localRuntime, config, platform, checkRoute });
     const observation = accountHome ? readAgyObservation(accountHome) : null;
@@ -77,6 +79,32 @@ export function includeAgyRoster(status, roster) {
   return { ...status, connections: [...connections.values()].sort((a, b) => a.label.localeCompare(b.label)) };
 }
 
+export function geminiKeyAvailability(reading) {
+  return reading && reading.monthSpent >= reading.tierCap ? "limited" : "ready";
+}
+
+export function geminiKeyRoom(reading) {
+  return reading ? 100 * (1 - reading.monthSpent / reading.tierCap) : null;
+}
+
+export function includeAgyKeys(status, records, homeDir, label) {
+  const connections = new Map(status.connections.map(connection => [connection.label, connection]));
+  for (const record of records) {
+    if (record.provider !== GEMINI_API_PROVIDER || (label !== undefined && record.label !== label)) continue;
+    const accountHome = agyKeyAccountHome(homeDir, record.label);
+    const reading = projectGeminiReading(record.reading);
+    // A key launches through the same local runtime as a sign-in.
+    const machine = status.runtime === "unsupported" ? "unsupported"
+      : status.runtimeInstalled === false ? "runtime-missing" : null;
+    connections.set(record.label, {
+      label: record.label, kind: "api-key", provider: GEMINI_API_PROVIDER, status: "ready",
+      availability: machine ?? geminiKeyAvailability(reading),
+      room: geminiKeyRoom(reading), accountHome, reading,
+    });
+  }
+  return { ...status, connections: [...connections.values()].sort((a, b) => a.label.localeCompare(b.label)) };
+}
+
 export function parseAgyStatusReport(report) {
   if (!["supported", "unsupported"].includes(report?.runtime)
       || !["available", "unavailable"].includes(report.localState)
@@ -87,6 +115,15 @@ export function parseAgyStatusReport(report) {
   const connections = [];
   for (const connection of report.connections) {
     const { label, status, availability, route } = connection ?? {};
+    if (connection?.kind === "api-key") {
+      if (!isAgyLabel(label) || labels.has(label) || connection.provider !== GEMINI_API_PROVIDER
+        || status !== "ready" || !["ready", "limited", "runtime-missing", "unsupported"].includes(availability)) return null;
+      const reading = projectGeminiReading(connection.reading);
+      labels.add(label);
+      connections.push({ label, kind: "api-key", provider: GEMINI_API_PROVIDER, status, availability,
+        room: geminiKeyRoom(reading), reading });
+      continue;
+    }
     if (!isAgyLabel(label) || labels.has(label) || typeof status !== "string" || !Object.hasOwn(AGY_GRANT_STATE_TEXT, status)
         || ((status === "unknown") !== (localState === "unavailable"))) return null;
     if (availability !== undefined && (!availabilityStates.has(availability)

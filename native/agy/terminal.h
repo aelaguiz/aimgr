@@ -1,8 +1,10 @@
 #define TOOL_PERMISSIONS "--dangerously-skip-permissions"
 #define TOOL_SANDBOX "--sandbox=false"
 
+/* GEMINI_API_KEY is staged only for a Gemini API key account. Google's client
+ * reads the key from its environment and nowhere else. */
 static void restore_terminal_environment(char **input,int tools) {
-    const char *terminal[]={"TERM=","COLORTERM=","LANG=","LC_ALL=","LC_CTYPE=","NO_COLOR=",NULL};
+    const char *terminal[]={"TERM=","COLORTERM=","LANG=","LC_ALL=","LC_CTYPE=","NO_COLOR=","GEMINI_API_KEY=",NULL};
     const char *tool[]={"PATH=","ZDOTDIR=","BASH_ENV=","JETSKI_MCP_ENV_RESTORE_PREFIX=","JETSKI_MCP_ENV_RESTORE_VARS=",
         "AIMGR_AGY_TOOL_",NULL};
     char **output=input;

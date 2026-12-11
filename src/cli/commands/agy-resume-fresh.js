@@ -10,7 +10,12 @@ const hash = value => createHash("sha256").update(value).digest("hex");
 function owner(connection, config) {
   if (connection.status !== "ready") throw new Error(`Antigravity account ${connection.label} needs a local sign-in.`);
   assertAgyRouteMatches(connection.label, agyProfileRef(config, connection.label), connection.profileRef);
-  const identity = agyGrantOwner(connection.accountHome);
+  // A Gemini project is its own credential account, even when the same
+  // Google user owns another project or a signed-in account. Rotation of the
+  // key material within that project does not change the continuation owner.
+  const identity = connection.kind === "api-key"
+    ? hash(JSON.stringify(["gemini-api", connection.gemini.project, connection.gemini.googleAccount.trim().toLowerCase()]))
+    : agyGrantOwner(connection.accountHome);
   if (!identity) throw new Error(`Antigravity could not verify the Google identity for ${connection.label}.`);
   return identity;
 }
@@ -45,17 +50,19 @@ function writeReceipt(file, value) {
 
 // Both accounts keep running their other sessions. Only the move of this one
 // conversation is serialized, so a retry reuses the first move's receipt.
-export async function resumeFreshAgy({ label, sessionId, destination, runNative, invocation, isInteractive }) {
+export async function resumeFreshAgy({ label, sessionId, destination, runNative, invocation, isInteractive, readConnection, listConnections }) {
   if (!isInteractive) throw new Error("Antigravity resume-fresh requires an interactive terminal.");
   if (!uuid.test(sessionId)) throw new Error("Antigravity resume-fresh needs a native conversation UUID.");
   if (destination) validateAgyLabel(destination);
   if (destination === label) throw new Error("Choose a different Google account for Antigravity resume-fresh.");
   const { homeDir, config, cwd, stderr } = invocation;
+  readConnection ??= label => readAgyConnection(homeDir, label);
+  listConnections ??= () => listAgyConnections(homeDir);
   const project = fs.realpathSync(cwd);
   const native = (connection, options) => runNative({ ...invocation, label: connection.label, accountHome: connection.accountHome,
     profileRef: connection.profileRef, cwd: project, args: [], ...options });
 
-  const source = readAgyConnection(homeDir, label);
+  const source = readConnection(label);
   const sourceOwner = owner(source, config);
   const exported = await native(source, { operation: "export", sessionId });
   if (exported.exitCode !== 0) return exported;
@@ -71,11 +78,11 @@ export async function resumeFreshAgy({ label, sessionId, destination, runNative,
       const named = readReceipt(file);
       if (named) return named;
     }
-    const labels = destination ? [destination] : listAgyConnections(homeDir)
+    const labels = destination ? [destination] : listConnections()
       .filter(c => c.status === "ready" && c.label !== label).map(c => c.label);
 
     for (const targetLabel of labels) {
-      const target = readAgyConnection(homeDir, targetLabel);
+      const target = readConnection(targetLabel);
       const targetOwner = owner(target, config);
       if (targetOwner === sourceOwner) {
         if (destination) throw new Error("Both labels use the same Google account.");
@@ -104,7 +111,7 @@ export async function resumeFreshAgy({ label, sessionId, destination, runNative,
     throw new Error(`The history transfer was interrupted. Inspect the existing thread in this workspace with ` +
       `\`aim agy resume ${handoff.label} ${handoff.id}\`. The original is intact.`);
   }
-  const target = readAgyConnection(homeDir, handoff.label);
+  const target = readConnection(handoff.label);
   if (owner(target, config) !== handoff.owner) throw new Error("The destination label has been enrolled to a different Google account.");
   stderr.write(`Continuing on Antigravity account ${target.label} in new conversation ${handoff.id}.\n`);
   return native(target, { operation: "resume", sessionId: handoff.id });

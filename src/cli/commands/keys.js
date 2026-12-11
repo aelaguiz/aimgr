@@ -13,15 +13,18 @@ import {
   ANTHROPIC_API_PROVIDER,
   OPENAI_ADMIN_PROVIDER,
   OPENAI_API_PROVIDER,
+  GEMINI_API_PROVIDER,
 } from "../../core/constants.js";
+import { validateAgyLabel, isAgyLabel } from "../../credentials/agy-local.js";
 import { normalizeLabel } from "../../core/normalize.js";
 import { readTextFromStream } from "../../io/streams.js";
-import { readAnthropicConsoleBalance } from "../../pool/console-balance.js";
-import { normalizeApiBudget, normalizeApiDollars, normalizeApiScopeId } from "../../providers/api-budget.js";
+import { readAnthropicConsoleBalance, refreshGeminiConsoleBalance } from "../../pool/console-balance.js";
+import { normalizeApiBudget, normalizeApiDollars, normalizeApiScopeId, validateGeminiApiKey } from "../../providers/api-budget.js";
 
 const USAGE = "Usage: aim keys add|rotate|budget|limit|may-go-past|list|remove|admin|balance ...";
 const KEY_PROVIDERS = new Map([
   ["anthropic", { api: ANTHROPIC_API_PROVIDER, admin: ANTHROPIC_ADMIN_PROVIDER }],
+  ["gemini", { api: GEMINI_API_PROVIDER }],
   ["openai", { api: OPENAI_API_PROVIDER, admin: OPENAI_ADMIN_PROVIDER }],
 ]);
 const ARG_COUNTS = new Map([["add", 2], ["admin", 1], ["rotate", 1], ["budget", 2], ["limit", 2],
@@ -54,6 +57,22 @@ function budgetFromOptions(opts, observedAt, providerApi) {
   }, { now: observedAt });
 }
 
+function geminiFromOptions(opts) {
+  if (["apiKeyBudget", "apiKeyProviderLimit", "apiKeyStartDate", "apiKeyMayGoPast", "apiKeyCurrency", "apiKeyWorkspace"]
+    .some(option => opts[option] !== undefined)) {
+    throw new Error("Gemini API keys have no AI Manager budget; specify their Google project, billing account and Google account.");
+  }
+  const googleAccount = opts.apiKeyGoogleAccount;
+  if (typeof googleAccount !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(googleAccount)) {
+    throw new Error("Missing or invalid --google-account email.");
+  }
+  return {
+    project: normalizeApiScopeId(opts.apiKeyProject, "--project ID"),
+    billingAccount: normalizeApiScopeId(opts.apiKeyBillingAccount, "--billing-account ID"),
+    googleAccount,
+  };
+}
+
 async function listKeys(store, { opts, stdout }) {
   const [accounts, admin] = await Promise.all([readApiBudgetMetadata(store), readApiAdminStatus(store)]);
   if (opts.json) {
@@ -61,7 +80,12 @@ async function listKeys(store, { opts, stdout }) {
     return;
   }
   if (accounts.length === 0) stdout.write("No API keys configured.\n");
-  for (const { provider, label, keyHint, budget } of accounts) {
+  for (const { provider, label, keyHint, budget, reading } of accounts) {
+    if (provider === GEMINI_API_PROVIDER) {
+      const spent = reading ? `${DOLLARS.format(reading.monthSpent)} spent against ${DOLLARS.format(reading.tierCap)} billing tier cap` : "spend unread";
+      stdout.write(`${label} (${provider}) ${keyHint ?? ""}  ${spent}, no budget\n`);
+      continue;
+    }
     const spent = budget.spend ? `${DOLLARS.format(budget.spend.spent)} spent` : "spend unread";
     const budgetText = budget.dollars === null ? "no budget" : `${DOLLARS.format(budget.dollars)} budget`;
     const limit = budget.providerLimit === null ? "" : `, ${DOLLARS.format(budget.providerLimit)} provider limit`;
@@ -87,6 +111,13 @@ async function showConsoleBalance(store, { opts, stdout, fetchImpl, nowMs }) {
   }
 }
 
+async function showGeminiBalance(store, { opts, stdout, fetchImpl, nowMs }) {
+  const reading = await refreshGeminiConsoleBalance(store, { fetchImpl, nowMs });
+  if (opts.json) stdout.write(`${JSON.stringify(reading, null, 2)}\n`);
+  else if (!reading) stdout.write("No Gemini API keys configured.\n");
+  else stdout.write(`Gemini (AI Studio): ${DOLLARS.format(reading.eligibleCredits)} eligible GCP credits, ${DOLLARS.format(reading.monthSpent)} of ${DOLLARS.format(reading.tierCap)} monthly billing tier cap, read ${READ_TIME.format(Date.parse(reading.readAt))} on ${reading.readOn}\n`);
+}
+
 export async function handleKeys(context) {
   const { positional, opts, homeDir, nowMs, stdin, stdout } = context;
   const [, action, first, second] = positional;
@@ -95,14 +126,20 @@ export async function handleKeys(context) {
     || (opts.json && action !== "list" && action !== "balance")) {
     throw new Error(USAGE);
   }
-  if (action === "balance" && first !== "anthropic") throw new Error("Usage: aim keys balance anthropic [--json]");
+  if (action === "balance" && !["anthropic", "gemini"].includes(first)) throw new Error("Usage: aim keys balance anthropic|gemini [--json]");
   const observedAt = new Date(nowMs).toISOString();
   const enrolling = action === "add" || action === "admin";
-  const label = action === "add" ? normalizeLabel(second)
-    : enrolling || action === "list" || action === "balance" ? null : normalizeLabel(first);
+  const geminiAdd = action === "add" && first === "gemini";
+  if (geminiAdd) validateAgyLabel(second);
+  const label = action === "add" ? (geminiAdd ? second : normalizeLabel(second))
+    : enrolling || action === "list" || action === "balance" ? null : (isAgyLabel(first) ? first : normalizeLabel(first));
   const providers = enrolling ? KEY_PROVIDERS.get(first) : null;
-  if (enrolling && !providers) throw new Error("Choose the anthropic or openai key provider.");
-  const budget = action === "add" ? budgetFromOptions(opts, observedAt, providers.api) : undefined;
+  if (enrolling && (!providers || (action === "admin" && !providers.admin))) throw new Error("Choose a supported key provider (anthropic, openai or gemini; no Gemini admin key).");
+  const gemini = geminiAdd ? geminiFromOptions(opts) : undefined;
+  if (!geminiAdd && (opts.apiKeyBillingAccount !== undefined || opts.apiKeyGoogleAccount !== undefined)) {
+    throw new Error("--billing-account and --google-account are for Gemini keys only.");
+  }
+  const budget = action === "add" && !geminiAdd ? budgetFromOptions(opts, observedAt, providers.api) : undefined;
   let value = second;
   if (action === "budget") value = second === "none" ? null : normalizeApiDollars(second);
   if (action === "limit") value = second === "none" ? null : normalizeApiDollars(second, "Provider limit");
@@ -113,16 +150,18 @@ export async function handleKeys(context) {
 
   const { redis } = getRedisConfig({ homeDir });
   const apiKey = enrolling || action === "rotate" ? await readKeyStdin(stdin) : null;
+  if (geminiAdd) await validateGeminiApiKey(apiKey, context.fetchImpl);
   // Reading the Console through the browser leaves Redis idle past the one-shot socket timeout.
   const store = await (context.connectRedisStoreImpl ?? connectRedisStore)(
     action === "balance" ? { ...redis, connectionPolicy: REDIS_CONNECTION_POLICY_LEASED } : redis);
   try {
     if (action === "list") return await listKeys(store, context);
-    if (action === "balance") return await showConsoleBalance(store, context);
+    if (action === "balance") return await (first === "gemini" ? showGeminiBalance : showConsoleBalance)(store, context);
     if (enrolling) {
       const provider = action === "add" ? providers.api : providers.admin;
-      const result = await createApiCredential(store, { provider, label, apiKey, budget, observedAt });
+      const result = await createApiCredential(store, { provider, label, apiKey, budget, gemini, observedAt });
       if (result.code === "duplicate_label") throw new Error(`Label ${label} is already in use.`);
+      if (result.code === "duplicate_project") throw new Error("A Gemini API key is already enrolled for this Google project.");
       if (!result.ok) throw new Error("Could not save the API key.");
       stdout.write(action === "add" ? `Added API key ${label}.\n` : `Configured the ${first} admin key.\n`);
       return;
@@ -130,6 +169,7 @@ export async function handleKeys(context) {
     const matches = (await readApiBudgetMetadata(store)).filter((record) => record.label === label);
     if (matches.length !== 1) throw new Error(matches.length ? `API key label ${label} is ambiguous.` : `No API key named ${label}.`);
     const [{ provider, createdAt }] = matches;
+    if (provider === GEMINI_API_PROVIDER && action === "rotate") await validateGeminiApiKey(apiKey, context.fetchImpl);
     const result = await updateApiBudgetCredential(store, {
       provider, label, createdAt, action, value: action === "rotate" ? apiKey : value, observedAt,
     });

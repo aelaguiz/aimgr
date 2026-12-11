@@ -2,7 +2,7 @@ import { weeklyWindow } from "./agy-pace.js";
 import { withAgyPoolSummary } from "./agy-pool.js";
 import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { normalizeCodexPlan } from "../core/codex-plan.js";
-import { projectConsoleBalance } from "../pool/console-balance.js";
+import { projectConsoleBalance, projectGeminiReading } from "../pool/console-balance.js";
 import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, projectClaudeUsageMoney, resolveAccountMoney } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_STATUS_STALE_MS, parseAgyStatusReport } from "./agy-view.js";
@@ -14,6 +14,7 @@ import {
   buildApiBudgetPool,
   buildStatusAccountFlags,
   formatAgyAvailability,
+  formatAgyKeyReading,
   formatClaudeExtraUsageLines,
   formatCodexCreditsLine,
   formatCodexStatus,
@@ -344,6 +345,9 @@ function parseAgyMachines(reports) {
 
 function agyRows(machines) {
   return collectByLabel(machines, (machine) => machine.agy?.connections ?? []).map(([label, byMachine]) => {
+    const key = [...byMachine.values()].filter(connection => connection.kind === "api-key")
+      .sort((a, b) => (b.reading?.readAt ?? "").localeCompare(a.reading?.readAt ?? ""))[0];
+    if (key) return { label, byMachine, observation: null, kind: key.kind, provider: key.provider, reading: key.reading, room: key.room };
     const readings = [...byMachine.values()].map(({ observation }) => observation)
       .filter(Boolean).sort((a, b) => b.observedAtMs - a.observedAtMs);
     const latest = readings[0];
@@ -376,7 +380,7 @@ function agyRows(machines) {
 function agyMachineConnection({ name, agy }, byMachine) {
   const local = byMachine.get(name);
   const status = local?.status ?? (agy.localState === "available" ? "not-enrolled" : "unknown");
-  const availability = agy.runtime === "unsupported" ? "unsupported"
+  const availability = local?.kind === "api-key" ? local.availability : agy.runtime === "unsupported" ? "unsupported"
     : local?.availability ?? (local ? undefined : status);
   return { status, ...(availability ? { availability } : {}), ...(local?.route ? { route: local.route } : {}) };
 }
@@ -388,22 +392,25 @@ function clusterApiBudgetPool(machines) {
     Number(b.view?.redis?.status === "live") - Number(a.view?.redis?.status === "live")
       || (b.view?.nowMs ?? 0) - (a.view?.nowMs ?? 0));
   const byAccount = new Map();
-  let consoleBalance = null;
+  let consoleBalance = null, geminiBalance = null;
   for (const { view } of reporting) {
     const reading = projectConsoleBalance(view?.pools?.apiKeys?.console?.anthropic);
     if (reading && (!consoleBalance || reading.readAt > consoleBalance.readAt)) consoleBalance = reading;
+    const gemini = projectGeminiReading(view?.pools?.apiKeys?.console?.gemini);
+    if (gemini && (!geminiBalance || gemini.readAt > geminiBalance.readAt)) geminiBalance = gemini;
     for (const value of view?.accounts ?? []) {
       const account = projectApiBudgetAccount(value);
       if (!account) continue;
       const id = `${account.provider}:${account.label}`;
       const previous = byAccount.get(id);
-      if (!previous || (account.money.budget.readAt ?? "") > (previous.money.budget.readAt ?? "")) {
+      const readAt = value => value.reading?.readAt ?? value.money.budget.readAt ?? "";
+      if (!previous || readAt(account) > readAt(previous)) {
         byAccount.set(id, account);
       }
     }
   }
   return buildApiBudgetPool([...byAccount.values()].sort((a, b) =>
-    a.label.localeCompare(b.label) || a.provider.localeCompare(b.provider)), "every machine", consoleBalance);
+    a.label.localeCompare(b.label) || a.provider.localeCompare(b.provider)), "every machine", consoleBalance, geminiBalance);
 }
 
 // The pools `aim status --json` reports for one machine, built here from every
@@ -425,9 +432,8 @@ export function buildClusterPools(machines, { nowMs = Date.now() } = {}) {
     claude: everyMachine(claudePool),
     codex: everyMachine(codexPool),
     apiKeys: clusterApiBudgetPool(machines),
-    agy: everyMachine(withAgyPoolSummary(agyRows(reportingAgy).map(({ label, byMachine, observation }) => ({
-      label,
-      observation,
+    agy: everyMachine(withAgyPoolSummary(agyRows(reportingAgy).map(({ byMachine, ...row }) => ({
+      ...row,
       money: resolveAccountMoney(null, null),
       machines: Object.fromEntries(reportingAgy.map((machine) => (
         [machine.name, agyMachineConnection(machine, byMachine)]
@@ -459,12 +465,12 @@ function renderAgy(reportingAgy, nowMs) {
   const table = [
     ["account", "local grants", hasAvailability ? "grant on" : "machines",
       ...(showUsage ? quota.headers : []), ...(hasAvailability ? ["availability by machine"] : [])],
-    ...rows.map(({ label, byMachine, observation }) => {
+    ...rows.map(({ label, byMachine, observation, kind, room, reading }) => {
       const states = reporterMachines.map(({ name }) => [name, byMachine.get(name)?.status ?? "not-enrolled"]);
       const grants = states.filter(([, state]) => state === "ready").map(([name]) => name);
       const known = states.filter(([, state]) => state !== "invalid-state").length;
       const grantMachines = hasAvailability ? grants : states.map(([name, state]) => `${name}${AGY_MACHINE_MARKS[state]}`);
-      return [label, `${grants.length}/${known}`, grantMachines.join(", ") || "--",
+      return [label, kind === "api-key" ? "API key" : `${grants.length}/${known}`, kind === "api-key" ? formatAgyKeyReading({ room, reading }, nowMs) : grantMachines.join(", ") || "--",
         ...(showUsage ? quota.values({ observation }) : []),
         ...(hasAvailability ? [agyMachineAvailability(reportingAgy, byMachine)] : [])];
     }),

@@ -52,7 +52,7 @@ def checked_log(log, required=True):
         return synced
 
 
-def check(command, log, console, plan_screen=False):
+def check(command, log, console, plan_screen=False, api_key=False):
     log.unlink(missing_ok=True)
     fixed_size = struct.pack('HHHH', 42, 140, 0, 0)
     size = fcntl.ioctl(0, termios.TIOCGWINSZ, fixed_size) if console else fixed_size
@@ -68,6 +68,7 @@ def check(command, log, console, plan_screen=False):
     deadline = time.monotonic() + (12 if plan_screen else 30)
     recent = b''
     phase = 'startup'
+    key_setup = 'start'
     onboarding = False
     changed = False
     saved_tty = None
@@ -107,19 +108,39 @@ def check(command, log, console, plan_screen=False):
                     sys.stdout.buffer.flush()
                     continue
                 if phase == 'startup' and setup:
-                    if not console:
+                    if not console and not api_key:
                         raise Unverified("Finish Google’s first-run setup once with aim agy run in a terminal.")
-                    sys.stderr.write("Google’s first-run setup is opening in an empty workspace. Leave optional interaction sharing off.\n")
-                    sys.stderr.flush()
-                    saved_tty = termios.tcgetattr(0)
-                    tty.setraw(0)
+                    if not api_key:
+                        sys.stderr.write("Google’s first-run setup is opening in an empty workspace. Leave optional interaction sharing off.\n")
+                        sys.stderr.flush()
+                        saved_tty = termios.tcgetattr(0)
+                        tty.setraw(0)
                     phase = 'setup'
                     deadline = time.monotonic() + 300
                     onboarding = True
-                    os.write(2, recent)
-                elif phase == 'setup':
+                    if not api_key:
+                        os.write(2, recent)
+                elif phase == 'setup' and not api_key:
                     os.write(2, chunk)
-                if phase == 'setup' and re.search(rb'>\s*\[x\]\s*Yes, I agree to help improve', screen, re.I):
+                if phase == 'setup' and api_key:
+                    key = None
+                    if key_setup == 'start' and b'Choose your color scheme' in screen:
+                        key, key_setup = b'\r', 'terms'
+                    elif key_setup in ('start', 'terms') and re.search(rb'>\s*\[x\]\s*Yes, I agree to help improve', screen, re.I):
+                        key, key_setup = b'\r', 'unchecked'
+                    # The client redraws only the cells that change, so unticking
+                    # rewrites just the box, as " ]".
+                    elif key_setup == 'unchecked' and b' ]' in screen:
+                        key, key_setup = b'\t', 'previous'
+                    elif key_setup == 'previous' and re.search(rb'>\s*Previous\b', screen):
+                        key, key_setup = b'\x1b[C', 'done'
+                    elif key_setup == 'done' and re.search(rb'>\s*Done\b', screen):
+                        key, key_setup = b'\r', 'finished'
+                    if key:
+                        os.write(master, key)
+                        recent = b''
+                        continue
+                if phase == 'setup' and not api_key and re.search(rb'>\s*\[x\]\s*Yes, I agree to help improve', screen, re.I):
                     os.write(master, b'\r')
                     recent = b''
                     continue
@@ -196,10 +217,12 @@ if __name__ == '__main__':
         if sys.argv[2] == '--plan-screen':
             check(sys.argv[3:], log, False, plan_screen=True)
             sys.exit(1)
-        changed = check(sys.argv[2:], log, os.isatty(0) and os.isatty(2))
+        api_key = sys.argv[2] == '--api-key'
+        command = sys.argv[3:] if api_key else sys.argv[2:]
+        changed = check(command, log, os.isatty(0) and os.isatty(2), api_key=api_key)
         checked_log(log)
         if changed:
-            if check(sys.argv[2:], log, False):
+            if check(command, log, False, api_key=api_key):
                 raise Unverified("Google’s client did not retain the account privacy change.")
             checked_log(log)
     except (Unverified, OSError) as error:

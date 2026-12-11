@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Put Gemini API keys in the Antigravity rotation — #93](https://github.com/aelaguiz/aimgr/issues/93).** A Gemini API key runs as one more Antigravity account that `aim agy run` and the pods pick automatically; status and `machines top` show Claude and Gemini API keys separately. AI Manager code and fixture tests are in the `gemini-api-keys` branch; dashboard and pod changes are tracked in the [plan](docs/GEMINI_API_KEYS_FOR_ANTIGRAVITY_2026-12-11.md).
+
 - **[Codex sessions print "settings reload failed: Lock file is already being held" when many run on one machine — #71](https://github.com/aelaguiz/aimgr/issues/71).** Every session reloads on any file change in `~/.codex`; ignoring unrelated files ends the noise.
 
 - **[Codex on the Mac panics when started outside its -C folder if a provider auth table has no cwd — #70](https://github.com/aelaguiz/aimgr/issues/70).** The shared settings fix covers today's `refuseless` provider; a durable launcher or AIM fix keeps a later provider from bringing the panic back.

@@ -4,6 +4,7 @@ import {
   ANTHROPIC_API_PROVIDER,
   OPENAI_ADMIN_PROVIDER,
   OPENAI_API_PROVIDER,
+  GEMINI_API_PROVIDER,
 } from "../core/constants.js";
 import { isObject } from "../core/normalize.js";
 
@@ -11,6 +12,8 @@ export const API_ADMIN_LABEL = "default";
 
 const KEY_PATTERNS = new Map([
   [ANTHROPIC_API_PROVIDER, /^sk-ant-(?!admin)[A-Za-z0-9_-]{4,}$/],
+  // Google issues both AIza... keys and newer AQ.-prefixed keys, which contain dots.
+  [GEMINI_API_PROVIDER, /^[A-Za-z0-9._-]{5,}$/],
   [OPENAI_API_PROVIDER, /^sk-(?!ant-|admin-)[A-Za-z0-9_-]{4,}$/],
   [ANTHROPIC_ADMIN_PROVIDER, /^sk-ant-admin[A-Za-z0-9_-]{4,}$/],
   [OPENAI_ADMIN_PROVIDER, /^sk-admin-[A-Za-z0-9_-]{4,}$/],
@@ -24,6 +27,19 @@ export function normalizeApiKey(raw, provider) {
   if (!KEY_PATTERNS.get(provider)?.test(key) || (provider === ANTHROPIC_API_PROVIDER && key.length <= 20)) {
     throw new Error("Invalid API key for this provider and key type.");
   }
+  return key;
+}
+
+export async function validateGeminiApiKey(raw, fetchImpl = globalThis.fetch) {
+  const key = normalizeApiKey(raw, GEMINI_API_PROVIDER);
+  let status;
+  try {
+    const response = await fetchImpl("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", {
+      headers: { "x-goog-api-key": key }, redirect: "error", signal: AbortSignal.timeout(15_000),
+    });
+    status = response.status;
+  } catch { /* Request errors can contain the key. */ }
+  if (status !== 200) throw new Error("Google refused the Gemini API key or could not be reached.");
   return key;
 }
 

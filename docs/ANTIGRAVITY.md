@@ -1,6 +1,6 @@
 # Antigravity in AI Manager
 
-Run `aim agy run` from your project to start a conversation on an available account. The Google client shows the selected account in its terminal. Each new chat picks one of this machine's signed-in accounts at random, and any account can run several chats at once. Each conversation stays with its original account.
+Run `aim agy run` from your project to start a conversation on an available account. The Google client shows the selected account in its terminal. Each new chat picks one available account at random, including enrolled Gemini API keys. Named accounts can run several chats at once. Each conversation stays with its original account.
 
 Use `aim agy status` to see which accounts can launch here. To select one by name, run
 
@@ -46,9 +46,31 @@ reuses that grant. After logout, signing in under the same label starts a fresh
 local history. AI Manager prints the private archive path for the previous
 signed-out home, so the new login never inherits another identity’s history.
 
+## Gemini API keys
+
+Enroll a Gemini key with `aim keys add gemini <label> --project <project-id>
+--billing-account <billing-id> --google-account <email>`, piping the key through
+standard input. Its label must be distinct from signed-in accounts. There is no
+pod seat, AIM budget, or Google sign-in for a key. Run or resume it by label, or
+let `aim agy run` select it in the ordinary rotation. Use `resume-fresh` to move
+history between different accounts.
+
+On first launch AIM creates the private `~/.aimgr/agy/<label>/home`, selects
+the Gemini model provider, preserves existing model and trusted workspace
+settings, and completes Google's first-run screens with optional sharing off.
+The sharing check still runs on subsequent launches. The API key is read from
+Redis for the native launch, not saved in that home or passed to agent commands
+and MCP servers.
+
+`aim agy status --json` includes a key's availability, remaining share of the
+billing tier cap, and the time and machine of the AI Studio reading. No
+`/usage` quota or plan query is needed. An active local session marks a key
+in use for auto-selection; the billing tier cap marks it limited. Use
+`aim keys balance gemini` to refresh Google's spend and eligible credits.
+
 The supported runtimes are macOS arm64 and Linux x64. The release installer
 activates the matching reviewed bundle from `~/.local/share/aimgr/runtime-bundles/`.
-The native-terminal integration requires `agy-privacy-v5` in its approval manifest. The CLI uses a separate local
+The native-terminal integration requires `agy-privacy-v6` in its approval manifest. The CLI uses a separate local
 home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows. If a quota refresh succeeds while the plan is unavailable, status keeps the last verified plan for this enrollment and shows its age once it is five minutes old.
 

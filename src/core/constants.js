@@ -22,9 +22,10 @@ export const ANTHROPIC_PROVIDER = "anthropic";
 
 export const ANTHROPIC_API_PROVIDER = "anthropic-api";
 export const OPENAI_API_PROVIDER = "openai-api";
+export const GEMINI_API_PROVIDER = "gemini-api";
 export const ANTHROPIC_ADMIN_PROVIDER = "anthropic-admin";
 export const OPENAI_ADMIN_PROVIDER = "openai-admin";
-export const API_BUDGET_PROVIDERS = Object.freeze([ANTHROPIC_API_PROVIDER, OPENAI_API_PROVIDER]);
+export const API_BUDGET_PROVIDERS = Object.freeze([ANTHROPIC_API_PROVIDER, OPENAI_API_PROVIDER, GEMINI_API_PROVIDER]);
 export const API_ADMIN_PROVIDERS = Object.freeze([ANTHROPIC_ADMIN_PROVIDER, OPENAI_ADMIN_PROVIDER]);
 
 // Claude Code resolves its family names to the newest model it knows, so a

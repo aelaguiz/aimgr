@@ -69,6 +69,9 @@ def main():
             continue
         if (data.get("approval") or {}).get("kind") != "normal-use":
             continue
+        # A bundle staged for a newer release's privacy version waits for that release.
+        if provider == "agy" and status.get("privacyAbi") and data.get("privacyAbi") != status["privacyAbi"]:
+            continue
         candidates.append((approved_at(data), str(folder)))
     newest = max(candidates) if candidates else None
 
