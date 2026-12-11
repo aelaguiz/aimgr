@@ -16,13 +16,31 @@ function clean(value) {
   return trimmed ? trimmed : null;
 }
 
-export function resolveSessionOwner(env = process.env) {
+const PARENT_SESSION_ENV_VARS = [
+  "PD_PARENT_SESSION_ID",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_SESSION_ID",
+  "CODEX_THREAD_ID",
+  "ANTIGRAVITY_CONVERSATION_ID",
+];
+
+export function resolveParentSessionId(env = process.env, { excludeSessionId = null } = {}) {
+  const source = env && typeof env === "object" ? env : {};
+  const excluded = clean(excludeSessionId);
+  for (const key of PARENT_SESSION_ENV_VARS) {
+    const candidate = clean(source[key]);
+    if (candidate && (!excluded || candidate !== excluded)) return candidate;
+  }
+  return null;
+}
+
+export function resolveSessionOwner(env = process.env, { sessionId = null } = {}) {
   const source = env && typeof env === "object" ? env : {};
   let ownerPod = clean(source.PD_OWNER_POD);
   let ownerSeat = clean(source.PD_OWNER_SEAT);
   const ownerMember = clean(source.PD_OWNER_MEMBER);
   let launchKind = clean(source.PD_LAUNCH_KIND);
-  const parentSessionId = clean(source.PD_PARENT_SESSION_ID);
+  const parentSessionId = resolveParentSessionId(source, { excludeSessionId: sessionId });
 
   if (!ownerSeat) {
     const tokenFile = clean(source.POD_DASHBOARD_AGENT_TOKEN_FILE);
@@ -104,7 +122,7 @@ export function writeSessionOwner({
   if (!VALID_RUNTIMES.has(runtime)) return null;
   const sid = clean(sessionId);
   if (!sid || !SAFE_SESSION_ID_RE.test(sid) || sid.includes("..")) return null;
-  const owner = resolveSessionOwner(env);
+  const owner = resolveSessionOwner(env, { sessionId: sid });
   if (!owner) return null;
 
   const dir = sessionOwnersDir(homeDir, runtime);
