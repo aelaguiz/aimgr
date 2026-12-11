@@ -9,7 +9,7 @@ import path from "node:path";
 // named here is also the floor.
 const FALLBACK = Object.freeze({
   sol: "gpt-6.2-sol",
-  astra: "gpt-6.2-astra",
+  astra: "gpt-6.3-astra",
   terra: "gpt-6.1-terra",
   luna: "gpt-6-luna",
 });

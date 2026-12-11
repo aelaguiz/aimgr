@@ -846,7 +846,7 @@ function makeCodexRuntime(home, options = {}) {
 
 test("Codex routine executes the prompt once, saves events, and resumes that session while releasing overlap protection", async () => {
   const home = mkTempHome();
-  const { receipt } = await prepareQueuedWorker(home, codexDefinition(home));
+  const { receipt } = await prepareQueuedWorker(home, codexDefinition(home, { model: "astra" }));
   const runtime = makeCodexRuntime(home);
   const context = workerContext(home, receipt, runtime);
   context.env.CODEX_API_KEY = "must-not-use-this-key";
@@ -869,7 +869,7 @@ test("Codex routine executes the prompt once, saves events, and resumes that ses
     assert.equal(call.options.env.CODEX_HOME, runtime.prepared.codexHome);
     assert.equal(call.options.env.CODEX_API_KEY, undefined);
     assert.equal(call.options.env.OPENAI_API_KEY, "synthetic-independent-tool-key");
-    assert.deepEqual(call.args.slice(0, 6), ["--profile", "yolo", "--model", "gpt-6-astra", "-c", 'model_reasoning_effort="xhigh"']);
+    assert.deepEqual(call.args.slice(0, 6), ["--profile", "yolo", "--model", "gpt-6.3-astra", "-c", 'model_reasoning_effort="xhigh"']);
   }
   assert.equal(runtime.calls[0].args.at(-1), "-");
   runtime.closeTui();
