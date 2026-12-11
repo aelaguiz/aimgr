@@ -16,8 +16,8 @@ function reading(hoursAgo, weekUsedPercent, weekResetAt = RESET) {
 
 test("pool pace sums weighted account usage and takes the earliest counted start", () => {
   const perAccount = new Map([
-    ["same-week", [20, NOW - 25 * HOUR]],
-    ["reset", [50, NOW - 20 * HOUR]],
+    ["same-week", [2, NOW - 1.25 * HOUR]],
+    ["reset", [5, NOW - HOUR]],
     ["stale", [0]],
   ]);
   const pool = { left: 10, accountRows: [
@@ -26,9 +26,9 @@ test("pool pace sums weighted account usage and takes the earliest counted start
     { label: "stale", weight: 1 },
   ] };
   const pace = computePoolPace(pool, perAccount, NOW);
-  assert.equal(pace.used.toFixed(2), "0.43");
-  assert.equal(pace.hours, 24);
-  assert.equal(pace.perDay.toFixed(2), "0.47");
+  assert.equal(pace.used.toFixed(3), "0.043");
+  assert.equal(pace.hours, 1.25);
+  assert.equal(pace.perDay.toFixed(3), "0.936");
   assert.equal(pace.lastsUntilMs, null);
 });
 
@@ -47,19 +47,20 @@ test("pool pace sums each account's daily rate over its own observed span", () =
   assert.equal(pace.perDay, 0.1 / 20 * 24 + 0.3 / 3 * 24);
 });
 
-test("pool pace needs readings at least two hours back and measures the observed span", () => {
+test("pool pace needs readings at least half an hour back and measures the observed span", () => {
   const pool = { left: 4, accountRows: [{ label: "account", weight: 1 }, { label: "stale", weight: 1 }] };
   const perAccount = new Map([
     ["stale", [0]],
-    ["account", [20, NOW - 1.99 * HOUR]],
+    ["account", [12.5, NOW - 0.49 * HOUR]],
   ]);
   assert.equal(computePoolPace(pool, perAccount, NOW), null);
-  perAccount.set("account", [20, NOW - 6 * HOUR]);
+  perAccount.set("account", [12.5, NOW - HOUR]);
   assert.deepEqual(computePoolPace(pool, perAccount, NOW), {
-    used: 0.2, hours: 6, perDay: 0.8, lastsUntilMs: NOW + 5 * DAY,
+    used: 0.125, hours: 1, perDay: 3, lastsUntilMs: NOW + 32 * HOUR,
   });
-  perAccount.set("stale", [10, NOW - HOUR / 3]);
-  assert.equal(computePoolPace(pool, perAccount, NOW).perDay, 2);
+  // A span shorter than half an hour counts as half an hour, so one fresh reading can't spike the rate.
+  perAccount.set("stale", [12.5, NOW - HOUR / 3]);
+  assert.equal(computePoolPace(pool, perAccount, NOW).perDay, 9);
 });
 
 test("forecast adds remaining weekly resets before it can run out", () => {
@@ -137,13 +138,14 @@ test("Redis calculates fractional usage from the latest retained baseline and va
   const client = new FakeRedisClient({ nowMs: NOW });
   const store = await connectRedisStore({ client, keyPrefix: "aimgr:pace-math" });
   const cases = [
-    { label: "baseline", samples: [reading(25.01, 0), reading(24.5, 10), reading(24, 10.125), reading(2, 10.375), reading(-1, 90)], used: 0.00375, hours: 24 },
-    { label: "reset", samples: [reading(8, 80), reading(6, 85, RESET + HOUR), reading(4, 90, RESET), reading(2, 12.25, RESET + HOUR + 1)], used: 0.2225, hours: 8 },
-    { label: "falling", samples: [reading(5, 50), reading(1, 40)], used: 0, hours: 5 },
-    { label: "earlier-reset", samples: [reading(5, 10), reading(1, 20, RESET - HOUR - 1)], pace: null },
-    { label: "missing-reset", samples: [reading(5, 10, null), reading(1, 20)], pace: null },
-    { label: "string-reset", samples: [reading(5, 10, String(RESET)), reading(1, 20)], pace: null },
-    { label: "future", samples: [reading(5, 10), reading(-1, 20)], pace: null },
+    // Readings older than the hour count only as the baseline for the first rise inside it.
+    { label: "baseline", samples: [reading(25.01, 0), reading(3, 5), reading(1.5, 10), reading(1, 10.125), reading(0.5, 10.375), reading(-1, 90)], used: 0.00375, hours: 1.5 },
+    { label: "reset", samples: [reading(1.2, 80), reading(1, 85, RESET + HOUR), reading(0.6, 90, RESET), reading(0.2, 12.25, RESET + HOUR + 1)], used: 0.2225, hours: 1.2 },
+    { label: "falling", samples: [reading(1.25, 50), reading(0.25, 40)], used: 0, hours: 1.25 },
+    { label: "earlier-reset", samples: [reading(1.25, 10), reading(0.25, 20, RESET - HOUR - 1)], pace: null },
+    { label: "missing-reset", samples: [reading(1.25, 10, null), reading(0.25, 20)], pace: null },
+    { label: "string-reset", samples: [reading(1.25, 10, String(RESET)), reading(0.25, 20)], pace: null },
+    { label: "future", samples: [reading(1.25, 10), reading(-1, 20)], pace: null },
   ];
   for (const item of cases) {
     const key = store.keys.poolUsage({ pool: "claude", label: item.label });

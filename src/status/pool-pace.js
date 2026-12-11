@@ -2,6 +2,10 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const SAMPLE_SPACING_MS = 10 * 60_000;
 const HISTORY_MS = DAY_MS + HOUR_MS;
+// Pace is a one-hour moving average (Amir, Dec 10 2026: "a 1-hour moving average, showing me weeks a day"),
+// so a change in how hard the seats work shows within the hour. Readings are still kept for a day.
+export const PACE_WINDOW_MS = HOUR_MS;
+const MIN_PACE_HOURS = 0.5;
 
 // A single Redis command checks the latest reading, appends, and trims so
 // status running on two machines cannot overwrite or duplicate a reading.
@@ -13,7 +17,7 @@ local sample = cjson.decode(ARGV[1])
 local cutoff = tonumber(ARGV[2])
 local spacing = tonumber(ARGV[3])
 local windowStart = tonumber(ARGV[4])
-local now = windowStart + ${DAY_MS}
+local now = windowStart + ${PACE_WINDOW_MS}
 local recent = {}
 for _, entry in ipairs(history) do
   if entry.observedAtMs >= cutoff then table.insert(recent, entry) end
@@ -65,12 +69,12 @@ export function computePoolPace(pool, perAccount, nowMs) {
     used += accountUsed;
     if (startMs !== undefined) {
       earliestStart = Math.min(earliestStart, startMs);
-      perDay += accountUsed / Math.max(2, (nowMs - startMs) / HOUR_MS) * 24;
+      perDay += accountUsed / Math.max(MIN_PACE_HOURS, (nowMs - startMs) / HOUR_MS) * 24;
     }
   }
 
-  const hours = Math.min(24, (nowMs - earliestStart) / HOUR_MS);
-  if (hours < 2) return null;
+  const hours = (nowMs - earliestStart) / HOUR_MS;
+  if (hours < MIN_PACE_HOURS) return null;
   return { used, hours, perDay, lastsUntilMs: projectLastsUntil(allowanceRows, pool.left, perDay, nowMs) };
 }
 
@@ -106,7 +110,7 @@ export async function recordStatusPoolPace(store, pools, nowMs) {
       const [usedPercent, startMs] = await store.client.eval(RECORD_WEEKLY_USAGE, {
         // Old Team samples measured its first (5-hour) window, not the week.
         keys: [store.keys.poolUsage({ pool: name === "codex" && plan === "team" ? "codex-team-week" : name, label })],
-        arguments: [JSON.stringify(sample), String(nowMs - HISTORY_MS), String(SAMPLE_SPACING_MS), String(nowMs - DAY_MS)],
+        arguments: [JSON.stringify(sample), String(nowMs - HISTORY_MS), String(SAMPLE_SPACING_MS), String(nowMs - PACE_WINDOW_MS)],
       });
       return [label, [Number(usedPercent), startMs]];
     }));

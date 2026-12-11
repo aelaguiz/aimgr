@@ -1,5 +1,6 @@
 // Keep at most one prior weekly reading per ten minutes, within the last day
 // of this enrollment's current plan and reset window. Only the rate is shared.
+// The rate is a one-hour moving average, like the Claude and Codex pools' (pool-pace.js).
 // Google's weekly allowance for an account in use can tick back up between
 // readings (75.3% to 75.8% left on Dec 2), so a rise is part of the net rate;
 // only a plan change or a new reset time starts a new measurement.
@@ -7,6 +8,8 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const SPACING = HOUR / 6;
 const MAX_SAMPLES = DAY / SPACING;
+const PACE_WINDOW = HOUR;
+const MIN_PACE_HOURS = 0.5;
 
 export function weeklyWindow(observation) {
   return observation?.buckets?.find(b => b.id === "gemini-weekly");
@@ -14,7 +17,7 @@ export function weeklyWindow(observation) {
 
 export function parseWeeklyPace(pace, observedAtMs) {
   if (!pace || !Number.isFinite(pace.fractionPerDay) || pace.fractionPerDay < 0 || pace.fractionPerDay > 12
-      || !Number.isFinite(pace.hours) || pace.hours < 2 || pace.hours > 24
+      || !Number.isFinite(pace.hours) || pace.hours < MIN_PACE_HOURS || pace.hours > (PACE_WINDOW + SPACING) / HOUR
       || !Number.isSafeInteger(pace.observedAtMs) || pace.observedAtMs <= 0 || pace.observedAtMs > observedAtMs) return null;
   return { fractionPerDay: pace.fractionPerDay, hours: pace.hours, observedAtMs: pace.observedAtMs };
 }
@@ -53,10 +56,12 @@ export function parseWeeklySamples(samples, observation) {
 }
 
 export function measuredWeeklyPace(samples, observation) {
-  if (!samples.length) return null;
-  const [start, left] = samples[0];
+  // The oldest reading no more than one window (plus one reading's spacing) back starts the measurement.
+  const first = samples.find(([at]) => at >= observation.observedAtMs - PACE_WINDOW - SPACING);
+  if (!first) return null;
+  const [start, left] = first;
   const hours = (observation.observedAtMs - start) / HOUR;
-  if (hours < 2) return null;
+  if (hours < MIN_PACE_HOURS) return null;
   return { fractionPerDay: Math.max(0, left - weeklyWindow(observation).remainingFraction) * (24 / hours),
     hours, observedAtMs: observation.observedAtMs };
 }

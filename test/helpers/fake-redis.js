@@ -1,3 +1,4 @@
+import { PACE_WINDOW_MS } from "../../src/status/pool-pace.js";
 export class FakeRedisClient {
   constructor({ nowMs = 0 } = {}) {
     this.values = new Map();
@@ -75,7 +76,7 @@ export class FakeRedisClient {
       const cutoff = Number(args[1]);
       const spacing = Number(args[2]);
       const windowStart = Number(args[3]);
-      const now = windowStart + 24 * 3_600_000;
+      const now = windowStart + PACE_WINDOW_MS;
       const history = JSON.parse(this.values.get(key) ?? "[]");
       const recent = history.filter((entry) => entry.observedAtMs >= cutoff);
       const newest = recent.at(-1);

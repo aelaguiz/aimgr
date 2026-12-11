@@ -22,20 +22,22 @@ function enrollment(t) {
   return home;
 }
 
-test("account pace survives a retry, matures after two hours, and does not cross resets or plan changes", t => {
+test("account pace survives a retry, matures after half an hour, and does not cross resets or plan changes", t => {
   const home = enrollment(t);
   const put = reading => { writeAgyUsageCache(home, reading); return readAgyObservation(home); };
   assert.equal(put(observation(0, .75)).weeklyPace, undefined);
-  assert.equal(put(observation(1, .7)).weeklyPace, undefined);
-  const measured = put(observation(2, .625));
-  assert.deepEqual(measured.weeklyPace, { fractionPerDay: 1.5, hours: 2, observedAtMs: START + 2 * HOUR });
-  writeAgyUsageCache(home, measured, START + 3 * HOUR);
+  assert.equal(put(observation(.25, .74)).weeklyPace, undefined);
+  const measured = put(observation(1, .625));
+  assert.deepEqual(measured.weeklyPace, { fractionPerDay: 3, hours: 1, observedAtMs: START + HOUR });
+  writeAgyUsageCache(home, measured, START + 2 * HOUR);
   assert.deepEqual(readAgyObservation(home), measured);
   assert.ok(!("weeklySamples" in measured));
-  assert.equal(put(observation(3, .9)).weeklyPace.fractionPerDay, 0);
-  assert.equal(put(observation(5, .9)).weeklyPace.fractionPerDay, 0);
-  assert.equal(put(observation(6, .8, "Starter")).weeklyPace, undefined);
-  assert.equal(put(observation(9, .7, "Starter", RESET + 24 * HOUR)).weeklyPace, undefined);
+  assert.equal(put(observation(1.5, .9)).weeklyPace.fractionPerDay, 0);
+  assert.equal(put(observation(2, .9)).weeklyPace.fractionPerDay, 0);
+  assert.equal(put(observation(2.5, .8, "Starter")).weeklyPace, undefined);
+  assert.equal(put(observation(3, .7, "Starter", RESET + 24 * HOUR)).weeklyPace, undefined);
+  // Readings more than an hour old don't start a measurement.
+  assert.equal(put(observation(5, .6, "Starter", RESET + 24 * HOUR)).weeklyPace, undefined);
   clearAgyObservation(home);
   assert.equal(readAgyObservation(home), null);
 });
@@ -44,10 +46,10 @@ test("a small rise in the weekly allowance between readings keeps the measuremen
   const home = enrollment(t);
   const put = reading => { writeAgyUsageCache(home, reading); return readAgyObservation(home); };
   // iPhone SE 2, Dec 2: 76.06%, 75.44%, then 75.84% left as Google gave a little back, then down again.
-  for (const [at, left] of [[0, .7606], [.5, .7544], [1, .7584], [1.5, .7534], [2, .7480], [2.5, .7431]]) put(observation(at, left));
+  for (const [at, left] of [[0, .7606], [.25, .7544], [.5, .7584], [.75, .7534], [1, .7480], [1.25, .7431]]) put(observation(at, left));
   const pace = readAgyObservation(home).weeklyPace;
-  assert.equal(pace.hours, 2.5);
-  assert.ok(Math.abs(pace.fractionPerDay - (.7606 - .7431) * 24 / 2.5) < 1e-9);
+  assert.equal(pace.hours, 1);
+  assert.ok(Math.abs(pace.fractionPerDay - (.7544 - .7431) * 24) < 1e-9);
 });
 
 test("only a bounded day of weekly percentages is retained and only normalized pace leaves the host", t => {
@@ -58,16 +60,18 @@ test("only a bounded day of weekly percentages is retained and only normalized p
   assert.ok(cache.weeklySamples[0][0] >= cache.observedAtMs - 24 * HOUR);
   for (const sample of cache.weeklySamples) assert.equal(sample.length, 2);
   const row = readAgyObservation(home);
-  assert.ok(row.weeklyPace.hours <= 24 && row.weeklyPace.hours > 23);
+  assert.ok(row.weeklyPace.hours <= 7 / 6 && row.weeklyPace.hours >= 1);
   assert.equal(parseAgyObservation({ ...row, weeklySamples: ["private"] }).weeklySamples, undefined);
-  assert.equal(parseAgyObservation({ ...row, weeklyPace: { ...row.weeklyPace, hours: 1 } }).weeklyPace, undefined);
+  assert.equal(parseAgyObservation({ ...row, weeklyPace: { ...row.weeklyPace, hours: .25 } }).weeklyPace, undefined);
+  // A rate measured over a longer window (an older aimgr) is not shown as the hour's.
+  assert.equal(parseAgyObservation({ ...row, weeklyPace: { ...row.weeklyPace, hours: 2 } }).weeklyPace, undefined);
   writeAgyUsageCache(home, observation(80, .6));
   assert.equal(readAgyObservation(home).weeklyPace, undefined);
 });
 
 test("a second machine can supply fresh pace for the same plan and window without replacing newer quota", () => {
   const source = observation(2, .9);
-  source.weeklyPace = { fractionPerDay: .2, hours: 2, observedAtMs: source.observedAtMs };
+  source.weeklyPace = { fractionPerDay: .2, hours: 1, observedAtMs: source.observedAtMs };
   const newest = observation(2.05, .85);
   const machine = (name, obs) => ({ name, view: { accounts: [], agy: { runtime: "supported", localState: "available",
     connections: [{ label: "work", status: "ready", observation: obs }] } } });
