@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { measuredWeeklyPace, parseWeeklyPace, parseWeeklySamples, weeklyHistory } from "./agy-pace.js";
+import { PACE_WINDOWS, measuredWeeklyPace, parseWeeklyPace, parseWeeklySamples, weeklyHistory } from "./agy-pace.js";
 
 const plans = new Map([
   ["starter", "Starter"], ["free", "Free"], ["plus", "Plus"], ["pro", "Pro"], ["ultra", "Ultra"],
@@ -36,10 +36,12 @@ export function parseAgyObservation(value) {
   if (new Set(buckets.map(({ id }) => id)).size !== buckets.length || (!plan && buckets.length === 0)) return null;
   const planObservedAtMs = value.planObservedAtMs;
   const weekly = buckets.find(b => b.id === "gemini-weekly");
-  const weeklyPace = plan && !weekly?.disabled && Number.isFinite(weekly?.remainingFraction) && weekly.resetAtMs > value.observedAtMs
-    ? parseWeeklyPace(value.weeklyPace, value.observedAtMs) : null;
+  const paceable = plan && !weekly?.disabled && Number.isFinite(weekly?.remainingFraction) && weekly.resetAtMs > value.observedAtMs;
+  const weeklyPace = paceable ? parseWeeklyPace(value.weeklyPace, value.observedAtMs, PACE_WINDOWS.hour) : null;
+  const weeklyPace24h = paceable ? parseWeeklyPace(value.weeklyPace24h, value.observedAtMs, PACE_WINDOWS.day) : null;
   return { observedAtMs: value.observedAtMs, ...(plan ? { plan } : {}), buckets,
     ...(weeklyPace ? { weeklyPace } : {}),
+    ...(weeklyPace24h ? { weeklyPace24h } : {}),
     ...(plan && isTimestamp(planObservedAtMs) && planObservedAtMs < value.observedAtMs ? { planObservedAtMs } : {}),
   };
 }
@@ -85,10 +87,12 @@ export function readAgyUsageCache(accountHome) {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600 || stat.size > 16 * 1024) return null;
     const value = JSON.parse(fs.readFileSync(fd, "utf8"));
-    const observation = parseAgyObservation({ ...value, weeklyPace: undefined });
+    const observation = parseAgyObservation({ ...value, weeklyPace: undefined, weeklyPace24h: undefined });
     const weeklySamples = parseWeeklySamples(value.weeklySamples, observation);
-    const pace = measuredWeeklyPace(weeklySamples, observation);
+    const pace = measuredWeeklyPace(weeklySamples, observation, PACE_WINDOWS.hour);
     if (pace) observation.weeklyPace = pace;
+    const pace24h = measuredWeeklyPace(weeklySamples, observation, PACE_WINDOWS.day);
+    if (pace24h) observation.weeklyPace24h = pace24h;
     return {
       observation, weeklySamples,
       lastAttemptAtMs: isTimestamp(value?.lastAttemptAtMs) ? value.lastAttemptAtMs : observation?.observedAtMs,
@@ -112,6 +116,7 @@ export function writeAgyUsageCache(accountHome, observation, lastAttemptAtMs = o
   const weeklySamples = safe ? weeklyHistory(readAgyUsageCache(accountHome), safe) : [];
   const record = { ...safe, lastAttemptAtMs, ...(weeklySamples.length ? { weeklySamples } : {}) };
   delete record.weeklyPace; // Derived from private samples on read.
+  delete record.weeklyPace24h;
   const destination = cachePath(accountHome);
   const directory = fs.mkdtempSync(path.join(path.dirname(destination), ".status-"));
   try {

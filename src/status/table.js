@@ -263,7 +263,7 @@ export function formatClaudeExtraUsageLines(accounts) {
 export function buildStatusPool(entries, accountRows, now, { unit, weightNote, counts, fable = null, resetCredits = null }) {
   const { unknownPlans, ...summary } = summarizePoolCapacity(entries, now);
   return {
-    pool: { unit, readings: "this machine", ...summary, counts, fable, resetCredits, pace: null, accountRows },
+    pool: { unit, readings: "this machine", ...summary, counts, fable, resetCredits, pace: null, pace24h: null, accountRows },
     poolOptions: { weightNote, unknownPlans, now },
   };
 }
@@ -293,6 +293,9 @@ export function formatPoolCapacityLines(summary, {
     const forecast = lastsUntilMs === null ? "lasts the week"
       : `runs out in ${formatStatusDeltaMsCell(lastsUntilMs - now)}`;
     lines.push(`Pace: ${units(perDay)} a day over the last ${Number(hours.toFixed(1))}h; at this pace it ${forecast}`);
+  }
+  if (summary.pace24h) {
+    lines.push(`24-hour pace: ${units(summary.pace24h.perDay)} a day over the last ${Number(summary.pace24h.hours.toFixed(1))}h`);
   }
   if (summary.stale > 0) {
     lines.push(`Readings: ${summary.stale} of ${summary.measured} are over an hour old (oldest ${formatStatusDeltaMsCell(summary.oldestAgeMs)}), so the pool is at least this used; aim cluster status reads every machine.`);

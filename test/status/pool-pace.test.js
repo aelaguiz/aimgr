@@ -159,6 +159,10 @@ test("Redis calculates fractional usage from the latest retained baseline and va
       assert.equal(pool.pace.hours, item.hours, item.label);
     }
     if (item.label === "baseline") {
+      // The trailing day counts every rise since 3 hours ago, at least two hours and at most a day.
+      assert.equal(pool.pace24h.used, 0.05375);
+      assert.equal(pool.pace24h.hours, 3);
+      assert.equal(pool.pace24h.perDay, 0.05375 / 3 * 24);
       assert.deepEqual(JSON.parse(await client.get(key)), item.samples.slice(1));
     }
   }

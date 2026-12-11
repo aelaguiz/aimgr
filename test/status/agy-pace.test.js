@@ -61,6 +61,9 @@ test("only a bounded day of weekly percentages is retained and only normalized p
   for (const sample of cache.weeklySamples) assert.equal(sample.length, 2);
   const row = readAgyObservation(home);
   assert.ok(row.weeklyPace.hours <= 7 / 6 && row.weeklyPace.hours >= 1);
+  // Beside the hour's rate, the trailing day's, measured over the day of retained readings.
+  assert.ok(row.weeklyPace24h.hours <= 24 && row.weeklyPace24h.hours > 23);
+  assert.ok(Math.abs(row.weeklyPace24h.fractionPerDay - row.weeklyPace.fractionPerDay) < 1e-6);
   assert.equal(parseAgyObservation({ ...row, weeklySamples: ["private"] }).weeklySamples, undefined);
   assert.equal(parseAgyObservation({ ...row, weeklyPace: { ...row.weeklyPace, hours: .25 } }).weeklyPace, undefined);
   // A rate measured over a longer window (an older aimgr) is not shown as the hour's.

@@ -6,6 +6,9 @@ const HISTORY_MS = DAY_MS + HOUR_MS;
 // so a change in how hard the seats work shows within the hour. Readings are still kept for a day.
 export const PACE_WINDOW_MS = HOUR_MS;
 const MIN_PACE_HOURS = 0.5;
+// Beside it, the trailing day's rate, as the pace was before Dec 10 (at least two hours, at most a day).
+export const DAY_PACE_WINDOW_MS = DAY_MS;
+const MIN_DAY_PACE_HOURS = 2;
 
 // A single Redis command checks the latest reading, appends, and trims so
 // status running on two machines cannot overwrite or duplicate a reading.
@@ -18,6 +21,7 @@ local cutoff = tonumber(ARGV[2])
 local spacing = tonumber(ARGV[3])
 local windowStart = tonumber(ARGV[4])
 local now = windowStart + ${PACE_WINDOW_MS}
+local dayFrom = tonumber(ARGV[5] or windowStart)
 local recent = {}
 for _, entry in ipairs(history) do
   if entry.observedAtMs >= cutoff then table.insert(recent, entry) end
@@ -37,28 +41,33 @@ if changed then
     redis.call('SET', KEYS[1], cjson.encode(recent), 'PX', ttl)
   end
 end
-local used = 0
-local start = nil
-local previous = nil
-for _, entry in ipairs(recent) do
-  if entry.observedAtMs > now then break end
-  if entry.observedAtMs >= windowStart and previous
-    and type(previous.weekResetAt) == 'number' and type(entry.weekResetAt) == 'number' then
-    local shift = entry.weekResetAt - previous.weekResetAt
-    if shift >= -${HOUR_MS} then
-      local rise = shift > ${HOUR_MS} and entry.weekUsedPercent
-        or math.max(0, entry.weekUsedPercent - previous.weekUsedPercent)
-      used = used + rise
-      if not start or previous.observedAtMs < start then start = previous.observedAtMs end
+local function rises(from)
+  local used = 0
+  local start = nil
+  local previous = nil
+  for _, entry in ipairs(recent) do
+    if entry.observedAtMs > now then break end
+    if entry.observedAtMs >= from and previous
+      and type(previous.weekResetAt) == 'number' and type(entry.weekResetAt) == 'number' then
+      local shift = entry.weekResetAt - previous.weekResetAt
+      if shift >= -${HOUR_MS} then
+        local rise = shift > ${HOUR_MS} and entry.weekUsedPercent
+          or math.max(0, entry.weekUsedPercent - previous.weekUsedPercent)
+        used = used + rise
+        if not start or previous.observedAtMs < start then start = previous.observedAtMs end
+      end
     end
+    previous = entry
   end
-  previous = entry
+  return used, start or -1
 end
--- Lua number replies truncate to integers. Send the percentage as a decimal string.
-return {string.format('%.17g', used), start}
+local used, start = rises(windowStart)
+local dayUsed, dayStart = rises(dayFrom)
+-- Lua number replies truncate to integers. Send the percentages as decimal strings; -1 means no start.
+return {string.format('%.17g', used), start, string.format('%.17g', dayUsed), dayStart}
 `;
 
-export function computePoolPace(pool, perAccount, nowMs) {
+export function computePoolPace(pool, perAccount, nowMs, { minHours = MIN_PACE_HOURS, maxHours = Infinity } = {}) {
   const allowanceRows = pool.accountRows.filter((row) => row.countsTowardPool !== false);
   let used = 0;
   let perDay = 0;
@@ -69,12 +78,12 @@ export function computePoolPace(pool, perAccount, nowMs) {
     used += accountUsed;
     if (startMs !== undefined) {
       earliestStart = Math.min(earliestStart, startMs);
-      perDay += accountUsed / Math.max(MIN_PACE_HOURS, (nowMs - startMs) / HOUR_MS) * 24;
+      perDay += accountUsed / Math.max(minHours, Math.min(maxHours, (nowMs - startMs) / HOUR_MS)) * 24;
     }
   }
 
-  const hours = (nowMs - earliestStart) / HOUR_MS;
-  if (hours < MIN_PACE_HOURS) return null;
+  const hours = Math.min(maxHours, (nowMs - earliestStart) / HOUR_MS);
+  if (hours < minHours) return null;
   return { used, hours, perDay, lastsUntilMs: projectLastsUntil(allowanceRows, pool.left, perDay, nowMs) };
 }
 
@@ -107,14 +116,22 @@ export async function recordStatusPoolPace(store, pools, nowMs) {
       const sample = observedAtMs !== null && weekUsedPercent !== null
         ? { observedAtMs, weekUsedPercent, weekResetAt }
         : null;
-      const [usedPercent, startMs] = await store.client.eval(RECORD_WEEKLY_USAGE, {
+      const [usedPercent, startMs, dayUsedPercent, dayStartMs] = await store.client.eval(RECORD_WEEKLY_USAGE, {
         // Old Team samples measured its first (5-hour) window, not the week.
         keys: [store.keys.poolUsage({ pool: name === "codex" && plan === "team" ? "codex-team-week" : name, label })],
-        arguments: [JSON.stringify(sample), String(nowMs - HISTORY_MS), String(SAMPLE_SPACING_MS), String(nowMs - PACE_WINDOW_MS)],
+        arguments: [JSON.stringify(sample), String(nowMs - HISTORY_MS), String(SAMPLE_SPACING_MS), String(nowMs - PACE_WINDOW_MS),
+          String(nowMs - DAY_PACE_WINDOW_MS)],
       });
-      return [label, [Number(usedPercent), startMs]];
+      const begun = (ms) => (ms === undefined || ms === null || Number(ms) < 0 ? undefined : Number(ms));
+      return [label, [Number(usedPercent), begun(startMs)], [Number(dayUsedPercent ?? 0), begun(dayStartMs)]];
     }));
-    return [pool, computePoolPace(pool, new Map(perAccount), nowMs)];
+    const hour = new Map(perAccount.map(([label, reading]) => [label, reading]));
+    const day = new Map(perAccount.map(([label, , reading]) => [label, reading]));
+    return [pool, computePoolPace(pool, hour, nowMs),
+      computePoolPace(pool, day, nowMs, { minHours: MIN_DAY_PACE_HOURS, maxHours: DAY_PACE_WINDOW_MS / HOUR_MS })];
   }));
-  for (const [pool, pace] of results) pool.pace = pace;
+  for (const [pool, pace, pace24h] of results) {
+    pool.pace = pace; // the last hour's rate, which the forecast uses
+    pool.pace24h = pace24h;
+  }
 }

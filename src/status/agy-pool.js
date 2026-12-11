@@ -35,6 +35,7 @@ export function agyPoolRow(observation) {
     sessionResetAt: Number.isFinite(session?.resetAtMs) ? session.resetAtMs : null,
     observedAtMs: Number.isFinite(observation?.observedAtMs) ? observation.observedAtMs : null,
     weeklyPace: observation?.weeklyPace ?? null,
+    weeklyPace24h: observation?.weeklyPace24h ?? null,
   };
 }
 
@@ -52,16 +53,19 @@ export function summarizeAgyPool(accountRows, nowMs) {
     observedAtMs: row.observedAtMs,
   })), nowMs);
   const measured = rows.filter((row) => row.weight !== null && Number.isFinite(row.weekUsedPercent));
-  const paced = measured.filter(({ weeklyPace: pace }) => Number.isFinite(pace?.fractionPerDay)
-    && Number.isFinite(pace?.hours) && nowMs - pace.observedAtMs >= -PACE_FUTURE_SKEW_MS && nowMs - pace.observedAtMs < HOUR_MS);
-  const perDay = paced.reduce((total, row) => total + row.weight * row.weeklyPace.fractionPerDay, 0);
-  const pace = paced.length ? {
-    used: paced.reduce((total, { weight, weeklyPace }) => total + weight * weeklyPace.fractionPerDay * weeklyPace.hours / 24, 0),
-    hours: Math.max(...paced.map((row) => row.weeklyPace.hours)),
-    perDay,
-    lastsUntilMs: projectLastsUntil(measured, summary.left, perDay, nowMs),
-  } : null;
-  return { unit: "Ultra weeks", ...summary, unknownPlans, pace };
+  const poolPace = (field) => {
+    const paced = measured.filter(({ [field]: pace }) => Number.isFinite(pace?.fractionPerDay)
+      && Number.isFinite(pace?.hours) && nowMs - pace.observedAtMs >= -PACE_FUTURE_SKEW_MS && nowMs - pace.observedAtMs < HOUR_MS);
+    const perDay = paced.reduce((total, row) => total + row.weight * row[field].fractionPerDay, 0);
+    return paced.length ? {
+      used: paced.reduce((total, row) => total + row.weight * row[field].fractionPerDay * row[field].hours / 24, 0),
+      hours: Math.max(...paced.map((row) => row[field].hours)),
+      perDay,
+      lastsUntilMs: projectLastsUntil(measured, summary.left, perDay, nowMs),
+    } : null;
+  };
+  // pace is the last hour's rate, which the forecast uses; pace24h is the trailing day's.
+  return { unit: "Ultra weeks", ...summary, unknownPlans, pace: poolPace("weeklyPace"), pace24h: poolPace("weeklyPace24h") };
 }
 
 export function withAgyPoolSummary(accountRows, nowMs) {

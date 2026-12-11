@@ -92,22 +92,25 @@ export class FakeRedisClient {
         this.values.set(key, JSON.stringify(recent));
         this.expirations.set(key, this.nowMs + Math.max(1, recent.at(-1).observedAtMs - cutoff));
       }
-      let used = 0;
-      let start;
-      let previous;
-      for (const entry of recent) {
-        if (entry.observedAtMs > now) break;
-        if (entry.observedAtMs >= windowStart && previous
-          && Number.isFinite(previous.weekResetAt) && Number.isFinite(entry.weekResetAt)) {
-          const shift = entry.weekResetAt - previous.weekResetAt;
-          if (shift >= -3_600_000) {
-            used += shift > 3_600_000 ? entry.weekUsedPercent : Math.max(0, entry.weekUsedPercent - previous.weekUsedPercent);
-            start = Math.min(start ?? previous.observedAtMs, previous.observedAtMs);
+      const rises = (from) => {
+        let used = 0;
+        let start;
+        let previous;
+        for (const entry of recent) {
+          if (entry.observedAtMs > now) break;
+          if (entry.observedAtMs >= from && previous
+            && Number.isFinite(previous.weekResetAt) && Number.isFinite(entry.weekResetAt)) {
+            const shift = entry.weekResetAt - previous.weekResetAt;
+            if (shift >= -3_600_000) {
+              used += shift > 3_600_000 ? entry.weekUsedPercent : Math.max(0, entry.weekUsedPercent - previous.weekUsedPercent);
+              start = Math.min(start ?? previous.observedAtMs, previous.observedAtMs);
+            }
           }
+          previous = entry;
         }
-        previous = entry;
-      }
-      return start === undefined ? [String(used)] : [String(used), start];
+        return [String(used), start ?? -1];
+      };
+      return [...rises(windowStart), ...rises(args[4] === undefined ? windowStart : Number(args[4]))];
     }
     if (script.includes("AIMGR_OTHER_PROVIDER_RECORDS_V1")) {
       const result = [];

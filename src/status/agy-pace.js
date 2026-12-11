@@ -8,16 +8,19 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const SPACING = HOUR / 6;
 const MAX_SAMPLES = DAY / SPACING;
-const PACE_WINDOW = HOUR;
-const MIN_PACE_HOURS = 0.5;
+// Two rates: the last hour's (shown as the pace and used for the forecast) and the trailing day's.
+export const PACE_WINDOWS = {
+  hour: { window: HOUR, minHours: 0.5 },
+  day: { window: DAY, minHours: 2 },
+};
 
 export function weeklyWindow(observation) {
   return observation?.buckets?.find(b => b.id === "gemini-weekly");
 }
 
-export function parseWeeklyPace(pace, observedAtMs) {
+export function parseWeeklyPace(pace, observedAtMs, { window, minHours } = PACE_WINDOWS.hour) {
   if (!pace || !Number.isFinite(pace.fractionPerDay) || pace.fractionPerDay < 0 || pace.fractionPerDay > 12
-      || !Number.isFinite(pace.hours) || pace.hours < MIN_PACE_HOURS || pace.hours > (PACE_WINDOW + SPACING) / HOUR
+      || !Number.isFinite(pace.hours) || pace.hours < minHours || pace.hours > Math.min(24, (window + SPACING) / HOUR)
       || !Number.isSafeInteger(pace.observedAtMs) || pace.observedAtMs <= 0 || pace.observedAtMs > observedAtMs) return null;
   return { fractionPerDay: pace.fractionPerDay, hours: pace.hours, observedAtMs: pace.observedAtMs };
 }
@@ -55,13 +58,13 @@ export function parseWeeklySamples(samples, observation) {
   return samples;
 }
 
-export function measuredWeeklyPace(samples, observation) {
+export function measuredWeeklyPace(samples, observation, { window, minHours } = PACE_WINDOWS.hour) {
   // The oldest reading no more than one window (plus one reading's spacing) back starts the measurement.
-  const first = samples.find(([at]) => at >= observation.observedAtMs - PACE_WINDOW - SPACING);
+  const first = samples.find(([at]) => at >= observation.observedAtMs - window - SPACING);
   if (!first) return null;
   const [start, left] = first;
   const hours = (observation.observedAtMs - start) / HOUR;
-  if (hours < MIN_PACE_HOURS) return null;
+  if (hours < minHours) return null;
   return { fractionPerDay: Math.max(0, left - weeklyWindow(observation).remainingFraction) * (24 / hours),
     hours, observedAtMs: observation.observedAtMs };
 }

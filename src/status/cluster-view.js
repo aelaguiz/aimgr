@@ -364,11 +364,10 @@ function agyRows(machines) {
         && !weekly.disabled && Number.isFinite(weekly.remainingFraction)
         && observation.observedAtMs - r.weeklyPace.observedAtMs < AGY_STATUS_STALE_MS);
       const freshest = compatible.sort((a, b) => b.weeklyPace.observedAtMs - a.weeklyPace.observedAtMs)[0];
-      if (freshest) observation = { ...observation, weeklyPace: freshest.weeklyPace };
-      else if (observation.weeklyPace) {
-        const { weeklyPace, ...quota } = observation;
-        observation = quota;
-      }
+      const { weeklyPace, weeklyPace24h, ...quota } = observation;
+      observation = freshest
+        ? { ...quota, weeklyPace: freshest.weeklyPace, ...(freshest.weeklyPace24h ? { weeklyPace24h: freshest.weeklyPace24h } : {}) }
+        : quota;
     }
     return { label, byMachine, observation };
   });
