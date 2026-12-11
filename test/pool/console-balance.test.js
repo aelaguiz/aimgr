@@ -180,7 +180,8 @@ test("Gemini balance reads all enrolled projects in one BrowserOS run and shares
       return {
         async evaluateInPage(fn) {
           assert.equal(fn.toString(), "() => document.body.innerText");
-          return reads++ ? text : "Loading";
+          // BrowserOS neo wraps the page result as { value }.
+          return { value: reads++ ? text : "Monthly spend cap" };
         },
         async close() { closed.push(url); },
       };

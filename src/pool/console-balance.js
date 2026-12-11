@@ -164,6 +164,8 @@ export async function readAnthropicConsoleBalance(store, {
 const GEMINI_READ_ERROR = "AI Studio did not return Gemini spend and billing tier; check the enrolled Google account in BrowserOS neo.";
 const DOLLAR_AMOUNT = "\\$([\\d,]+(?:\\.\\d{1,2})?)";
 const dollars = value => Number(value.replaceAll(",", ""));
+const BILLING_READY = /eligible GCP credits[\s\S]*Billing Account Tier Cap/;
+const SPEND_READY = /Monthly spend cap(?:Experimental)?\s+Set spend cap\s+\$\d/;
 
 export function parseGeminiBilling(text) {
   const credits = new RegExp(DOLLAR_AMOUNT + "\\s+eligible GCP credits").exec(text);
@@ -214,17 +216,18 @@ export async function refreshGeminiConsoleBalance(store, {
     throw new Error("Gemini console balance requires enrolled projects on the same billing account.");
   }
   const urls = [
-    [studioUrl("billing", "billing", billingAccount, googleAccount), "Billing Account Tier Cap"],
-    ...keys.map(({ gemini }) => [studioUrl("spend", "project", gemini.project, gemini.googleAccount), "Monthly spend cap"]),
+    [studioUrl("billing", "billing", billingAccount, googleAccount), BILLING_READY.source],
+    // The spend cap's label renders before its dollar figure, so wait for the figure.
+    ...keys.map(({ gemini }) => [studioUrl("spend", "project", gemini.project, gemini.googleAccount), SPEND_READY.source]),
   ];
-  const code = `const results = []; for (const [url, marker] of ${JSON.stringify(urls)}) {
+  const code = `const results = []; for (const [url, ready] of ${JSON.stringify(urls)}) {
     const page = await browser.open(url);
     try {
       const deadline = Date.now() + 20000;
       let text;
       do {
-        text = await page.evaluateInPage(() => document.body.innerText);
-        if (text.includes(marker)) break;
+        text = (await page.evaluateInPage(() => document.body.innerText)).value;
+        if (new RegExp(ready).test(text)) break;
         await new Promise(resolve => setTimeout(resolve, 200));
       } while (Date.now() < deadline);
       results.push(text);
