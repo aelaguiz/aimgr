@@ -12,7 +12,8 @@ export const API_ADMIN_LABEL = "default";
 
 const KEY_PATTERNS = new Map([
   [ANTHROPIC_API_PROVIDER, /^sk-ant-(?!admin)[A-Za-z0-9_-]{4,}$/],
-  [GEMINI_API_PROVIDER, /^[A-Za-z0-9_-]{5,}$/],
+  // Google issues both AIza... keys and newer AQ.-prefixed keys, which contain dots.
+  [GEMINI_API_PROVIDER, /^[A-Za-z0-9._-]{5,}$/],
   [OPENAI_API_PROVIDER, /^sk-(?!ant-|admin-)[A-Za-z0-9_-]{4,}$/],
   [ANTHROPIC_ADMIN_PROVIDER, /^sk-ant-admin[A-Za-z0-9_-]{4,}$/],
   [OPENAI_ADMIN_PROVIDER, /^sk-admin-[A-Za-z0-9_-]{4,}$/],

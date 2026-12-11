@@ -293,7 +293,8 @@ test("Gemini keys validate against Google once, enroll one per project and have 
   await assert.rejects(invoke(["keys", "budget", "gemini_test", "10"]), /no budget/);
   assert.doesNotMatch(await invoke(["keys", "list", "--json"]), new RegExp(key));
   assert.doesNotMatch(await invoke(["redis", "snapshot"]), /gemini_test|synthetic-gemini/);
-  const rotated = key + "-rotated";
+  // Google's newer keys start with AQ. and contain dots.
+  const rotated = "AQ.Ab8-synthetic.rotated_key";
   await invoke(["keys", "rotate", "gemini_test"], rotated);
   assert.equal((await readApiCredentialRecord(store, record)).credential.apiKey, rotated);
   await invoke(["keys", "remove", "gemini_test"]);
