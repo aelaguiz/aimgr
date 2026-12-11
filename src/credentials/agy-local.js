@@ -274,25 +274,6 @@ export function prepareAgyKeyHome(homeDir, label, { profileRef } = {}) {
   return inspectConnection(connection, label);
 }
 
-// A key can have several explicitly started sessions; auto-selection sees
-// whether any of their supervising AIM processes is still alive.
-export function isAgyKeyInUse(accountHome) {
-  const directory = path.dirname(accountHome);
-  if (!lstat(directory)) return false;
-  return fs.readdirSync(directory).some(name => {
-    const match = /^session-(\d+)-[a-zA-Z0-9]+$/.exec(name);
-    if (!match) return false;
-    try { process.kill(Number(match[1]), 0); return true; }
-    catch { return false; }
-  });
-}
-
-export async function withAgyKeySession(accountHome, launch) {
-  const marker = fs.mkdtempSync(path.join(path.dirname(accountHome), `session-${process.pid}-`));
-  try { return await launch(); }
-  finally { fs.rmdirSync(marker); }
-}
-
 // Sessions on one account run side by side without this lock. It serializes the
 // operations that change or read the account's grant: sign-in, sign-out and quota reads.
 async function lockAgyPath(target, busyMessage) {

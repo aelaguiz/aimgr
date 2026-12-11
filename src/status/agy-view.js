@@ -1,6 +1,6 @@
 import { projectGeminiReading } from "../pool/console-balance.js";
 import { GEMINI_API_PROVIDER } from "../core/constants.js";
-import { agyKeyAccountHome, isAgyKeyInUse, isAgyLabel, listAgyConnections, readAgyConnection, validateAgyLabel } from "../credentials/agy-local.js";
+import { agyKeyAccountHome, isAgyLabel, listAgyConnections, readAgyConnection, validateAgyLabel } from "../credentials/agy-local.js";
 import { checkAgyNativeRouteConfiguration } from "../network/agy-native-route.js";
 import { hasAgyRuntime, supportsAgyPlatform } from "../privacy/agy-artifacts.js";
 import { parseAgyObservation, readAgyObservation } from "./agy-observation.js";
@@ -93,10 +93,9 @@ export function includeAgyKeys(status, records, homeDir, label) {
     if (record.provider !== GEMINI_API_PROVIDER || (label !== undefined && record.label !== label)) continue;
     const accountHome = agyKeyAccountHome(homeDir, record.label);
     const reading = projectGeminiReading(record.reading);
-    const availability = geminiKeyAvailability(reading);
     connections.set(record.label, {
       label: record.label, kind: "api-key", provider: GEMINI_API_PROVIDER, status: "ready",
-      availability: availability === "limited" ? availability : isAgyKeyInUse(accountHome) ? "in-use" : "ready",
+      availability: geminiKeyAvailability(reading),
       room: geminiKeyRoom(reading), accountHome, reading,
     });
   }
@@ -115,7 +114,7 @@ export function parseAgyStatusReport(report) {
     const { label, status, availability, route } = connection ?? {};
     if (connection?.kind === "api-key") {
       if (!isAgyLabel(label) || labels.has(label) || connection.provider !== GEMINI_API_PROVIDER
-        || status !== "ready" || !["ready", "limited", "in-use"].includes(availability)) return null;
+        || status !== "ready" || !["ready", "limited"].includes(availability)) return null;
       const reading = projectGeminiReading(connection.reading);
       labels.add(label);
       connections.push({ label, kind: "api-key", provider: GEMINI_API_PROVIDER, status, availability,

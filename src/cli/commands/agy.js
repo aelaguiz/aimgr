@@ -1,7 +1,6 @@
 import {
   assertAgyRouteMatches,
   prepareAgyKeyHome,
-  withAgyKeySession,
   listAgyConnections,
   validateAgyLabel,
   enrollAgyConnection,
@@ -107,7 +106,7 @@ export async function handleAgy(context) {
     if (!keyFor(request.label)) return launch(request);
     const record = await withStore(store => readApiCredentialRecord(store, { provider: GEMINI_API_PROVIDER, label: request.label }));
     if (!record?.credential?.apiKey) throw new Error("Gemini API key is no longer enrolled.");
-    return withAgyKeySession(request.accountHome, () => launch({ ...request, geminiApiKey: record.credential.apiKey }));
+    return launch({ ...request, geminiApiKey: record.credential.apiKey });
   };
   const invocation = { operation, cwd, homeDir, config, env, stdout, stderr };
   if (fresh) {

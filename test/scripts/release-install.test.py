@@ -203,6 +203,14 @@ class ChooserTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '')
 
+    def test_agy_picks_only_a_bundle_for_this_release_privacy_version(self):
+        write_json(self.store / 'agy' / 'approval.json', dict(manifest('agy'), privacyAbi='agy-privacy-v6'))
+        staged_early = self.choose('agy', dict(supported=True, privacyAbi='agy-privacy-v5', runtime=None))
+        self.assertEqual(staged_early.returncode, 0, staged_early.stderr)
+        self.assertEqual(staged_early.stdout, '')
+        matching = self.choose('agy', dict(supported=True, privacyAbi='agy-privacy-v6', runtime=None))
+        self.assertEqual(matching.stdout.strip(), str(self.store / 'agy'))
+
     def test_agy_rejects_a_missing_runtime_report(self):
         result = self.choose('agy', {})
         self.assertNotEqual(result.returncode, 0)

@@ -674,7 +674,8 @@ test("shared Gemini keys join Antigravity status and rotation, with lazy homes a
     launches.push(request.operation);
     assert.equal(request.geminiApiKey, apiKey);
     assert.equal(request.accountHome, accountHome);
-    assert.equal((await status()).availability, "in-use");
+    // A key stays ready while a session runs on it, like a sign-in.
+    assert.equal((await status()).availability, "ready");
     assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath)), { ...settings, modelProvider: "gemini" });
     return { exitCode: 0 };
   };

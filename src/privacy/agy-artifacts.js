@@ -58,11 +58,11 @@ export function inspectAgyRuntime() {
   try {
     const artifact = admitAgyArtifact();
     if (artifact.approvalKind !== "normal-use") {
-      return { supported: true, runtime: null, refusal: "The selected Antigravity runtime is approved for offsite tests only." };
+      return { supported: true, privacyAbi, runtime: null, refusal: "The selected Antigravity runtime is approved for offsite tests only." };
     }
-    return { supported: true, runtime: { artifactSet: artifact.artifactSet, version: artifact.version } };
+    return { supported: true, privacyAbi, runtime: { artifactSet: artifact.artifactSet, version: artifact.version } };
   } catch (error) {
     if (!(error instanceof AgyAdmissionError)) throw error;
-    return { supported: true, runtime: null, refusal: error.message.split("\n", 1)[0] };
+    return { supported: true, privacyAbi, runtime: null, refusal: error.message.split("\n", 1)[0] };
   }
 }
