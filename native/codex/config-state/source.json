@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/openai/codex",
-  "revision": "131c5624e2f3e6f26b062c41594b1a53d8eb1981",
-  "archiveSha256": "c7ef2e74ba4e9d05c153cc013369a7c6a44c2baaff72b80770e2172620a93921",
-  "archivePrefix": "codex-rust-v0.176.0",
-  "version": "0.176.0"
+  "revision": "68bee04c62461278e97c4b88a9b04770aaa8539b",
+  "archiveSha256": "0fb61cd1e953058fb6c5687b30e7f6eec2685a8b8ae4083b2161f29bb4b492d5",
+  "archivePrefix": "codex-rust-v0.177.1",
+  "version": "0.177.1"
 }

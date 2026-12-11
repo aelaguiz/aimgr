@@ -34,7 +34,7 @@ unsafe extern "C" {
 }
 
 type Result<T> = std::result::Result<T, ()>;
-const REVISION: &str = "131c5624e2f3e6f26b062c41594b1a53d8eb1981";
+const REVISION: &str = "68bee04c62461278e97c4b88a9b04770aaa8539b";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
