@@ -1259,10 +1259,16 @@ export async function executeRoutineWorker(context) {
       // Read the thread from its current end, so only turns after the job count.
       const readNewRolloutEvents = openCodexRolloutTail(account.codexHome, result.sessionId);
       // Resume by exact ID with no prompt, so opening the TUI never executes
-      // the scheduled task a second time. Keep it as a child of the pane shell.
+      // the scheduled task a second time. Keep it as a child of the pane shell
+      // and pinned to the initial turn's immutable artifact set so an in-flight
+      // AIM/Codex upgrade mid-routine cannot skew the resume helper revision.
+      const initialArtifactSet = codexInvocation.artifact?.artifactSet ?? codexEnv.AIMGR_CODEX_ARTIFACT_SET;
       await codexInvocation.close();
+      const resumeCodexEnv = initialArtifactSet
+        ? { ...codexEnv, AIMGR_CODEX_ARTIFACT_SET: initialArtifactSet }
+        : codexEnv;
       codexInvocation = await prepareCodexInvocation({ prepared: account.prepared, homeDir: context.homeDir,
-        cwd: routine.cwd, env: codexEnv, args: [...commonArgs, "resume", result.sessionId] });
+        cwd: routine.cwd, env: resumeCodexEnv, args: [...commonArgs, "resume", result.sessionId] });
       try {
         tui = startInteractiveAgent(codexInvocation.command, codexInvocation.args, {
           cwd: codexInvocation.cwd, env: codexInvocation.env,

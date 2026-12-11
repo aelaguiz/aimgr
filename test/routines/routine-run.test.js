@@ -774,13 +774,18 @@ function makeCodexRuntime(home, options = {}) {
   const prepared = codexAccountPaths({ homeDir: home, accountId: "acct-test", environment: CODEX_TEST_ENVIRONMENT });
   const rolloutPath = path.join(prepared.codexHome, "sessions", "2026", "08", "15",
     `rollout-2026-08-15T12-34-00-${sessionId}.jsonl`);
+  const initialArtifactSet = "a".repeat(64);
   const runtime = {
     sessionId, calls, kills, prepared,
     async prepareCodexNativeInvocationImpl(request) {
       assert.equal(request.prepared.codexHome, request.env.CODEX_HOME);
       assert.equal(request.command, undefined, "normal routine selects the admitted artifact independently of PATH");
+      if (request.args.includes("resume")) {
+        assert.equal(request.env.AIMGR_CODEX_ARTIFACT_SET, initialArtifactSet,
+          "interactive resume must pin the initial turn's artifact set against mid-routine upgrades");
+      }
       let closed = false;
-      return { ...request, command: "codex", environmentFd: 3, closeEnvironment() {}, async close() { closed = true; },
+      return { ...request, command: "codex", artifact: { artifactSet: initialArtifactSet }, environmentFd: 3, closeEnvironment() {}, async close() { closed = true; },
         get closed() { return closed; } };
     },
     get submitted() { return submitted; },
