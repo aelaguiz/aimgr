@@ -498,3 +498,9 @@ launcher refused the separate Clearcut upload. The same filter and sharing
 check apply to key-mode launches. First-run setup clears the sharing checkbox
 and verifies the saved setting. This is not a claim that Google cannot
 associate key-mode requests with the key owner's identity.
+
+The AI Studio balance reader binds each billing account's MCP session to the
+BrowserOS neo profile configured on its Gemini keys before opening AI Studio.
+It uses the Google login configured for that profile in the page URLs. An
+account with no configured profile is skipped, and a failed binding stops
+that account's read. This routing was verified with mocked browser calls.

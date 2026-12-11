@@ -60,13 +60,13 @@ When either happens, the key shows as limited and the rotation skips it, the way
 
 ### Reading Google's credit and spend
 
-- `aim keys balance gemini` reads AI Studio through BrowserOS's Work profile on the M5, the way `aim keys balance anthropic` reads the Anthropic Console. It opens the pages as the Google account that owns the key. That address is stored with the key's record in Redis, not in this repo.
+- `aim keys balance gemini` reads AI Studio once per billing account in the BrowserOS neo profile named on its keys. The profile name and the key owner's Google address are stored with the key in Redis. Set or clear a profile with `aim keys browser-profile <label> <name|none>`. The reader skips billing accounts without a profile and reports profile conflicts and read failures for each account.
 - It records each reading with its time and machine:
   - From the Billing page: promotional credits left, the tier and the tier cap.
   - From the Spend page, for each enrolled key's project: month-to-date spend and the project cap if one is set.
   - The pace (dollars a day) comes from successive spend readings, the way the Claude key's pace does.
 - The scheduled reader that refreshes the Anthropic Console every 15 minutes (`scripts/install-console-balance-reader.sh`) reads AI Studio in the same pass.
-- Readings go to the shared Redis, with `console.gemini` beside `console.anthropic` and each key's spend in its record. Every machine shows the M5's last reading and how old it is.
+- Readings go to shared Redis by billing account, and each key's project spend goes in its record. Every machine shows the last reading for each billing account and how old it is. In status JSON, `console.gemini` is keyed by billing account ID.
 - A reading that is old or missing doesn't take the key out of the rotation. Status shows the reading's age, so a stalled reader can be seen.
 - How the reader gets each number:
   - Month-to-date spend for a project: AI Studio's Spend page (`/spend?project=<id>`), the line "Monthly spend cap … ~$X.XX".
@@ -78,7 +78,7 @@ When either happens, the key shows as limited and the rotation skips it, the way
 
 ### Status in `aim`
 
-- **Text.** The single `API KEYS` block in `aim status` and `aim cluster status` becomes one block per provider. `CLAUDE API KEYS` carries the Anthropic Console credit. `GEMINI API KEYS` carries Google's credits left and month-to-date spend against the tier cap. `CODEX API KEYS` appears only if an OpenAI key exists.
+- **Text.** The single `API KEYS` block in `aim status` and `aim cluster status` becomes one block per provider. `CLAUDE API KEYS` carries the Anthropic Console credit. `GEMINI API KEYS` shows credits and month-to-date spend against the tier cap on a separate line for each billing account read. `CODEX API KEYS` appears only if an OpenAI key exists.
 - **JSON.** `pools.apiKeys.accountRows` keeps every key's row, and Gemini rows carry `target: "agy"` and `rotation: true`. A new `pools.apiKeys.providers` holds one entry per provider (`anthropic`, `gemini`, `openai`). Each entry has the totals the single pool has today, its own `console` reading, and `readings` (`"every machine"` in cluster status).
 - The Antigravity pool (`pools.agy`) keeps measuring signed-in Google accounts in weeks and leaves the key out of those totals. The key's dollars show in the Gemini row.
 - Files: `src/status/table.js` (`buildApiBudgetPool`, `renderApiBudgetStatusLines`), `src/status/cluster-view.js`, `src/status/render.js`.

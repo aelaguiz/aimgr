@@ -518,7 +518,7 @@ Gemini API keys are Antigravity accounts, not seat-bound budget accounts. Enroll
 one key per Google project using standard input:
 
 ```bash
-aim keys add gemini gemini-work --project PROJECT_ID --billing-account BILLING_ID --google-account GOOGLE_ACCOUNT < /path/to/gemini-key
+aim keys add gemini gemini-work --project PROJECT_ID --billing-account BILLING_ID --google-account GOOGLE_ACCOUNT --browser-profile Work < /path/to/gemini-key
 aim agy run
 aim agy run gemini-work
 aim keys balance gemini
@@ -528,8 +528,11 @@ AIM validates the key with Google's models endpoint before enrolling it. The
 key joins the automatic Antigravity rotation on every machine without sign-in,
 a pod member or an AIM budget. The native client gets the key only through its
 private launch environment. The scheduled Console reader also reads AI Studio
-when a Gemini key is enrolled. Status shows eligible credits, the billing
-tier cap, monthly project spend and reading age, not Google's prepaid balance.
+for each billing account with a BrowserOS neo profile configured. Set or clear
+that profile with `aim keys browser-profile <label> <name|none>`. Use the
+profile where the key's Google account is signed in. Status shows eligible
+credits, the billing tier cap, monthly project spend and reading age per
+billing account.
 A reading at the billing tier cap marks the key limited; missing or old
 readings alone do not prevent selection. `aim keys rotate`, `list` and
 `remove` also work for Gemini keys. Status separates Claude, Gemini and Codex

@@ -695,11 +695,12 @@ test("shared Gemini keys join Antigravity status and rotation, with lazy homes a
   const reading = { provider: "gemini", tier: "Paid 1", tierCap: 500, eligibleCredits: 1234,
     monthSpent: 25, currency: "USD", readAt: observedAt, readOn: "test-machine" };
   await writeGeminiReading(store, { label, createdAt, reading, projectSpend: { spent: 25 } });
+  await store.client.set(store.keys.geminiConsoleBalance("fixture-billing"), JSON.stringify(reading));
   assert.deepEqual(await status(), { label, provider, kind: "api-key", status: "ready", availability: "ready",
     room: 95, accountHome, reading });
   assert.match(await runCli(["agy", "status"], deps), /API key.*95\.00% room.*test-machine/);
-  await writeGeminiReading(store, { label, createdAt, reading: { ...reading, monthSpent: reading.tierCap,
-    readAt: "2026-12-11T13:00:00.000Z" }, projectSpend: { spent: reading.tierCap } });
+  const capped = { ...reading, monthSpent: reading.tierCap, readAt: "2026-12-11T13:00:00.000Z" };
+  await store.client.set(store.keys.geminiConsoleBalance("fixture-billing"), JSON.stringify(capped));
   assert.equal((await status()).availability, "limited");
   assert.equal((await status()).room, 0);
   await assert.rejects(runCli(["agy", "run", "--", "--print=hello"], deps), /No Antigravity account is available/);

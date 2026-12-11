@@ -40,6 +40,7 @@ export function buildRedisKeys(keyPrefix) {
     accountNote: ({ provider, label }) => `${prefix}accountNote:${provider}:${label}`,
     poolUsage: ({ pool, label }) => `${prefix}poolUsage:${pool}:${label}`,
     apiConsoleBalance: (provider = "anthropic") => `${prefix}api-console-balance:${provider}`,
+    geminiConsoleBalance: (billingAccount) => `${prefix}api-console-balance:gemini:${billingAccount}`,
     apiSpendRead: ({ provider, label, window }) => `${prefix}api-spend-read:${provider}:${label}:${window}`,
     apiSpendHold: ({ provider, label }) => `${prefix}api-spend-hold:${provider}:${label}`,
     agyAccountLabels: () => `${prefix}agy:accountLabels`,
@@ -411,6 +412,9 @@ elseif action~='admin' then
     end
   elseif action=='may-go-past' then
     current.budget.mayGoPast=value
+  elseif action=='browser-profile' then
+    if value==cjson.null then value=nil end
+    current.gemini.browserProfile=value
   elseif action=='gemini-reading' then
     if current.reading and current.reading.readAt>=value.reading.readAt then return 'written' end
     current.reading=value.reading
@@ -473,7 +477,7 @@ export async function updateApiBudgetCredential(store, { provider, label, create
   if (!createdAt) throw new Error("Missing API key enrollment time.");
   if (provider === GEMINI_API_PROVIDER) {
     validateAgyLabel(label);
-    if (!["rotate", "remove"].includes(action)) throw new Error("Gemini API keys have no budget or provider limit in AI Manager.");
+    if (!["rotate", "remove", "browser-profile"].includes(action)) throw new Error("Gemini API keys have no budget or provider limit in AI Manager.");
   }
   switch (action) {
     case "rotate": value = apiKeyMaterial(value, provider); break;
@@ -481,6 +485,9 @@ export async function updateApiBudgetCredential(store, { provider, label, create
     case "limit": value = value === null ? null : normalizeApiDollars(value, "Provider limit"); break;
     case "may-go-past":
       if (typeof value !== "boolean") throw new Error("May go past budget must be on or off.");
+      break;
+    case "browser-profile":
+      if (provider !== GEMINI_API_PROVIDER) throw new Error("Only Gemini API keys can set a browser profile.");
       break;
     case "remove": break;
     default: throw new Error("Invalid API key operation.");

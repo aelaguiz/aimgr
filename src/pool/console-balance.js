@@ -81,7 +81,7 @@ async function readRpcResult(response, id) {
   return message.result;
 }
 
-async function runBrowserCode(mcpUrl, fetchImpl, code, errorMessage = NEO_ERROR) {
+async function runBrowserCode(mcpUrl, fetchImpl, code, errorMessage = NEO_ERROR, browserProfile) {
   const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
   const request = (method, body, timeoutMs = 15_000) => fetchImpl(mcpUrl, {
     method, headers: { ...headers }, redirect: "error", signal: AbortSignal.timeout(timeoutMs), body,
@@ -91,6 +91,7 @@ async function runBrowserCode(mcpUrl, fetchImpl, code, errorMessage = NEO_ERROR)
     if (!response.ok) throw new Error(NEO_ERROR);
     return response;
   };
+  let failureMessage = errorMessage;
   try {
     const initialized = await post({ id: 1, method: "initialize", params: {
       protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "aimgr", version: "1" },
@@ -101,18 +102,49 @@ async function runBrowserCode(mcpUrl, fetchImpl, code, errorMessage = NEO_ERROR)
     headers["MCP-Protocol-Version"] = MCP_PROTOCOL_VERSION;
     await readRpcResult(initialized, 1);
     await post({ method: "notifications/initialized" });
+    let id = 1;
+    const callTool = async (name, args, timeoutMs) => {
+      const toolId = ++id;
+      const response = await post({ id: toolId, method: "tools/call", params: { name, arguments: args } }, timeoutMs);
+      const { isError, structuredContent } = await readRpcResult(response, toolId);
+      if (isError === true) throw new Error(NEO_ERROR);
+      return structuredContent;
+    };
+    if (browserProfile !== undefined) {
+      failureMessage = `Could not prepare BrowserOS neo profile "${browserProfile}".`;
+      const windowId = await prepareBrowserProfile(callTool, browserProfile);
+      failureMessage = errorMessage;
+      code = `const startingWindowId = ${JSON.stringify(windowId)};\n${code}`;
+    }
     // Opening and reading the page took about 10 seconds on the M5; neo allows a run 60.
-    const response = await post({ id: 2, method: "tools/call", params: { name: "run", arguments: { code } } }, 60_000);
-    const { isError, structuredContent } = await readRpcResult(response, 2);
-    if (isError === true || structuredContent?.ok !== true) throw new Error(NEO_ERROR);
+    const structuredContent = await callTool("run", { code }, 60_000);
+    if (structuredContent?.ok !== true) throw new Error(NEO_ERROR);
     return structuredContent.value;
   } catch {
-    throw new Error(errorMessage);
+    throw new Error(failureMessage);
   } finally {
     if (headers["Mcp-Session-Id"]) {
       try { await request("DELETE"); } catch { /* Session cleanup is best effort. */ }
     }
   }
+}
+
+async function prepareBrowserProfile(callTool, name) {
+  const set = await callTool("browser_target", { action: "set", name });
+  if (set?.action !== "set" || set.binding?.name !== name) throw new Error(NEO_ERROR);
+  const readStatus = async () => {
+    const target = await callTool("browser_target", { action: "get" });
+    if (target?.bound !== true || target.binding?.name !== name || target.status?.error
+      || target.status?.profile?.browserProfileId !== set.binding.browserProfileId
+      || !Array.isArray(target.status?.windows)) throw new Error(NEO_ERROR);
+    return target.status;
+  };
+  if ((await readStatus()).windows.length) return null;
+  await callTool("browser_profiles", { action: "load" });
+  await callTool("windows", { action: "create" });
+  const { placementWindowId } = await readStatus();
+  if (!Number.isInteger(placementWindowId)) throw new Error(NEO_ERROR);
+  return placementWindowId;
 }
 
 function parseConsoleCredits(text) {
@@ -190,10 +222,24 @@ export function projectGeminiReading(value) {
     readAt: new Date(readAt).toISOString(), readOn };
 }
 
-export async function readGeminiConsoleBalance(store) {
-  const raw = await store.client.get(store.keys.apiConsoleBalance("gemini"));
+export async function readGeminiConsoleBalance(store, billingAccount) {
+  const raw = await store.client.get(store.keys.geminiConsoleBalance(billingAccount));
   try { return projectGeminiReading(JSON.parse(raw)); }
   catch { return null; }
+}
+
+export async function readGeminiConsoleBalances(store, records) {
+  const billingAccounts = new Set(records.filter(key => key.provider === GEMINI_API_PROVIDER)
+    .map(key => key.gemini.billingAccount));
+  return Object.fromEntries(await Promise.all([...billingAccounts].map(async billingAccount =>
+    [billingAccount, await readGeminiConsoleBalance(store, billingAccount).catch(() => null)])));
+}
+
+export function projectGeminiBalances(value) {
+  return Object.fromEntries(Object.entries(isObject(value) ? value : {}).flatMap(([billingAccount, raw]) => {
+    const reading = projectGeminiReading(raw);
+    return /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(billingAccount) && reading ? [[billingAccount, reading]] : [];
+  }));
 }
 
 function studioUrl(page, field, value, googleAccount) {
@@ -207,33 +253,78 @@ export async function refreshGeminiConsoleBalance(store, {
   mcpUrl = process.env.AIM_BROWSEROS_MCP_URL || "http://127.0.0.1:9010/mcp",
   fetchImpl = globalThis.fetch, nowMs = Date.now(), hostname = os.hostname(),
 } = {}) {
-  const keys = (await readApiBudgetMetadata(store)).filter(key => key.provider === GEMINI_API_PROVIDER);
-  if (!keys.length) return null;
-  const { billingAccount, googleAccount } = keys[0].gemini;
-  // A console reading describes one billing account, not a sum of unrelated
-  // tier caps and credits.
-  if (keys.some(key => key.gemini.billingAccount !== billingAccount)) {
-    throw new Error("Gemini console balance requires enrolled projects on the same billing account.");
+  const groups = new Map();
+  for (const key of await readApiBudgetMetadata(store)) {
+    if (key.provider !== GEMINI_API_PROVIDER) continue;
+    const { billingAccount } = key.gemini;
+    if (!groups.has(billingAccount)) groups.set(billingAccount, []);
+    groups.get(billingAccount).push(key);
   }
+  const results = [];
+  for (const [billingAccount, keys] of groups) {
+    const configured = keys.filter(key => isText(key.gemini.browserProfile));
+    const selected = configured[0]?.gemini;
+    const profiles = new Set(configured.map(key => key.gemini.browserProfile));
+    if (profiles.size === 0) {
+      results.push({ billingAccount, reading: null, skipped: "no browser profile" });
+    } else if (profiles.size > 1) {
+      results.push({ billingAccount, reading: null, error: "Keys name different BrowserOS neo profiles." });
+    } else {
+      try {
+        const reading = await refreshGeminiBillingAccount(store, keys, selected, { mcpUrl, fetchImpl, nowMs, hostname });
+        results.push({ billingAccount, reading });
+      } catch (error) {
+        results.push({ billingAccount, reading: null, error: error.message });
+      }
+    }
+  }
+  return results;
+}
+
+async function refreshGeminiBillingAccount(store, keys, { billingAccount, googleAccount, browserProfile }, {
+  mcpUrl, fetchImpl, nowMs, hostname,
+}) {
   const urls = [
     [studioUrl("billing", "billing", billingAccount, googleAccount), BILLING_READY.source],
     // The spend cap's label renders before its dollar figure, so wait for the figure.
-    ...keys.map(({ gemini }) => [studioUrl("spend", "project", gemini.project, gemini.googleAccount), SPEND_READY.source]),
+    // Use the configured login to read projects whose keys do not name a profile.
+    ...keys.map(({ gemini }) => [studioUrl("spend", "project", gemini.project,
+      gemini.browserProfile === browserProfile ? gemini.googleAccount : googleAccount), SPEND_READY.source]),
   ];
-  const code = `const results = []; for (const [url, ready] of ${JSON.stringify(urls)}) {
-    const page = await browser.open(url);
+  const code = `
+    let startingPage;
+    if (startingWindowId !== null) {
+      for (const { pageId, url } of await browser.pages.list()) {
+        if (url !== "chrome://newtab/") continue;
+        const page = browser.page(pageId);
+        if ((await page.info()).windowId === startingWindowId) {
+          startingPage = page;
+          break;
+        }
+      }
+      if (!startingPage) throw new Error("The new BrowserOS window has no starting tab.");
+    }
+    const results = [];
     try {
-      const deadline = Date.now() + 20000;
-      let text;
-      do {
-        text = (await page.evaluateInPage(() => document.body.innerText)).value;
-        if (new RegExp(ready).test(text)) break;
-        await new Promise(resolve => setTimeout(resolve, 200));
-      } while (Date.now() < deadline);
-      results.push(text);
-    } finally { await page.close(); }
-  } return results;`;
-  const [billingText, ...spendTexts] = await runBrowserCode(mcpUrl, fetchImpl, code, GEMINI_READ_ERROR);
+      for (const [url, ready] of ${JSON.stringify(urls)}) {
+        const page = startingPage ?? await browser.open(url);
+        try {
+          if (startingPage) await page.goto(url);
+          const deadline = Date.now() + 20000;
+          let text;
+          do {
+            text = (await page.evaluateInPage(() => document.body.innerText)).value;
+            if (new RegExp(ready).test(text)) break;
+            await new Promise(resolve => setTimeout(resolve, 200));
+          } while (Date.now() < deadline);
+          results.push(text);
+        } finally { if (!startingPage) await page.close(); }
+      }
+      return results;
+    } finally { if (startingPage) await startingPage.close(); }`;
+  const value = await runBrowserCode(mcpUrl, fetchImpl, code, GEMINI_READ_ERROR, browserProfile);
+  if (!Array.isArray(value)) throw new Error(GEMINI_READ_ERROR);
+  const [billingText, ...spendTexts] = value;
   const billing = parseGeminiBilling(billingText);
   const projects = keys.map((_, index) => parseGeminiSpend(spendTexts[index]));
   const readAt = new Date(nowMs).toISOString();
@@ -246,6 +337,6 @@ export async function refreshGeminiConsoleBalance(store, {
     const result = await writeGeminiReading(store, { label: key.label, createdAt: key.createdAt, reading, projectSpend });
     if (!result.ok) throw new Error("A Gemini API key changed while reading AI Studio.");
   }
-  await store.client.set(store.keys.apiConsoleBalance("gemini"), JSON.stringify(reading));
+  await store.client.set(store.keys.geminiConsoleBalance(billingAccount), JSON.stringify(reading));
   return reading;
 }

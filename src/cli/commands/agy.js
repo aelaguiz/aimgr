@@ -15,6 +15,7 @@ import { ensureAgyAccountMetadata } from "../../coordination/agy-metadata.js";
 import { GEMINI_API_PROVIDER } from "../../core/constants.js";
 import { closeRedisStore, connectRedisStore, readApiBudgetMetadata, readApiCredentialRecord } from "../../coordination/redis-store.js";
 import { agyProfileRef } from "../../network/agy-native-route.js";
+import { readGeminiConsoleBalances } from "../../pool/console-balance.js";
 import { includeAgyKeys, readLocalAgyStatus } from "../../status/agy-view.js";
 import { clearAgyObservation, writeAgyUsageCache } from "../../status/agy-observation.js";
 import { collectAgyUsageStatus, refreshAgyUsage } from "../../status/agy-usage.js";
@@ -75,10 +76,13 @@ export async function handleAgy(context) {
     try { return await use(store); }
     finally { await closeRedisStore(store); }
   }
-  const keys = config.redis.url
-    ? await withStore(readApiBudgetMetadata).catch(() => [])
+  const geminiKeys = config.redis.url
+    ? await withStore(async store => {
+      const keys = (await readApiBudgetMetadata(store)).filter(record => record.provider === GEMINI_API_PROVIDER);
+      const balances = await readGeminiConsoleBalances(store, keys);
+      return keys.map(key => ({ ...key, reading: balances[key.gemini.billingAccount] }));
+    }).catch(() => [])
     : [];
-  const geminiKeys = keys.filter(record => record.provider === GEMINI_API_PROVIDER);
   const keyFor = label => geminiKeys.find(record => record.label === label);
   const keyConnection = label => {
     const record = keyFor(label);

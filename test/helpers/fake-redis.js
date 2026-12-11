@@ -173,6 +173,10 @@ export class FakeRedisClient {
             budget.providerLimitCheckedAt = value === null ? null : observedAt;
             break;
           case "may-go-past": budget.mayGoPast = value; break;
+          case "browser-profile":
+            if (value === null) delete current.gemini.browserProfile;
+            else current.gemini.browserProfile = value;
+            break;
           case "gemini-reading":
             if (current.reading?.readAt >= value.reading.readAt) return "written";
             current.reading = value.reading;
