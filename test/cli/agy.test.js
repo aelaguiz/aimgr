@@ -658,6 +658,11 @@ test("shared Gemini keys join Antigravity status and rotation, with lazy homes a
     gemini: { project: "fixture-project", billingAccount: "fixture-billing", googleAccount: "owner@example.test" } });
   const accountHome = path.join(deps.root, label, "home");
   const status = async () => JSON.parse(await runCli(["agy", "status", "--json"], deps)).connections[0];
+  // Without a runtime this release can launch, a key is no more ready than a sign-in.
+  assert.equal((await status()).availability, "runtime-missing");
+  await assert.rejects(runCli(["agy", "run", "--", "--print=hello"], deps), /No Antigravity account is available/);
+  const readStatus = deps.readLocalAgyStatusImpl;
+  deps.readLocalAgyStatusImpl = (...args) => ({ ...readStatus(...args), runtimeInstalled: true });
   assert.deepEqual(await status(), { label, provider, kind: "api-key", status: "ready", availability: "ready",
     room: null, accountHome, reading: null });
   assert.equal(fs.existsSync(accountHome), false);
