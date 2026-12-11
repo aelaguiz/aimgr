@@ -4,6 +4,7 @@ use super::{Result, load_variant};
 use codex_core::config::{Config, ConfigOverrides};
 use codex_config::{ConfigLayerSource, types::ResumeCwdMode};
 use codex_protocol::{ThreadId, protocol::SessionSource};
+use codex_history::{InitialHistory, ResumedHistory};
 use codex_rollout::{RolloutItem, StateDbHandle};
 use codex_thread_store::{LocalThreadStore, LocalThreadStoreConfig, ThreadStore, ListThreadsParams,
     LoadThreadHistoryParams, SortDirection, ThreadSortKey, StoredThread};
@@ -131,7 +132,9 @@ pub(super) async fn resolve(request: &super::Request, initial: &Config, runtime:
         let history = if selected.fork { None } else {
             match store.load_latest_model_context(LoadThreadHistoryParams {
                 thread_id: thread.thread_id, include_archived: true,
-            }).await { Ok(value) => Some(value), Err(_) => continue }
+            }).await { Ok(value) => Some(InitialHistory::Resumed(ResumedHistory { conversation_id: thread.thread_id,
+                history: std::sync::Arc::new(value.items), history_revision: None, rollout_path: None })),
+                Err(_) => continue }
         };
         for cwd in cwds {
             let mut overrides = direct(request, cwd.clone());
@@ -155,7 +158,9 @@ pub(super) async fn resolve(request: &super::Request, initial: &Config, runtime:
                     overrides.model_provider = Some(metadata.model_provider);
                 }
             }
-            let history = &history.as_ref().ok_or(())?.items;
+            let initial_history = history.as_ref().ok_or(())?;
+            let InitialHistory::Resumed(resumed) = initial_history else { return Err(()); };
+            let history = resumed.history.as_slice();
             if let Some(saved) = super::persisted_resume_settings::PersistedResumeSettings::from_history(history, thread.thread_id) {
                 if !permissions.approval_policy { overrides.approval_policy = Some(saved.approval_policy); }
                 if !permissions.approvals_reviewer { overrides.approvals_reviewer = saved.approvals_reviewer; }
@@ -165,7 +170,8 @@ pub(super) async fn resolve(request: &super::Request, initial: &Config, runtime:
                 }
             }
             if !permissions.workspace_roots {
-                let owned = super::persisted_resume_settings::latest_owned_thread_settings(history, thread.thread_id);
+                // Upstream 0.175 moved this owned-settings lookup onto InitialHistory.
+                let owned = initial_history.resumed_thread_settings();
                 let saved_roots = match owned {
                     Some(settings) => settings.runtime_workspace_roots.as_ref().map(|roots|
                         (settings.cwd.as_path(), roots.iter().map(AbsolutePathBuf::as_path).collect::<Vec<_>>())),

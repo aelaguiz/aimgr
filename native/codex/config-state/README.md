@@ -8,7 +8,7 @@ Build only on the isolated development hosts. Download the exact official
 release source archive; `prepare-source.py` verifies its recorded digest:
 
 ```sh
-curl --fail --location https://github.com/openai/codex/archive/refs/tags/rust-v0.173.0.tar.gz -o codex-source.tar.gz
+curl --fail --location https://github.com/openai/codex/archive/refs/tags/rust-v0.177.1.tar.gz -o codex-source.tar.gz
 python3 prepare-source.py codex-source.tar.gz
 cargo build --locked --release -j 1
 ```
@@ -20,8 +20,8 @@ pkg-config, OpenSSL development headers and the upstream native dependencies.
 macOS builds use the platform SDK. The final installer hashes the built helper
 alongside the unchanged official vendor executables.
 
-The approved pair is official Codex 0.173.0 and its release commit
-`fcff6f6317b59220fa4a928b10c8f75cc706960d`. A source checkout's embedded
+The approved pair is official Codex 0.177.1 and its release commit
+`68bee04c62461278e97c4b88a9b04770aaa8539b`. A source checkout's embedded
 development version is not release provenance; pair by the release tag/commit
 and published binary digests. Native acceptance is rerun when this pair changes.
 
