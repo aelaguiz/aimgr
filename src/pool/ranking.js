@@ -6,6 +6,7 @@ import { derivePoolAccountStatus, isUsageSnapshotExhausted } from "./account-sta
 import { findCodexWeekWindow, resolveAccountMoney } from "./money.js";
 import { buildLabelCapacityInfo } from "./token-usage.js";
 import { clampPercent } from "../core/numbers.js";
+import { isCodexPoolSupportedPlan } from "../core/codex-plan.js";
 import { buildWeightedRebalanceCandidate, buildWeightedRebalanceSupply, shouldKeepCurrentWeightedAssignment } from "./weighted-planner.js";
 import { getAccountPoolState } from "../state/accounts.js";
 import { normalizeDemandWeight, roundDemandWeight } from "../state/demand.js";
@@ -50,9 +51,10 @@ export function collectCodexPoolStatus({ state, homeDir, usageByLabel, now }) {
       now,
     });
     const usage = usageByLabel[label] ?? null;
+    const planSupported = isCodexPoolSupportedPlan(usage?.plan ?? account?.plan);
     const usageOk = usage?.ok === true && Array.isArray(usage.windows) && usage.windows.length > 0;
     const usageExhausted = isUsageSnapshotExhausted(usage);
-    const eligible = status.eligible && usageOk && !usageExhausted;
+    const eligible = status.eligible && usageOk && !usageExhausted && planSupported;
     if (status.eligible) {
       credentialEligibleLabels.push(label);
     }
@@ -63,11 +65,11 @@ export function collectCodexPoolStatus({ state, homeDir, usageByLabel, now }) {
       usage,
       eligible,
       poolEnabled: getAccountPoolState(state, label)?.enabled !== false,
-      usageReason: usageExhausted ? "usage_exhausted" : !usageOk ? "usage_unavailable" : null,
+      usageReason: !planSupported ? "unsupported_plan" : usageExhausted ? "usage_exhausted" : !usageOk ? "usage_unavailable" : null,
     };
     if (eligible) {
       eligibleLabels.push(label);
-    } else if (status.eligible && usageExhausted && resolveAccountMoney(account, usage).kind === "workspace_credits") {
+    } else if (status.eligible && planSupported && usageExhausted && resolveAccountMoney(account, usage).kind === "workspace_credits") {
       creditLabels.push(label);
     }
   }

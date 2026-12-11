@@ -6,7 +6,7 @@ import { readClaudeEnvironment } from "../privacy/claude-environment.js";
 import { redactRedisEndpoint } from "../core/sanitize.js";
 import { readAimgrConfig } from "../config/aimgr-config.js";
 import { ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER, API_BUDGET_PROVIDERS, GEMINI_API_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
-import { normalizeCodexPlan } from "../core/codex-plan.js";
+import { isCodexPoolSupportedPlan, normalizeCodexPlan } from "../core/codex-plan.js";
 import { isObject } from "../core/normalize.js";
 import { parseExpiresAtToMs, formatExpiresIn } from "../core/time.js";
 import { buildCoordinationView } from "../coordination/snapshot.js";
@@ -432,11 +432,13 @@ function buildCodexAccounts({ snapshot, usageByLabel, lockedLabels, lockSource, 
       lock: { status: lockStatus, source: lockSource },
     };
     account.money = resolveAccountMoney(account, account.usage);
-    account.operator = codexOperatorState(account.money, {
-      authorized: credentials.ready && record.policy?.pool?.enabled !== false,
-      credentialStatus: credentials.status,
-      lockStatus,
-    });
+    account.operator = !isCodexPoolSupportedPlan(account.usage?.plan ?? account.plan)
+      ? { status: "unsupported_plan", eligible: false }
+      : codexOperatorState(account.money, {
+          authorized: credentials.ready && record.policy?.pool?.enabled !== false,
+          credentialStatus: credentials.status,
+          lockStatus,
+        });
     if (account.usage.credits?.balanceVisible) {
       const priorBalance = previousCodexCreditBalance(readCodexCreditBalance(account.usage), [
         readCodexCreditBalance(priorAccount?.usage), priorAccount?.previousCreditBalance,
@@ -735,6 +737,7 @@ export async function buildRedisStatusView({
       account.credentials = { status: local.status === "ready" ? "ok" : local.status, source: "environment-local",
         ...(local.credential?.expiresAt ? { expiresAt: local.credential.expiresAt, expiresIn: formatExpiresIn(local.credential.expiresAt, nowMs) } : {}) };
       if (local.status !== "ready") account.operator = { status: local.status === "reauth_required" ? "reauth" : "blocked", eligible: false };
+      else if (!isCodexPoolSupportedPlan(account.usage?.plan ?? account.plan)) account.operator = { status: "unsupported_plan", eligible: false };
     }
 
     // Shared status is only a historical observation. Check this machine's
