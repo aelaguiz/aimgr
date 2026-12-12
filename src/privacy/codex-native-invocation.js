@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { admitCodexArtifact } from "./codex-artifacts.js";
 import { CODEX_BUDGET_THREAD_BOUNDARY, codexBudgetHomeLabel, prepareCodexAccountState, prepareCodexBudgetAccountState,
-  prepareCodexBuildHome, codexStateLink } from "./codex-account-state.js";
+  prepareCodexBuildHome, superviseCodexBuildSkills, codexStateLink } from "./codex-account-state.js";
 import { readCodexEnvironment } from "./codex-environment.js";
 import { readLocalCodexCredential } from "../credentials/codex-local.js";
 import { OPENAI_API_PROVIDER } from "../core/constants.js";
@@ -78,7 +78,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
   nativeInputs = prepareCodexNativeInputs,
   worktreeOperation,
 } = {}) {
-  let supervisor, scratch, environmentFd, worktree, modelOnlyCodexHome;
+  let supervisor, skillsSupervisor, scratch, environmentFd, worktree, modelOnlyCodexHome;
   try {
     if (!prepared?.accountId || prepared.environmentId !== environment.binding) throw new Error("Codex needs the selected account's authorization from this environment.");
     const budget = prepared.budgetCreatedAt !== undefined;
@@ -140,6 +140,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       || policy.settingsManifest !== 1 || !/^[a-f0-9]{40}$/.test(policy.sourceCommit ?? "")) throw new Error("Codex approved settings compatibility record is invalid.");
     if (!inspectionOnly && !modelOnly && !budget) {
       effectiveAccount = prepareCodexBuildHome({ account, homeDir, artifactSet: artifact.artifactSet });
+      skillsSupervisor = superviseCodexBuildSkills({ account: effectiveAccount });
     }
     const managed = inspectManagedPolicy({ artifact, credential: local.credential });
     const entries = (inspectionOnly || modelOnly || budget ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {
@@ -197,6 +198,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       beforeSpawn() { startedAt = new Date().toISOString(); },
       childClosed() { endedAt = new Date().toISOString(); },
       flushSettings: async () => supervisor?.flush(),
+      flushSkills: () => skillsSupervisor?.flush(),
       closeEnvironment() { if (environmentFd !== undefined) { fs.closeSync(environmentFd); environmentFd = undefined; } },
       async close() {
         if (closed) return; closed = true;
@@ -205,6 +207,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
           prepared: effectiveAccount, parsedArgs, env: environmentValues, managed, databases: worktreeDatabases,
           startedAt, endedAt, onNotice });
         else if (worktree) { try { onNotice(`Codex kept the worktree at ${worktree.checkout.root}.`); } catch {} }
+        skillsSupervisor?.close();
         await supervisor?.close();
         if (modelOnlyCodexHome) fs.rmSync(modelOnlyCodexHome, { recursive: true, force: true });
         if (modelOnly) {
@@ -217,6 +220,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     };
   } catch (error) {
     if (environmentFd !== undefined) fs.closeSync(environmentFd);
+    skillsSupervisor?.close();
     if (supervisor) await supervisor.close().catch(() => {});
     if (modelOnlyCodexHome) fs.rmSync(modelOnlyCodexHome, { recursive: true, force: true });
     if (scratch) fs.rmSync(scratch, { recursive: true, force: true }); // No child has been started.

@@ -176,12 +176,20 @@ test("mixed Codex artifact builds on one account use isolated build homes and ke
       const skillsDir = path.join(inv.prepared.codexHome, "skills");
       assert.equal(fs.lstatSync(skillsDir).isDirectory(), true);
       assert.equal(fs.lstatSync(skillsDir).isSymbolicLink(), false);
-      assert.equal(fs.readlinkSync(path.join(skillsDir, "shared")), sharedSkills);
+      assert.equal(fs.readlinkSync(path.join(skillsDir, "local-skill")), path.join(sharedSkills, "local-skill"));
+      assert.equal(fs.readlinkSync(path.join(skillsDir, "linked-skill")), path.join(sharedSkills, "linked-skill"));
+      assert.equal(fs.existsSync(path.join(skillsDir, "shared")), false);
       assert.equal(fs.readFileSync(path.join(inv.prepared.codexHome, "AGENTS.md"), "utf8"), "standing rules\n");
       assert.ok(inv.inputs.writes.includes(sharedSkills), "shared user skills root remains writable");
       assert.ok(inv.inputs.writes.includes(linkedSkillTarget), "symlinked user skills remain writable");
       assert.equal(inv.args[2], fs.realpathSync(inv.prepared.codexHome));
     }
+    // New skill installed in build 1 reaches sharedSkills and build 2 on flush/close.
+    fs.mkdirSync(path.join(first.prepared.codexHome, "skills", "installed-skill"), { recursive: true });
+    fs.writeFileSync(path.join(first.prepared.codexHome, "skills", "installed-skill", "SKILL.md"), "---\nname: installed-skill\n---\n");
+    first.flushSkills();
+    assert.equal(fs.readFileSync(path.join(sharedSkills, "installed-skill", "SKILL.md"), "utf8"), "---\nname: installed-skill\n---\n");
+    assert.equal(fs.readFileSync(path.join(second.prepared.codexHome, "skills", "installed-skill", "SKILL.md"), "utf8"), "---\nname: installed-skill\n---\n");
   } finally {
     for (const inv of launches) await inv.close();
   }
