@@ -105,7 +105,7 @@ export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, on
               const fastWritable = stateIO({ operation: "settings-replaceable", path: target }).writable === true;
               const expectedMode = fastWritable ? 0o700 : 0o500;
               if (viewDirMode === expectedMode) {
-                return { entry, raced: false, writable: fastWritable, valid: true };
+                return { entry, raced: false, writable: fastWritable, valid: true, mutated: false };
               }
             }
           }
@@ -246,9 +246,10 @@ export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, on
         ...(kind === "source" ? { candidate: wanted } : {}) });
     }
     if (!initial && !pending && !operations.length && !recovered.length && previousRecord === JSON.stringify(state) && state.source === candidate.source && state.view === candidate.view) {
-      if (consumed.length) { state.consumedIntents = consumed; atomicRecord(entry.record, state); }
+      let mutated = false;
+      if (consumed.length) { state.consumedIntents = consumed; atomicRecord(entry.record, state); mutated = true; }
       consumeCodexSettingsIntents(consumed);
-      return { entry, raced: false, writable, valid: sourceValid };
+      return { entry, raced: false, writable, valid: sourceValid, mutated };
     }
     const transaction = { schema: 1, operations };
     atomicRecord(entry.journal, transaction);
@@ -290,7 +291,7 @@ export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, on
     removeRecord(entry.journal);
     for (const file of settled) fs.rmSync(file, { force: true });
     if (!raced) consumeCodexSettingsIntents(consumed);
-    return { entry, raced, writable, valid: sourceValid };
+    return { entry, raced, writable, valid: sourceValid, mutated: true };
   } finally {
     try {
       if (sourceReadable) {
@@ -334,15 +335,22 @@ export async function superviseCodexSettings(entries, options = {}) {
   }));
   const reconcile = () => {
     const job = running.then(async () => {
-      // Remember the pre-read state. A writer racing the transaction must
-      // remain detectable on the following fallback check.
+      // Remember the pre-read state when nothing was written so a writer racing
+      // a no-op read stays detectable. When reconcile itself writes view/record/
+      // journal, advance observed to the post-write signature so it settles
+      // without triggering another 1 Hz pass.
       const before = signature();
+      let mutated = false;
       for (const entry of entries) {
         let result = await reconcileCodexSettings(entry, options);
-        if (result.raced) result = await reconcileCodexSettings(entry, options);
+        if (result.mutated) mutated = true;
+        if (result.raced) {
+          result = await reconcileCodexSettings(entry, options);
+          if (result.mutated) mutated = true;
+        }
         states.set(entry, result);
       }
-      observed = before;
+      observed = mutated ? signature() : before;
     });
     // A failed flush reports its own error without poisoning final writeback
     // or a subsequent filesystem event's reconciliation.
@@ -356,6 +364,7 @@ export async function superviseCodexSettings(entries, options = {}) {
     scheduled = true;
     const timer = setTimeout(() => {
       timers.delete(timer); scheduled = false;
+      if (signature() === observed) return;
       reconcile().catch(error => options.onError?.(error));
     }, 25);
     timers.add(timer);
