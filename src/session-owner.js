@@ -128,6 +128,10 @@ export function writeSessionOwner({
   const dir = sessionOwnersDir(homeDir, runtime);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const target = path.join(dir, `${sid}.json`);
+  if (fs.existsSync(target)) {
+    pruneOldSessionOwners(dir, { nowMs, ttlMs });
+    return target;
+  }
   const tmp = path.join(dir, `.${sid}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`);
   const record = {
     session_id: sid,
@@ -142,10 +146,15 @@ export function writeSessionOwner({
   };
   try {
     fs.writeFileSync(tmp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
-    fs.renameSync(tmp, target);
-  } catch (err) {
+    try {
+      // Atomic write-once: never overwrite an existing sidecar (preserves original parent_session_id & recorded_at
+      // when a parent Codex session exits and snapshots child session IDs, or on codex resume).
+      fs.linkSync(tmp, target);
+    } catch (linkErr) {
+      if (linkErr?.code !== "EEXIST") throw linkErr;
+    }
+  } finally {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
-    throw err;
   }
   pruneOldSessionOwners(dir, { nowMs, ttlMs });
   return target;
