@@ -235,6 +235,37 @@ function normalizeSessionsPrefixes(codexHome) {
   return [...prefixes];
 }
 
+function formatDateParts(date, utc) {
+  const y = String(utc ? date.getUTCFullYear() : date.getFullYear());
+  const m = String((utc ? date.getUTCMonth() : date.getMonth()) + 1).padStart(2, "0");
+  const d = String(utc ? date.getUTCDate() : date.getDate()).padStart(2, "0");
+  return [y, m, d];
+}
+
+export function codexSessionsDirSignature(codexHome, now = new Date()) {
+  if (!codexHome) return null;
+  const sessionsRoot = path.join(codexHome, "sessions");
+  const [uy, um, ud] = formatDateParts(now, true);
+  const [ly, lm, ld] = formatDateParts(now, false);
+  const dirs = new Set([
+    sessionsRoot,
+    path.join(sessionsRoot, uy),
+    path.join(sessionsRoot, uy, um),
+    path.join(sessionsRoot, uy, um, ud),
+    path.join(sessionsRoot, ly, lm, ld),
+  ]);
+  const parts = [];
+  for (const dir of dirs) {
+    try {
+      const st = fs.statSync(dir);
+      parts.push(`${dir}:${st.mtimeMs}:${st.ctimeMs}`);
+    } catch {
+      parts.push(`${dir}:-`);
+    }
+  }
+  return parts.join("|");
+}
+
 export function discoverCodexProcessSessions(pid, codexHome) {
   if (!Number.isInteger(pid) || pid <= 0 || !codexHome) return [];
   const prefixes = normalizeSessionsPrefixes(codexHome);

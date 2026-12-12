@@ -5,7 +5,7 @@ import path from "node:path";
 import { prepareCodexNativeInvocation } from "../privacy/codex-native-invocation.js";
 import { codexArguments } from "../privacy/codex-arguments.js";
 import { superviseCodexAppServerStdio } from "../io/codex-app-server-stdio.js";
-import { discoverCodexProcessSessions, extractCodexResumeId, writeSessionOwner } from "../session-owner.js";
+import { codexSessionsDirSignature, discoverCodexProcessSessions, extractCodexResumeId, writeSessionOwner } from "../session-owner.js";
 
 function configDefinesBrowserOsNeo(homeDir, prepared) {
   const candidates = [
@@ -71,10 +71,18 @@ export async function runCodexInteractive({
     try { writeSessionOwner({ homeDir: homeDir ?? os.homedir(), runtime: "codex", sessionId: resumedCodexId, env: effectiveEnv, cwd: invocation.cwd }); } catch { /* non-fatal */ }
   }
   let child;
+  let lastSessionsSig = null;
   const flushOwnedCodexSessions = () => {
     let wrote = 0;
     const pid = child?.pid;
     if (!Number.isInteger(pid) || pid <= 0) return 0;
+    // Cheap gate: once this child is bound, only invoke lsof / proc fd scan when
+    // $CODEX_HOME/sessions mtime changes (i.e. a new rollout file appeared).
+    const currentSig = codexSessionsDirSignature(codexHomeForOwner);
+    if (recordedCodexSessions.size > 0 && currentSig !== null && currentSig === lastSessionsSig) {
+      return 0;
+    }
+    lastSessionsSig = currentSig;
     try {
       for (const entry of discoverProcessSessions(pid, codexHomeForOwner)) {
         const sid = typeof entry === "string" ? entry : entry?.sessionId;

@@ -243,3 +243,70 @@ test("old-vs-new parent exit cannot overwrite an existing child sidecar, and in-
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("skips lsof/process-fd poll once bound until $CODEX_HOME/sessions mtime changes", async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "aimgr-codex-gate-"));
+  const codexHome = path.join(tmpHome, ".codex");
+  const now = new Date();
+  const todayDir = path.join(
+    codexHome,
+    "sessions",
+    String(now.getUTCFullYear()),
+    String(now.getUTCMonth() + 1).padStart(2, "0"),
+    String(now.getUTCDate()).padStart(2, "0"),
+  );
+  fs.mkdirSync(todayDir, { recursive: true });
+  const rootUuid = "01a26820-0001-7000-8000-000000000001";
+  const subUuid = "01a26820-0002-7000-8000-000000000002";
+  fs.writeFileSync(path.join(todayDir, `rollout-root-${rootUuid}.jsonl`), "{}\n");
+
+  let discoverCalls = 0;
+  let subCreated = false;
+  try {
+    const result = await runCodexInteractive({
+      homeDir: tmpHome,
+      cwd: tmpHome,
+      args: [],
+      env: { PATH: "/usr/bin:/bin", PD_OWNER_MEMBER: "M-1", PD_OWNER_SEAT: "system-lead", PD_OWNER_POD: "POD-14" },
+      ownerFlushIntervalMs: 15,
+      discoverProcessSessions: () => {
+        discoverCalls += 1;
+        return subCreated
+          ? [{ sessionId: rootUuid, parentThreadId: null }, { sessionId: subUuid, parentThreadId: rootUuid }]
+          : [{ sessionId: rootUuid, parentThreadId: null }];
+      },
+      prepareInvocation: async request => ({
+        command: "/immutable/approved/launcher",
+        args: [],
+        cwd: request.cwd,
+        env: { PATH: "/usr/bin:/bin", CODEX_HOME: codexHome },
+        environmentFd: 3,
+        closeEnvironment() {},
+        async close() {},
+      }),
+      spawnImpl: () => {
+        const child = new EventEmitter();
+        child.pid = 51515;
+        // Let several 15ms polls elapse with no filesystem change -> should NOT re-call discoverProcessSessions.
+        setTimeout(() => {
+          assert.equal(discoverCalls, 1, "expected zero steady-state lsof calls when sessions dir is unchanged");
+          subCreated = true;
+          fs.writeFileSync(path.join(todayDir, `rollout-sub-${subUuid}.jsonl`), "{}\n");
+          // Bump mtime explicitly in case filesystem has coarse mtime granularity within 100ms.
+          const future = new Date(Date.now() + 2000);
+          fs.utimesSync(todayDir, future, future);
+        }, 90);
+        setTimeout(() => child.emit("close", 0, null), 160);
+        return child;
+      },
+    });
+    assert.equal(result.code, 0);
+    assert.equal(discoverCalls, 2, "expected exactly 1 initial bind + 1 poll after new rollout appeared");
+    const subOwner = JSON.parse(
+      fs.readFileSync(path.join(tmpHome, ".aimgr", "session-owners", "codex", `${subUuid}.json`), "utf8"),
+    );
+    assert.equal(subOwner.parent_session_id, rootUuid);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
