@@ -7,6 +7,12 @@ import {
   replaceClaudeTranscriptIdentifiers,
   stripClaudeTranscriptThinkingBytes,
 } from "./claude-transcript-rekey.js";
+import {
+  publishClaudeUsageCopy,
+  readUsageOriginSource,
+  recordNativeClaudeUsageOrigin,
+  usageOriginPath,
+} from "./claude-usage-origin.js";
 import { normalizeLabel } from "../core/normalize.js";
 import { formatDurationRough } from "../core/time.js";
 import { resolveAimgrStateDir } from "../io/paths.js";
@@ -295,10 +301,11 @@ const COMPANION_TEXT_EXTENSIONS = new Set([
   ".csv", ".json", ".jsonl", ".log", ".md", ".txt", ".yaml", ".yml",
 ]);
 
-function copyRekeyedClaudeCompanion(sourceDir, targetDir, mapping) {
+function copyRekeyedClaudeCompanion(sourceDir, targetDir, mapping, receipts) {
   fs.mkdirSync(targetDir, { mode: 0o700 });
   for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
     const sourcePath = path.join(sourceDir, entry.name);
+    if (entry.name.endsWith(".jsonl.usage-origin.json")) continue;
     const targetPath = path.join(
       targetDir,
       replaceClaudeTranscriptIdentifiers(entry.name, mapping),
@@ -308,26 +315,38 @@ function copyRekeyedClaudeCompanion(sourceDir, targetDir, mapping) {
       throw new Error("Managed Claude session companion contains a symbolic link.");
     }
     if (stat.isDirectory()) {
-      copyRekeyedClaudeCompanion(sourcePath, targetPath, mapping);
+      copyRekeyedClaudeCompanion(sourcePath, targetPath, mapping, receipts);
     } else if (stat.isFile()) {
       const extension = path.extname(entry.name).toLowerCase();
       if (COMPANION_TEXT_EXTENSIONS.has(extension)) {
-        const fd = fs.openSync(targetPath, "wx", stat.mode & 0o777);
-        try {
+        const writeCopy = (outputPath) => {
+          const fd = fs.openSync(outputPath, "wx", stat.mode & 0o777);
           let position = 0;
-          for (const source of readFileLines(sourcePath, { end: stat.size })) {
-            position += source.length;
-            const newline = position < stat.size;
-            if (newline) position += 1;
-            const original = extension === ".jsonl" ? stripClaudeTranscriptThinkingBytes(source) : source;
-            // A Latin-1 byte view preserves captured tool output, including
-            // invalid UTF-8. Identifier tokens cannot cross a line boundary.
-            const rewritten = replaceClaudeTranscriptIdentifiers(original.toString("latin1"), mapping);
-            fs.writeFileSync(fd, Buffer.from(rewritten + (newline ? "\n" : ""), "latin1"));
+          let sourceOffset = 0;
+          let copiedOffset = 0;
+          try {
+            for (const source of readFileLines(sourcePath, { end: stat.size })) {
+              position += source.length;
+              const newline = position < stat.size;
+              if (newline) position += 1;
+              const original = extension === ".jsonl" ? stripClaudeTranscriptThinkingBytes(source) : source;
+              // A Latin-1 byte view preserves captured tool output, including
+              // invalid UTF-8. Identifier tokens cannot cross a line boundary.
+              const rewritten = replaceClaudeTranscriptIdentifiers(original.toString("latin1"), mapping);
+              const row = Buffer.from(rewritten + (newline ? "\n" : ""), "latin1");
+              fs.writeFileSync(fd, row);
+              if (newline) {
+                sourceOffset = position;
+                copiedOffset += row.length;
+              }
+            }
+          } finally {
+            fs.closeSync(fd);
           }
-        } finally {
-          fs.closeSync(fd);
-        }
+          return { sourceOffset, copiedOffset };
+        };
+        if (extension === ".jsonl") receipts({ sourcePath, targetPath, writeCopy });
+        else writeCopy(targetPath);
       } else {
         fs.copyFileSync(sourcePath, targetPath, fs.constants.COPYFILE_EXCL);
       }
@@ -365,7 +384,7 @@ function discoverForkedSessionId({ scratchDir, projectName, stagedSessionId }) {
   return found.size === 1 ? [...found][0] : null;
 }
 
-export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
+export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDir }) {
   const sourcePath = typeof session?.transcriptPath === "string"
     ? path.resolve(session.transcriptPath)
     : null;
@@ -408,6 +427,33 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
     targetProjectDir,
     `${stagedSessionId}${STAGED_FORK_MARKER_SUFFIX}`,
   );
+  const projectsMarkerPath = path.join(targetProjectsRoot, path.basename(targetMarkerPath));
+  const receiptHome = homeDir ?? path.resolve(resolvedTargetConfigDir, "../../../..");
+  const stagedOrigins = new Map();
+  const publishStagedCopy = ({ sourcePath: originalPath, targetPath, writeCopy }) => {
+    const source = readUsageOriginSource(receiptHome, originalPath);
+    return publishClaudeUsageCopy({
+      targetPath,
+      writeCopy,
+      resolveOrigin: ({ sourceOffset, copiedOffset }) => {
+        const origin = source ? { ...source, source_offset: sourceOffset, copied_offset: copiedOffset } : null;
+        stagedOrigins.set(targetPath, origin);
+        return origin;
+      },
+    });
+  };
+  const publishMaterializedCopy = ({ sourcePath: stagedPath, targetPath, writeCopy }) => (
+    publishClaudeUsageCopy({
+      targetPath,
+      writeCopy,
+      resolveOrigin: ({ sourceOffset, copiedOffset }) => {
+        // The staged transcript is removed on exit. Point to the exact
+        // persistent source that was read to create it.
+        const origin = stagedOrigins.get(stagedPath);
+        return origin?.copied_offset === sourceOffset ? { ...origin, copied_offset: copiedOffset } : null;
+      },
+    })
+  );
   if (
     fs.existsSync(targetTranscriptPath)
     || fs.existsSync(targetCompanionPath)
@@ -420,10 +466,16 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
 
   let projectDirectoryCreated = false;
   let markerCreated = false;
+  let projectsMarkerCreated = false;
   let transcriptCreated = false;
   let companionCreated = false;
+  let startedAtMs;
+  let usageWatcher;
+  const observedNativeCopies = new Set();
+  const stagedUsageCache = new Map();
   const cleanup = () => {
     let failed = false;
+    usageWatcher?.close();
     try {
       if (companionCreated && fs.existsSync(targetCompanionPath)) {
         fs.rmSync(targetCompanionPath, { recursive: true });
@@ -436,6 +488,7 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
       if (transcriptCreated && fs.existsSync(targetTranscriptPath)) {
         fs.unlinkSync(targetTranscriptPath);
       }
+      if (transcriptCreated) fs.rmSync(usageOriginPath(targetTranscriptPath), { force: true });
       transcriptCreated = false;
     } catch {
       failed = true;
@@ -445,6 +498,12 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
         fs.unlinkSync(targetMarkerPath);
       }
       markerCreated = false;
+    } catch {
+      failed = true;
+    }
+    try {
+      if (projectsMarkerCreated) fs.rmSync(projectsMarkerPath, { force: true });
+      projectsMarkerCreated = false;
     } catch {
       failed = true;
     }
@@ -468,8 +527,17 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
     }
     fs.writeFileSync(targetMarkerPath, "", { flag: "wx", mode: 0o600 });
     markerCreated = true;
-    const rekeyed = rekeyClaudeTranscriptFile({ sourcePath, targetPath: targetTranscriptPath,
-      expectedSessionId, stagedSessionId });
+    // Native Claude can use a different project directory when called from a
+    // new working directory. Keep the pending marker visible to all projects.
+    fs.writeFileSync(projectsMarkerPath, "", { flag: "wx", mode: 0o600 });
+    projectsMarkerCreated = true;
+    startedAtMs = fs.lstatSync(projectsMarkerPath).mtimeMs;
+    const rekeyed = publishStagedCopy({
+      sourcePath, targetPath: targetTranscriptPath,
+      writeCopy: (outputPath) => rekeyClaudeTranscriptFile({
+        sourcePath, targetPath: outputPath, expectedSessionId, stagedSessionId,
+      }),
+    });
     transcriptCreated = true;
     sourceSessionId = rekeyed.sourceSessionId;
     const sourceCompanionPath = path.join(path.dirname(sourcePath), sourceSessionId);
@@ -480,7 +548,7 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
         throw new Error("Managed Claude session companion is not a safe directory.");
       }
       companionCreated = true;
-      copyRekeyedClaudeCompanion(sourceCompanionPath, targetCompanionPath, rekeyed.mapping);
+      copyRekeyedClaudeCompanion(sourceCompanionPath, targetCompanionPath, rekeyed.mapping, publishStagedCopy);
     }
 
     const sourceStatAfter = fs.lstatSync(sourcePath);
@@ -504,21 +572,79 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
     throw new Error("Could not stage the managed Claude session fork.");
   }
 
+  const recordObservedNativeCopy = (forkedTranscriptPath, { knownTarget = false, finished = false } = {}) => {
+    if (forkedTranscriptPath === targetTranscriptPath) return;
+    const recorded = recordNativeClaudeUsageOrigin({
+      stagedPath: targetTranscriptPath, targetPath: forkedTranscriptPath, stagedSessionId, startedAtMs,
+      origin: stagedOrigins.get(targetTranscriptPath), knownTarget, finished, stagedUsageCache,
+    });
+    if (recorded) {
+      observedNativeCopies.add(forkedTranscriptPath);
+      if (!finished) usageWatcher?.close();
+    }
+    if (!finished || (!observedNativeCopies.has(forkedTranscriptPath) && !knownTarget)) return;
+    const forkedCompanionPath = forkedTranscriptPath.slice(0, -".jsonl".length);
+    for (const [stagedPath, origin] of stagedOrigins) {
+      if (stagedPath === targetTranscriptPath) continue;
+      const targetPath = path.join(forkedCompanionPath, path.relative(targetCompanionPath, stagedPath));
+      recordNativeClaudeUsageOrigin({
+        stagedPath, targetPath, stagedSessionId, startedAtMs, origin, knownTarget: true, finished, stagedUsageCache,
+      });
+    }
+  };
+
+  const recordProjectNativeCopies = ({ finished }) => {
+    for (const projectEntry of readDirectory(targetProjectsRoot)) {
+      if (!projectEntry.isDirectory()) continue;
+      const projectDir = path.join(targetProjectsRoot, projectEntry.name);
+      const stat = fs.lstatSync(projectDir, { throwIfNoEntry: false });
+      if (!stat?.isDirectory() || stat.mtimeMs < startedAtMs) continue;
+      for (const entry of readDirectory(projectDir, { missingIsEmpty: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+        if (!SESSION_ID_PATTERN.test(entry.name.slice(0, -".jsonl".length))) continue;
+        recordObservedNativeCopy(path.join(projectDir, entry.name), { finished });
+      }
+    }
+  };
+
+  const observeNativeUsage = () => {
+    try {
+      usageWatcher = fs.watch(targetProjectsRoot, { persistent: false, recursive: true }, (_event, name) => {
+        if (!name || name.split(path.sep).length !== 2 || !name.endsWith(".jsonl")) return;
+        if (!SESSION_ID_PATTERN.test(path.basename(name, ".jsonl"))) return;
+        try { recordObservedNativeCopy(path.join(targetProjectsRoot, name)); } catch {}
+      });
+      usageWatcher.on("error", () => usageWatcher.close());
+      recordProjectNativeCopies({ finished: false });
+    } catch {
+      // The exit path also checks for the native transcript.
+    }
+  };
+
   const materializeIfMissing = ({ scratchDir } = {}) => {
     if (!transcriptCreated || !fs.existsSync(targetTranscriptPath)) return null;
     const forkedSessionId = discoverForkedSessionId({ scratchDir, projectName, stagedSessionId });
-    if (!forkedSessionId) return null;
+    if (!forkedSessionId) {
+      // A native reply can be written without creating a scratch UUID folder.
+      // Only match new transcripts with exact evidence of this staged history.
+      recordProjectNativeCopies({ finished: true });
+      return null;
+    }
     const forkedTranscriptPath = path.join(targetProjectDir, `${forkedSessionId}.jsonl`);
-    if (fs.existsSync(forkedTranscriptPath)) return null;
-    const rekeyedFork = rekeyClaudeTranscriptFile({
-      sourcePath: targetTranscriptPath,
-      targetPath: forkedTranscriptPath,
-      expectedSessionId: stagedSessionId,
-      stagedSessionId: forkedSessionId,
-    });
     const forkedCompanionPath = path.join(targetProjectDir, forkedSessionId);
+    if (fs.existsSync(forkedTranscriptPath)) {
+      recordObservedNativeCopy(forkedTranscriptPath, { knownTarget: true, finished: true });
+      return null;
+    }
+    const rekeyedFork = publishMaterializedCopy({
+      sourcePath: targetTranscriptPath, targetPath: forkedTranscriptPath,
+      writeCopy: (outputPath) => rekeyClaudeTranscriptFile({
+        sourcePath: targetTranscriptPath, targetPath: outputPath,
+        expectedSessionId: stagedSessionId, stagedSessionId: forkedSessionId,
+      }),
+    });
     if (companionCreated && fs.existsSync(targetCompanionPath) && !fs.existsSync(forkedCompanionPath)) {
-      copyRekeyedClaudeCompanion(targetCompanionPath, forkedCompanionPath, rekeyedFork.mapping);
+      copyRekeyedClaudeCompanion(targetCompanionPath, forkedCompanionPath, rekeyedFork.mapping, publishMaterializedCopy);
     }
     return forkedSessionId;
   };
@@ -529,6 +655,7 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir }) {
     targetMarkerPath,
     targetTranscriptPath,
     targetCompanionPath: companionCreated ? targetCompanionPath : null,
+    observeNativeUsage,
     materializeIfMissing,
     cleanup,
   });

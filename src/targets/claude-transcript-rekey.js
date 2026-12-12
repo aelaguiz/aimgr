@@ -129,11 +129,13 @@ function parseTranscriptLines(content) {
   return entries;
 }
 
-function* readTranscriptEntries(sourcePath) {
+function* readTranscriptEntries(sourcePath, size) {
   let lineNumber = 0;
   let malformedLine = null;
-  for (const bytes of readFileLines(sourcePath)) {
+  let offset = 0;
+  for (const bytes of readFileLines(sourcePath, { end: size })) {
     lineNumber += 1;
+    offset = Math.min(offset + bytes.length + 1, size);
     const line = UTF8.decode(bytes);
     if (!line.trim()) continue;
     if (malformedLine !== null) {
@@ -147,7 +149,7 @@ function* readTranscriptEntries(sourcePath) {
       malformedLine = lineNumber;
       continue;
     }
-    yield { entry, line };
+    yield { entry, line, offset };
   }
 }
 
@@ -169,8 +171,9 @@ export function rekeyClaudeTranscriptFile({
   const observedSessionIds = new Set();
   const mapping = new Map();
   const reserved = new Set([stagedSessionId]);
+  const sourceSize = fs.statSync(sourcePath).size;
   let count = 0;
-  for (const { entry, line } of readTranscriptEntries(sourcePath)) {
+  for (const { entry, line } of readTranscriptEntries(sourcePath, sourceSize)) {
     count += 1;
     if (typeof entry.sessionId === "string" && UUID_PATTERN.test(entry.sessionId)) observedSessionIds.add(entry.sessionId);
     collectStructuredIdentifiers(entry, mapping, reserved);
@@ -186,16 +189,21 @@ export function rekeyClaudeTranscriptFile({
   mapping.set(sourceSessionId, stagedSessionId);
   const fd = fs.openSync(targetPath, "wx", 0o600);
   let complete = false;
+  let sourceOffset = 0;
+  let copiedOffset = 0;
   try {
-    for (const { entry } of readTranscriptEntries(sourcePath)) {
-      fs.writeFileSync(fd, `${rewriteEntry(entry, mapping)}\n`);
+    for (const { entry, offset } of readTranscriptEntries(sourcePath, sourceSize)) {
+      const row = Buffer.from(`${rewriteEntry(entry, mapping)}\n`);
+      fs.writeFileSync(fd, row);
+      sourceOffset = offset;
+      copiedOffset += row.length;
     }
     complete = true;
   } finally {
     fs.closeSync(fd);
     if (!complete) fs.unlinkSync(targetPath);
   }
-  return Object.freeze({ sourceSessionId, stagedSessionId, mapping });
+  return Object.freeze({ sourceSessionId, stagedSessionId, mapping, sourceOffset, copiedOffset });
 }
 
 export function rekeyClaudeTranscript(content, {
