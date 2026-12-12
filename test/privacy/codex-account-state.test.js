@@ -283,6 +283,15 @@ test("build-scoped Codex homes isolate skills/.system per artifact while preserv
   fs.writeFileSync(path.join(shared, "skills", "from-common", "SKILL.md"), "---\nname: from-common\n---\n");
   prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "1".repeat(64) });
   assert.equal(fs.readFileSync(path.join(buildA.codexHome, "skills", "from-common", "SKILL.md"), "utf8"), "---\nname: from-common\n---\n");
+
+  // Cross-account: a skill installed in account 1 build A promotes to sharedHome/skills and reaches account 2 build B.
+  fs.mkdirSync(path.join(buildA.codexHome, "skills", "cross-account-skill"), { recursive: true });
+  fs.writeFileSync(path.join(buildA.codexHome, "skills", "cross-account-skill", "SKILL.md"), "---\nname: cross-account-skill\n---\n");
+  const account2 = prepareCodexAccountState({ ...options, accountId: "second-account" });
+  const account2BuildB = prepareCodexBuildHome({ account: account2, homeDir: options.homeDir, artifactSet: "2".repeat(64) });
+  assert.equal(fs.readFileSync(path.join(shared, "skills", "cross-account-skill", "SKILL.md"), "utf8"), "---\nname: cross-account-skill\n---\n");
+  assert.equal(fs.readFileSync(path.join(account2BuildB.codexHome, "skills", "cross-account-skill", "SKILL.md"), "utf8"), "---\nname: cross-account-skill\n---\n");
+
   fs.rmSync(path.join(shared, "skills", "from-common"), { recursive: true, force: true });
   prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "1".repeat(64) });
   assert.equal(fs.existsSync(path.join(buildA.codexHome, "skills", "from-common")), false);

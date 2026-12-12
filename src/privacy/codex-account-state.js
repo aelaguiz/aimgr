@@ -349,11 +349,26 @@ export function syncCodexBuildSkills({ account, includeSiblings = true } = {}) {
   const siblingSkillsDirs = [];
   if (includeSiblings) {
     const sharedHash = hash(account.sharedHome);
-    const buildsRoot = path.join(account.accountRoot, "builds");
-    for (const artifactDir of readDirNamesOrEmpty(buildsRoot)) {
-      const candidate = path.join(buildsRoot, artifactDir, sharedHash, "skills");
-      if (candidate === buildSkillsDir) continue;
-      if (lstatOrNull(candidate)?.isDirectory()) siblingSkillsDirs.push(candidate);
+    const accountRoots = [];
+    const accountsDir = account.base ? path.join(account.base, "accounts", "openai-codex") : null;
+    if (accountsDir && isAccessibleDirectory(accountsDir)) {
+      for (const name of readDirNamesOrEmpty(accountsDir)) {
+        const candidate = path.join(accountsDir, name);
+        if (lstatOrNull(candidate)?.isDirectory()) accountRoots.push(candidate);
+      }
+    }
+    if (!accountRoots.includes(account.accountRoot)) accountRoots.push(account.accountRoot);
+    for (const root of accountRoots) {
+      const buildsRoot = path.join(root, "builds");
+      for (const artifactDir of readDirNamesOrEmpty(buildsRoot)) {
+        const siblingHome = path.join(buildsRoot, artifactDir, sharedHash);
+        const candidate = path.join(siblingHome, "skills");
+        if (candidate === buildSkillsDir) continue;
+        if (!lstatOrNull(candidate)?.isDirectory()) continue;
+        const owner = readOwner(siblingHome);
+        if (owner?.schema !== 1 || owner.sharedHome !== account.sharedHome || owner.environmentId !== account.environmentId) continue;
+        siblingSkillsDirs.push(candidate);
+      }
     }
   }
   let promoted = promoteLocalBuildSkills(buildSkillsDir, sharedSkillsDir);
