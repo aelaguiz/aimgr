@@ -845,3 +845,92 @@ test("native fork receipt covers ordered copied usage and excludes its new assis
   }
   assert.equal(fs.existsSync(target + ".usage-origin.json"), true);
 });
+
+test("native fork receipt covers reordered and repeated zeroed copies only within the copied prefix", (t) => {
+  const home = mkTempHome();
+  const sourceId = THREAD_IDS[0];
+  const usage = {
+    input_tokens: 12,
+    output_tokens: 4,
+    cache_creation_input_tokens: 17,
+    cache_read_input_tokens: 33,
+    cache_creation: { ephemeral_5m_input_tokens: 17, ephemeral_1h_input_tokens: 0 },
+    server_tool_use: null,
+  };
+  const sourcePath = writeManagedSession({
+    home, account: "source", threadId: sourceId, cwd: path.join(home, "workspace"),
+    events: [1, 2, 3].map((index) => ({
+      type: "assistant", uuid: THREAD_IDS[index], sessionId: sourceId,
+      requestId: `req_fixture_${index}`, timestamp: new Date(NOW_MS + index).toISOString(),
+      message: { id: `msg_fixture_${index}`, model: "claude-fable-1", usage },
+    })),
+  });
+  const targetConfigDir = path.join(home, ".aimgr", "claude-homes", "target", ".claude");
+  const staged = stageManagedClaudeSessionFork({
+    session: { transcriptPath: sourcePath, threadId: sourceId }, targetConfigDir,
+  });
+  t.after(() => {
+    try {
+      staged.cleanup();
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+  const [, first, second, third] = fs.readFileSync(staged.targetTranscriptPath, "utf8").trimEnd().split("\n").map(JSON.parse);
+  const zeroedUsage = {
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    output_tokens: 0,
+    input_tokens: 0,
+    server_tool_use: null,
+    cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 17 },
+  };
+  const copiedFirst = { ...first, requestSessionId: staged.stagedSessionId };
+  const zeroed = (row) => ({
+    ...row, requestSessionId: staged.stagedSessionId, message: { ...row.message, usage: zeroedUsage },
+  });
+  const fresh = {
+    ...third, uuid: THREAD_IDS[4], requestId: "req_fixture_fresh",
+    timestamp: new Date(fs.statSync(staged.targetMarkerPath).mtimeMs + 1000).toISOString(),
+    message: { ...third.message, id: "msg_fixture_fresh" },
+  };
+  const jsonl = (rows, sessionId) => rows.map((row) => JSON.stringify({ ...row, sessionId }) + "\n").join("");
+  const writeTarget = (index, rows) => {
+    const sessionId = THREAD_IDS[index];
+    const targetPath = path.join(path.dirname(staged.targetTranscriptPath), `${sessionId}.jsonl`);
+    fs.writeFileSync(targetPath, jsonl(rows, sessionId));
+    return targetPath + ".usage-origin.json";
+  };
+
+  const copied = [zeroed(second), zeroed(first), zeroed(first), zeroed(third)];
+  const usageReceipt = writeTarget(5, [...copied, fresh]);
+  const noTurnReceipt = writeTarget(6, copied);
+  const pending = [
+    ["a nonzero copy behind the staged position", [zeroed(second), zeroed(first), copiedFirst]],
+    ["a nonzero copy at a previously matched position", [zeroed(second), zeroed(first), second]],
+    ["a zeroed copy after the first new reply", [zeroed(first), fresh, zeroed(second)]],
+    ["changed request ID", [{ ...zeroed(first), requestId: fresh.requestId }]],
+    ["changed message ID", [{ ...zeroed(first), message: { ...zeroed(first).message, id: fresh.message.id } }]],
+    ["changed model", [{ ...zeroed(first), message: { ...zeroed(first).message, model: "claude-opus-4-8" } }]],
+    ["changed timestamp", [{ ...zeroed(first), timestamp: fresh.timestamp }]],
+    ["changed assistant UUID", [{ ...zeroed(first), uuid: fresh.uuid }]],
+    ["increased input tokens", [{ ...zeroed(first), message: { ...first.message, usage: { ...zeroedUsage, input_tokens: 13 } } }]],
+    ["different reasoning tokens", [{ ...zeroed(first), message: { ...first.message, usage: { ...zeroedUsage, reasoning_tokens: 1 } } }]],
+    ["changed ancillary usage", [{ ...zeroed(first), message: { ...first.message, usage: { ...zeroedUsage, cache_creation: null } } }]],
+  ].map(([scenario, rows], index) => [scenario, writeTarget(index + 7, rows)]);
+  const missingStageLink = writeTarget(18, [{ ...zeroed(first), requestSessionId: undefined }]);
+
+  staged.observeNativeUsage();
+  const receipt = JSON.parse(fs.readFileSync(usageReceipt, "utf8"));
+  assert.equal(receipt.source_path, path.relative(home, sourcePath));
+  assert.equal(receipt.source_offset, fs.statSync(sourcePath).size);
+  assert.equal(receipt.copied_offset, Buffer.byteLength(jsonl(copied, THREAD_IDS[5])));
+  assert.equal(fs.existsSync(noTurnReceipt), false);
+
+  assert.equal(staged.materializeIfMissing(), null);
+  assert.equal(JSON.parse(fs.readFileSync(noTurnReceipt, "utf8")).copied_offset, Buffer.byteLength(jsonl(copied, THREAD_IDS[6])));
+  for (const [scenario, receiptPath] of pending) {
+    assert.equal(JSON.parse(fs.readFileSync(receiptPath, "utf8")).status, "pending", scenario);
+  }
+  assert.equal(fs.existsSync(missingStageLink), false);
+});

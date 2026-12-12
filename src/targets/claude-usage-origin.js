@@ -1,9 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { readFileLines } from "../io/file-lines.js";
 
 const USAGE_ORIGIN_SUFFIX = ".usage-origin.json";
+const NATIVE_FORK_ZEROED_USAGE = {
+  input_tokens: 0,
+  cache_creation_input_tokens: 0,
+  cache_read_input_tokens: 0,
+  output_tokens: 0,
+};
 
 export function usageOriginPath(transcriptPath) {
   return transcriptPath + USAGE_ORIGIN_SUFFIX;
@@ -77,21 +84,36 @@ function* usageRows(transcriptPath, size) {
       continue;
     }
     if (row?.type !== "assistant" || !row.message?.usage) continue;
+    const request = [row.requestId, row.message.id, row.message.model];
     yield {
       offset,
       uuid: row.uuid,
       originUuid: row.forkedFrom?.messageUuid,
       originSession: row.forkedFrom?.sessionId ?? row.requestSessionId,
+      requestSession: row.requestSessionId,
       session: row.sessionId,
-      timestamp: Date.parse(row.timestamp),
-      usage: JSON.stringify([row.requestId, row.message.id, row.message.model, row.message.usage]),
+      timestamp: row.timestamp,
+      requestKey: JSON.stringify(request),
+      hasRequestIdentity: request.every((value) => typeof value === "string" && value.length > 0),
+      usage: row.message.usage,
+      usageKey: JSON.stringify(row.message.usage),
     };
   }
 }
 
+function matchesZeroedUsage(row, witness) {
+  return row.hasRequestIdentity
+    && row.requestKey === witness.requestKey
+    && typeof row.timestamp === "string"
+    && Number.isFinite(Date.parse(row.timestamp))
+    && row.timestamp === witness.timestamp
+    && (row.usage.reasoning_tokens ?? 0) === 0
+    && isDeepStrictEqual(row.usage, { ...witness.usage, ...NATIVE_FORK_ZEROED_USAGE });
+}
+
 // Native Claude chooses the final session ID and can omit non-message rows.
-// It preserves copied assistant UUIDs and provider usage. Only certify an
-// ordered prefix whose assistant usage rows are a subsequence of the stage.
+// It can also zero the copied token counters and replay those rows out of
+// order. Allow that only with the staged request pointer and exact identity.
 export function recordNativeClaudeUsageOrigin({
   stagedPath, targetPath, stagedSessionId, startedAtMs, origin, knownTarget, finished, stagedUsageCache,
 }) {
@@ -118,17 +140,22 @@ export function recordNativeClaudeUsageOrigin({
   let linkedToStage = false;
   for (const row of usageRows(targetPath, Number(stat.size))) {
     const uuid = row.originSession === stagedSessionId ? row.originUuid ?? row.uuid : row.uuid;
-    const matching = stageByUuid.get(uuid)?.find((witness) => (
-      witness.offset > stageOffset && witness.usage === row.usage
+    const orderedMatch = stageByUuid.get(uuid)?.find((witness) => (
+      witness.offset > stageOffset && witness.requestKey === row.requestKey && witness.usageKey === row.usageKey
     ));
+    const matching = orderedMatch ?? (
+      row.requestSession === stagedSessionId && row.originSession === stagedSessionId && uuid === row.uuid
+        ? stageByUuid.get(row.uuid)?.find((witness) => matchesZeroedUsage(row, witness))
+        : undefined
+    );
     linkedToStage ||= Boolean(matching) || row.originSession === stagedSessionId;
     if (matching && !freshUsage) {
-      stageOffset = matching.offset;
+      stageOffset = Math.max(stageOffset, matching.offset);
       copiedOffset = row.offset;
       continue;
     }
     const hasOtherOrigin = row.originSession && row.originSession !== row.session;
-    if (matching || stageByUuid.has(uuid) || hasOtherOrigin || !(row.timestamp > startedAtMs)) {
+    if (matching || stageByUuid.has(uuid) || hasOtherOrigin || !(Date.parse(row.timestamp) > startedAtMs)) {
       unresolved = true;
       break;
     }
