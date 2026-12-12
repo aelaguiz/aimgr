@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const VALID_RUNTIMES = new Set(["claude", "codex", "agy"]);
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const CODEX_ROLLOUT_RE = /(?:^|\/)rollout-[^/]*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{4,128}$/;
 const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -206,6 +208,44 @@ export function snapshotCodexSessionIds(codexHome) {
     }
   };
   walk(sessionsRoot, 0);
+  return ids;
+}
+
+export function readProcessCodexSessionIds(
+  pid,
+  { platform = process.platform, execFileSyncImpl = execFileSync } = {},
+) {
+  const ids = new Set();
+  if (!Number.isInteger(pid) || pid <= 0) return ids;
+  if (platform === "linux") {
+    const fdDir = `/proc/${pid}/fd`;
+    let entries;
+    try { entries = fs.readdirSync(fdDir); } catch { return ids; }
+    for (const ent of entries) {
+      try {
+        const target = fs.readlinkSync(path.join(fdDir, ent));
+        const m = target.match(CODEX_ROLLOUT_RE);
+        if (m) ids.add(m[1].toLowerCase());
+      } catch {
+        // fd closed concurrently
+      }
+    }
+    return ids;
+  }
+  try {
+    const out = execFileSyncImpl("lsof", ["-Fn", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    for (const line of String(out || "").split("\n")) {
+      if (!line.startsWith("n")) continue;
+      const m = line.slice(1).match(CODEX_ROLLOUT_RE);
+      if (m) ids.add(m[1].toLowerCase());
+    }
+  } catch {
+    // Process exited or lsof unavailable; never fall back to scanning shared CODEX_HOME.
+  }
   return ids;
 }
 

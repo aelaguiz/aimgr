@@ -5,7 +5,7 @@ import path from "node:path";
 import { prepareCodexNativeInvocation } from "../privacy/codex-native-invocation.js";
 import { codexArguments } from "../privacy/codex-arguments.js";
 import { superviseCodexAppServerStdio } from "../io/codex-app-server-stdio.js";
-import { extractCodexResumeId, snapshotCodexSessionIds, writeSessionOwner } from "../session-owner.js";
+import { extractCodexResumeId, readProcessCodexSessionIds, writeSessionOwner } from "../session-owner.js";
 
 function configDefinesBrowserOsNeo(homeDir, prepared) {
   const candidates = [
@@ -37,6 +37,7 @@ export async function runCodexInteractive({
   stdin = process.stdin,
   stdout = process.stdout,
   ownerFlushIntervalMs = 2000,
+  resolveChildSessionIds = readProcessCodexSessionIds,
 } = {}) {
   if (!Array.isArray(args) || !args.every((arg) => typeof arg === "string")) {
     throw new Error("Codex launch arguments must be strings.");
@@ -62,17 +63,21 @@ export async function runCodexInteractive({
     onError,
     onNotice: message => process.stderr.write(`[aim] ${message}\n`),
   });
-  const codexHomeForOwner = prepared?.codexHome || invocation.env?.CODEX_HOME || path.join(homeDir ?? os.homedir(), ".codex");
-  const recordedCodexSessions = snapshotCodexSessionIds(codexHomeForOwner);
+  const recordedCodexSessions = new Set();
   const resumedCodexId = extractCodexResumeId(args);
   if (resumedCodexId) {
     recordedCodexSessions.add(resumedCodexId);
     try { writeSessionOwner({ homeDir: homeDir ?? os.homedir(), runtime: "codex", sessionId: resumedCodexId, env: effectiveEnv, cwd: invocation.cwd }); } catch { /* non-fatal */ }
   }
-  const flushNewCodexOwners = () => {
+  let child;
+  // Bind sidecar ownership strictly to rollout file(s) opened by this launched child PID,
+  // never scanning shared CODEX_HOME (which cross-contaminates concurrent launches).
+  const flushChildCodexOwners = () => {
     let wrote = 0;
+    const pid = child?.pid;
+    if (!Number.isInteger(pid) || pid <= 0) return 0;
     try {
-      for (const sid of snapshotCodexSessionIds(codexHomeForOwner)) {
+      for (const sid of resolveChildSessionIds(pid)) {
         if (!recordedCodexSessions.has(sid)) {
           writeSessionOwner({ homeDir: homeDir ?? os.homedir(), runtime: "codex", sessionId: sid, env: effectiveEnv, cwd: invocation.cwd });
           recordedCodexSessions.add(sid);
@@ -82,7 +87,6 @@ export async function runCodexInteractive({
     } catch { /* non-fatal */ }
     return wrote;
   };
-  let child;
   try {
     invocation.beforeSpawn?.();
     child = spawnImpl(invocation.command, invocation.args, {
@@ -99,25 +103,33 @@ export async function runCodexInteractive({
   const transport = ownedAppServer ? superviseCodexAppServerStdio({ input: stdin, output: stdout, child,
     entry: invocation.entries.at(-1), flush: invocation.flushSettings, onError }) : null;
   let ownerTimer = null;
+  let earlyOwnerTimer = null;
+  const clearOwnerTimers = () => {
+    if (earlyOwnerTimer) { clearTimeout(earlyOwnerTimer); earlyOwnerTimer = null; }
+    if (ownerTimer) { clearInterval(ownerTimer); ownerTimer = null; }
+  };
+  const pollChildOwners = () => {
+    if (flushChildCodexOwners() > 0 && isExec) {
+      clearOwnerTimers();
+    }
+  };
   if (ownerFlushIntervalMs > 0) {
-    ownerTimer = setInterval(() => {
-      if (flushNewCodexOwners() > 0 && isExec && ownerTimer) {
-        clearInterval(ownerTimer);
-        ownerTimer = null;
-      }
-    }, ownerFlushIntervalMs);
+    if (ownerFlushIntervalMs > 250) {
+      earlyOwnerTimer = setTimeout(pollChildOwners, 250);
+      earlyOwnerTimer.unref?.();
+    }
+    ownerTimer = setInterval(pollChildOwners, ownerFlushIntervalMs);
     ownerTimer.unref?.();
   }
   try { return await new Promise((resolve, reject) => {
     child.once("error", reject);
     child.once("close", (code, signal) => {
-      if (ownerTimer) { clearInterval(ownerTimer); ownerTimer = null; }
+      clearOwnerTimers();
       invocation.childClosed?.();
-      flushNewCodexOwners();
       resolve({ code: Number.isInteger(code) ? code : 1, signal: signal ?? null });
     });
   }); } finally {
-    if (ownerTimer) { clearInterval(ownerTimer); ownerTimer = null; }
+    clearOwnerTimers();
     try { await transport?.finished; }
     finally { try { await transport?.close(); } finally { await invocation.close(); } }
   }
