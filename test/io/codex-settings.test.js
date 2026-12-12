@@ -174,6 +174,39 @@ test("idle supervision runs no state helper and missed events still publish sett
   await owner.close();
 });
 
+test("supervisor settles immediately after initial write and ignores null-filename / sibling watcher noise", async t => {
+  const { source, entry, read } = fixture(t);
+  const listeners = [];
+  t.mock.method(fs, "watch", (_dir, listener) => {
+    listeners.push(listener);
+    return Object.assign(new EventEmitter(), { close() {} });
+  });
+  let calls = 0;
+  const owner = await superviseCodexSettings([entry], { stateIO: request => { calls++; return codexStateIO(request); } });
+  t.after(() => owner.close());
+  // Without calling owner.flush(), initial reconciliation must already be settled.
+  const settledCalls = calls;
+  // Simulate macOS fs.watch null-filename bursts and sibling writes in ~/.codex (history.jsonl, WAL).
+  const sibling = path.join(path.dirname(source), "history.jsonl");
+  for (let i = 0; i < 10; i++) {
+    fs.writeFileSync(sibling, `{"turn":${i}}\n`);
+    for (const listener of listeners) listener("change", null);
+    await delay(35);
+  }
+  await delay(1200);
+  assert.equal(calls, settledCalls, "idle supervisor with watcher noise must not invoke state_io");
+  // Real change still reconciles promptly and settles again.
+  fs.writeFileSync(source, 'model="after-noise"\n');
+  for (const listener of listeners) listener("change", null);
+  const deadline = Date.now() + 2000;
+  while (read(entry.view).model !== "after-noise" && Date.now() < deadline) await delay(30);
+  assert.equal(read(entry.view).model, "after-noise");
+  const afterEditCalls = calls;
+  await delay(1200);
+  assert.equal(calls, afterEditCalls, "supervisor must settle immediately after a real edit");
+  await owner.close();
+});
+
 test("the first repair of invalid input normalizes relative paths",async t=>{
   const {source,entry,read}=fixture(t);
   await reconcileCodexSettings(entry);
