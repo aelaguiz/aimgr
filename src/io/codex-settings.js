@@ -305,7 +305,7 @@ export async function reconcileCodexSettings(entry, { stateIO = codexStateIO, on
 
 export async function superviseCodexSettings(entries, options = {}) {
   let closed = false, running = Promise.resolve(), observed;
-  const watchers = [], timers = new Set(), states = new Map();
+  const timers = new Set(), states = new Map();
   // A missed-event fallback only checks the current inputs' metadata. It must
   // not start Python or acquire the source lock at idle. Events and explicit
   // flushes still settle in-flight edits and interrupted transactions.
@@ -369,45 +369,16 @@ export async function superviseCodexSettings(entries, options = {}) {
     }, 25);
     timers.add(timer);
   };
-  try {
-    const watchedNames = new Map();
-    for (const e of entries) {
-      for (const file of [e.origin, e.view]) {
-        const dir = path.dirname(file);
-        if (!watchedNames.has(dir)) watchedNames.set(dir, new Set());
-        watchedNames.get(dir).add(path.basename(file));
-      }
-    }
-    for (const [directory, names] of watchedNames) {
-      let watcher;
-      const onEvent = (_eventType, filename) => {
-        if (filename != null) {
-          const name = String(filename);
-          if (!names.has(name) && !name.startsWith(".aim-codex-settings-")) return;
-        }
-        changed();
-      };
-      try { watcher = fs.watch(directory, onEvent); }
-      catch (error) {
-        if (error.code === "EACCES" && entries.some(e => path.dirname(e.origin) === directory)) continue;
-        throw error;
-      }
-      watcher.on("error", error => options.onError?.(error));
-      watchers.push(watcher);
-    }
-  } catch (error) {
-    closed = true;
-    watchers.forEach(w => w.close());
-    for (const timer of timers) clearTimeout(timer);
-    throw error;
-  }
+  // No fs.watch: the settings file lives in ~/.codex itself, and a directory watch there receives every session, history
+  // and SQLite WAL write from every Codex session on the account. fseventsd sandbox-checks each event for each watcher,
+  // so dozens of shared-account supervisors drove it to 3+ cores on Mini 2 (Dec 11, 2026). The in-process stat poll
+  // below sees the same changes within a second, and flush()/close() still settle synchronously.
   const periodic = setInterval(() => { if (signature() !== observed) changed(); }, 1000);
   periodic.unref();
   return { entries, states, flush: reconcile, async close() {
     if (closed) return;
     closed = true; clearInterval(periodic);
     for (const timer of timers) clearTimeout(timer);
-    watchers.forEach(w => w.close());
     await reconcile();
   } };
 }

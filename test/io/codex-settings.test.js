@@ -155,17 +155,18 @@ test("invocation supervisor flushes native edits and closes its watchers",async 
   await owner.close();
 });
 
-test("idle supervision runs no state helper and missed events still publish settings", async t => {
+test("idle supervision runs no state helper and a source edit publishes on the poll", async t => {
   const { source, entry, read } = fixture(t);
-  // Deliberately drop every watcher notification to exercise the fallback.
-  t.mock.method(fs, "watch", () => Object.assign(new EventEmitter(), { close() {} }));
+  let watches = 0;
+  t.mock.method(fs, "watch", () => { watches++; return Object.assign(new EventEmitter(), { close() {} }); });
   let calls = 0;
   const owner = await superviseCodexSettings([entry], { stateIO: request => { calls++; return codexStateIO(request); } });
   t.after(() => owner.close());
   await owner.flush();
+  assert.equal(watches, 0, "the supervisor must not register any fs.watch");
   const idleCalls = calls;
   await delay(2200);
-  assert.equal(calls, idleCalls, "unchanged fallback checks must not invoke the state helper");
+  assert.equal(calls, idleCalls, "unchanged poll checks must not invoke the state helper");
   fs.writeFileSync(source, 'model="changed-without-an-event"\n');
   const deadline = Date.now() + 3000;
   while (read(entry.view).model !== "changed-without-an-event" && Date.now() < deadline) await delay(40);
@@ -174,37 +175,33 @@ test("idle supervision runs no state helper and missed events still publish sett
   await owner.close();
 });
 
-test("supervisor settles immediately after initial write and ignores null-filename / sibling watcher noise", async t => {
+test("supervisor settles immediately and ignores sibling churn in the settings directory", async t => {
   const { source, entry, read } = fixture(t);
-  const listeners = [];
-  t.mock.method(fs, "watch", (_dir, listener) => {
-    listeners.push(listener);
-    return Object.assign(new EventEmitter(), { close() {} });
-  });
+  let watches = 0;
+  t.mock.method(fs, "watch", () => { watches++; return Object.assign(new EventEmitter(), { close() {} }); });
   let calls = 0;
   const owner = await superviseCodexSettings([entry], { stateIO: request => { calls++; return codexStateIO(request); } });
   t.after(() => owner.close());
   // Without calling owner.flush(), initial reconciliation must already be settled.
   const settledCalls = calls;
-  // Simulate macOS fs.watch null-filename bursts and sibling writes in ~/.codex (history.jsonl, WAL).
+  // Sibling writes in ~/.codex (history.jsonl, WAL) as Codex sessions make them.
   const sibling = path.join(path.dirname(source), "history.jsonl");
-  for (let i = 0; i < 10; i++) {
-    fs.writeFileSync(sibling, `{"turn":${i}}\n`);
-    for (const listener of listeners) listener("change", null);
-    await delay(35);
-  }
+  for (let i = 0; i < 30; i++) { fs.writeFileSync(sibling, `{"turn":${i}}\n`); await delay(40); }
   await delay(1200);
-  assert.equal(calls, settledCalls, "idle supervisor with watcher noise must not invoke state_io");
-  // Real change still reconciles promptly and settles again.
+  assert.equal(calls, settledCalls, "sibling churn must not invoke state_io");
+  // A real change reconciles on the poll and settles again.
   fs.writeFileSync(source, 'model="after-noise"\n');
-  for (const listener of listeners) listener("change", null);
-  const deadline = Date.now() + 2000;
+  const deadline = Date.now() + 2500;
   while (read(entry.view).model !== "after-noise" && Date.now() < deadline) await delay(30);
   assert.equal(read(entry.view).model, "after-noise");
   const afterEditCalls = calls;
   await delay(1200);
   assert.equal(calls, afterEditCalls, "supervisor must settle immediately after a real edit");
+  // close() still publishes an edit made just before it, without waiting for the poll.
+  fs.writeFileSync(source, 'model="at-close"\n');
   await owner.close();
+  assert.equal(read(entry.view).model, "at-close");
+  assert.equal(watches, 0, "the supervisor must not register any fs.watch");
 });
 
 test("the first repair of invalid input normalizes relative paths",async t=>{
