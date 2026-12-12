@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -185,6 +186,91 @@ export function mergeSessionStartHook(existingHooks, runtime, { scriptPath = THI
   }
   hooks.SessionStart = list;
   return hooks;
+}
+
+export function readCodexRolloutMeta(filePath) {
+  const filenameMatch = path.basename(filePath).match(UUID_RE);
+  let sessionId = filenameMatch ? filenameMatch[0].toLowerCase() : null;
+  let parentThreadId = null;
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(262144);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (bytesRead > 0) {
+      const nl = buf.indexOf(0x0a, 0);
+      const line = buf.subarray(0, nl >= 0 && nl < bytesRead ? nl : bytesRead).toString("utf8").trim();
+      if (line.startsWith("{")) {
+        const parsed = JSON.parse(line);
+        const payload = parsed?.payload && typeof parsed.payload === "object" ? parsed.payload : {};
+        const metaId = clean(payload.id);
+        if (metaId && UUID_RE.test(metaId)) {
+          sessionId = metaId.toLowerCase();
+        }
+        const ptid = clean(payload.source?.subagent?.thread_spawn?.parent_thread_id);
+        if (ptid && UUID_RE.test(ptid)) {
+          parentThreadId = ptid.toLowerCase();
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: fall back to filename UUID if line 1 is not flushed yet.
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+  return { sessionId, parentThreadId };
+}
+
+function normalizeSessionsPrefixes(codexHome) {
+  const raw = path.resolve(codexHome, "sessions");
+  const prefixes = new Set([raw.endsWith(path.sep) ? raw : raw + path.sep]);
+  try {
+    const real = fs.realpathSync(raw);
+    prefixes.add(real.endsWith(path.sep) ? real : real + path.sep);
+  } catch {
+    // sessions dir may not exist yet.
+  }
+  return [...prefixes];
+}
+
+export function discoverCodexProcessSessions(pid, codexHome) {
+  if (!Number.isInteger(pid) || pid <= 0 || !codexHome) return [];
+  const prefixes = normalizeSessionsPrefixes(codexHome);
+  const openPaths = [];
+  if (process.platform === "linux") {
+    const fdDir = `/proc/${pid}/fd`;
+    let entries;
+    try { entries = fs.readdirSync(fdDir); } catch { return []; }
+    for (const name of entries) {
+      try {
+        openPaths.push(fs.readlinkSync(path.join(fdDir, name)));
+      } catch { /* fd closed concurrently */ }
+    }
+  } else {
+    try {
+      const out = execFileSync("lsof", ["-nP", "-a", "-p", String(pid), "-Fn"], {
+        encoding: "utf8",
+        timeout: 1500,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      for (const line of out.split("\n")) {
+        if (line.startsWith("n/")) openPaths.push(line.slice(1));
+      }
+    } catch {
+      return [];
+    }
+  }
+  const byId = new Map();
+  for (const filePath of openPaths) {
+    if (!filePath.endsWith(".jsonl")) continue;
+    if (!prefixes.some((prefix) => filePath.startsWith(prefix))) continue;
+    const { sessionId, parentThreadId } = readCodexRolloutMeta(filePath);
+    if (!sessionId || byId.has(sessionId)) continue;
+    byId.set(sessionId, { sessionId, filePath, parentThreadId });
+  }
+  return [...byId.values()];
 }
 
 export function snapshotCodexSessionIds(codexHome) {
