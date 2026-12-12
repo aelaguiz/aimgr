@@ -527,6 +527,13 @@ test("managed Claude session fork staging rekeys history and cleans only its des
   assert.equal(path.basename(staged.targetTranscriptPath), `${staged.stagedSessionId}.jsonl`);
   assert.equal(fs.existsSync(staged.targetMarkerPath), true);
   const stagedContent = fs.readFileSync(staged.targetTranscriptPath, "utf8");
+  const stagedReceiptPath = staged.targetTranscriptPath + ".usage-origin.json";
+  const stagedReceipt = JSON.parse(fs.readFileSync(stagedReceiptPath, "utf8"));
+  assert.equal(stagedReceipt.version, 1);
+  assert.equal(stagedReceipt.source_path, path.relative(home, sourcePath));
+  assert.equal(stagedReceipt.source_offset, Buffer.byteLength(sourceContent));
+  assert.equal(stagedReceipt.copied_offset, Buffer.byteLength(stagedContent));
+  assert.equal(fs.statSync(stagedReceiptPath).mode & 0o777, 0o600);
   for (const sourceId of [threadId, toolId, messageId, "req_01SourceRequestIdentifier",
     "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222",
     "33333333-3333-4333-8333-333333333333"]) {
@@ -551,6 +558,7 @@ test("managed Claude session fork staging rekeys history and cleans only its des
   assert.equal(fs.existsSync(staged.targetMarkerPath), false);
   assert.equal(fs.existsSync(staged.targetTranscriptPath), false);
   assert.equal(fs.existsSync(staged.targetCompanionPath), false);
+  assert.equal(fs.existsSync(stagedReceiptPath), false);
   assert.equal(fs.readFileSync(sourcePath, "utf8"), sourceContent);
 });
 
@@ -594,6 +602,10 @@ test("managed Claude session fork preserves non-UTF-8 tool output while rekeying
     ));
     assert.deepEqual(subagent.message.content, [{ type: "text", text: "subagent answer" }]);
     assert.equal(subagent.sessionId, staged.stagedSessionId);
+    const subagentPath = path.join(staged.targetCompanionPath, "subagents", "agent-a1.jsonl");
+    const subagentReceipt = JSON.parse(fs.readFileSync(subagentPath + ".usage-origin.json", "utf8"));
+    assert.equal(subagentReceipt.source_path, path.relative(home, path.join(sourceSubagents, "agent-a1.jsonl")));
+    assert.equal(subagentReceipt.copied_offset, fs.statSync(subagentPath).size);
     const copied = fs.readFileSync(path.join(
       staged.targetCompanionPath, "tool-results", `${staged.stagedSessionId}.txt`,
     ));
@@ -723,6 +735,16 @@ test("stageManagedClaudeSessionFork materializes zero-turn forked session so sub
   assert.equal(resolvedB.model, "claude-fable-1");
   assert.equal(resolvedB.effort, "medium");
   assert.match(fs.readFileSync(resolvedB.transcriptPath, "utf8"), /Tribunal analysis preserved/);
+  const receiptB = JSON.parse(fs.readFileSync(resolvedB.transcriptPath + ".usage-origin.json", "utf8"));
+  assert.equal(receiptB.source_path, path.relative(home, sourcePath));
+  assert.equal(receiptB.source_offset, fs.statSync(sourcePath).size);
+  assert.equal(receiptB.copied_offset, fs.statSync(resolvedB.transcriptPath).size);
+
+  fs.appendFileSync(resolvedB.transcriptPath, JSON.stringify({
+    type: "assistant", sessionId: forkedIdB, message: { model: "claude-fable-1",
+      usage: { input_tokens: 17, output_tokens: 5 } },
+  }) + "\n");
+  const extendedSize = fs.statSync(resolvedB.transcriptPath).size;
 
   // Hop 2: claude_seat_13 -> pro4 (another 0-turn exit) still preserves full transcript under forkedIdC!
   const targetC = path.join(home, ".aimgr", "claude-homes", "pro4", ".claude");
@@ -737,6 +759,12 @@ test("stageManagedClaudeSessionFork materializes zero-turn forked session so sub
   assert.equal(resolvedC.account, "pro4");
   assert.equal(resolvedC.threadId, forkedIdC);
   assert.match(fs.readFileSync(resolvedC.transcriptPath, "utf8"), /Tribunal analysis preserved/);
+  const receiptC = JSON.parse(fs.readFileSync(resolvedC.transcriptPath + ".usage-origin.json", "utf8"));
+  assert.equal(receiptC.source_path, path.relative(home, resolvedB.transcriptPath));
+  assert.equal(receiptC.source_identity, receiptB.target_identity);
+  assert.equal(receiptC.source_offset, extendedSize);
+  assert.equal(receiptC.copied_offset, fs.statSync(resolvedC.transcriptPath).size);
+  assert.ok(receiptC.source_offset > receiptB.copied_offset);
 });
 
 test("stageManagedClaudeSessionFork materializeIfMissing does not overwrite transcript Claude already wrote", () => {
@@ -765,4 +793,55 @@ test("stageManagedClaudeSessionFork materializeIfMissing does not overwrite tran
   assert.equal(staged.materializeIfMissing({ scratchDir: scratch }), null);
   staged.cleanup();
   assert.equal(fs.readFileSync(claudeWrittenPath, "utf8"), "claude-native-turn\n");
+});
+
+test("native fork receipt covers ordered copied usage and excludes its new assistant reply", () => {
+  const home = mkTempHome();
+  const sourceId = THREAD_IDS[0];
+  const forkedId = THREAD_IDS[1];
+  const cwd = path.join(home, "workspace");
+  const sourcePath = writeManagedSession({
+    home, account: "source", threadId: sourceId, cwd, malformedTail: true,
+    events: [{
+      type: "assistant", uuid: THREAD_IDS[2], sessionId: sourceId,
+      requestId: "req_fixture_original", timestamp: new Date(NOW_MS).toISOString(),
+      message: { id: "msg_fixture_original", model: "claude-fable-1", usage: { input_tokens: 12, output_tokens: 4 } },
+    }],
+  });
+  const targetConfigDir = path.join(home, ".aimgr", "claude-homes", "target", ".claude");
+  const staged = stageManagedClaudeSessionFork({
+    session: { transcriptPath: sourcePath, threadId: sourceId }, targetConfigDir,
+  });
+  const target = path.join(path.dirname(staged.targetTranscriptPath), `${forkedId}.jsonl`);
+  const historical = fs.readFileSync(staged.targetTranscriptPath, "utf8").trimEnd().split("\n").map(JSON.parse)[1];
+  const prefix = JSON.stringify({ ...historical, sessionId: forkedId, requestSessionId: staged.stagedSessionId }) + "\n";
+  const newRow = {
+    ...historical, sessionId: forkedId, uuid: THREAD_IDS[3],
+    requestId: "req_fixture_new", timestamp: new Date(fs.statSync(staged.targetMarkerPath).mtimeMs + 1000).toISOString(),
+    message: { ...historical.message, id: "msg_fixture_new" },
+  };
+  const transcript = prefix + JSON.stringify(newRow) + "\n";
+  fs.writeFileSync(target, transcript);
+  const ambiguousTarget = path.join(path.dirname(target), `${THREAD_IDS[4]}.jsonl`);
+  fs.writeFileSync(ambiguousTarget, JSON.stringify({
+    ...historical, sessionId: THREAD_IDS[4], requestSessionId: staged.stagedSessionId,
+    message: { ...historical.message, usage: { input_tokens: 999, output_tokens: 4 } },
+  }) + "\n");
+  const unrelatedTarget = path.join(path.dirname(target), `${THREAD_IDS[5]}.jsonl`);
+  fs.writeFileSync(unrelatedTarget, JSON.stringify({ ...newRow, sessionId: THREAD_IDS[5] }) + "\n");
+
+  try {
+    assert.equal(staged.materializeIfMissing(), null);
+    const receipt = JSON.parse(fs.readFileSync(target + ".usage-origin.json", "utf8"));
+    assert.equal(receipt.source_path, path.relative(home, sourcePath));
+    assert.equal(receipt.source_offset, fs.statSync(sourcePath).size - Buffer.byteLength("{still-being-written\n"));
+    assert.equal(receipt.copied_offset, Buffer.byteLength(prefix));
+    assert.notEqual(receipt.source_identity, receipt.target_identity);
+    assert.equal(fs.readFileSync(target, "utf8"), transcript);
+    assert.equal(JSON.parse(fs.readFileSync(ambiguousTarget + ".usage-origin.json", "utf8")).status, "pending");
+    assert.equal(fs.existsSync(unrelatedTarget + ".usage-origin.json"), false);
+  } finally {
+    staged.cleanup();
+  }
+  assert.equal(fs.existsSync(target + ".usage-origin.json"), true);
 });
