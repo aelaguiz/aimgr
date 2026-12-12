@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { readCodexEnvironment } from "../../src/privacy/codex-environment.js";
-import { prepareCodexAccountState, codexAccountPaths, linkCodexMcpCredentials } from "../../src/privacy/codex-account-state.js";
+import { prepareCodexAccountState, prepareCodexBuildHome, syncCodexBuildSkills, superviseCodexBuildSkills, codexAccountPaths, linkCodexMcpCredentials } from "../../src/privacy/codex-account-state.js";
 
 const environment = { binding: "a".repeat(64) };
 function fixture(t) {
@@ -223,4 +223,197 @@ test("MCP File store linking follows a linked shared file, replaces home symlink
   linkCodexMcpCredentials({ sharedHome: legacy, codexHome: diverged });
   assert.equal(fs.readFileSync(path.join(diverged, ".credentials.json"), "utf8"), '{"own":1}');
   assert.equal(fs.readFileSync(real, "utf8"), '{"real":1}');
+});
+
+test("build-scoped Codex homes isolate skills/.system per artifact while preserving direct user skill paths and cross-build installs", t => {
+  const options = fixture(t);
+  const shared = path.join(options.homeDir, ".codex");
+  fs.mkdirSync(path.join(shared, "skills", "brand"), { recursive: true });
+  fs.writeFileSync(path.join(shared, "skills", "brand", "SKILL.md"), "---\nname: brand\n---\n");
+  fs.mkdirSync(path.join(shared, "skills", ".system"), { recursive: true });
+  fs.writeFileSync(path.join(shared, "skills", ".system", ".codex-system-skills.marker"), "legacy-marker\n");
+  fs.writeFileSync(path.join(shared, "AGENTS.md"), "standing instructions\n");
+  nativeMcpWrite(path.join(shared, ".credentials.json"), '{"mcp":1}');
+
+  const account = prepareCodexAccountState(options);
+  const buildA = prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "1".repeat(64) });
+  // Simulate legacy skills/shared -> sharedHome/skills link from an earlier revision.
+  fs.symlinkSync(path.join(account.sharedHome, "skills"), path.join(buildA.codexHome, "skills", "shared"));
+  const buildARefreshed = prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "1".repeat(64) });
+  assert.equal(fs.existsSync(path.join(buildARefreshed.codexHome, "skills", "shared")), false, "legacy skills/shared wrapper is removed");
+
+  const buildB = prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "2".repeat(64) });
+
+  assert.notEqual(buildA.codexHome, buildB.codexHome);
+  assert.notEqual(buildA.codexHome, account.codexHome);
+  assert.equal(fs.lstatSync(path.join(account.codexHome, "skills")).isSymbolicLink(), true, "legacy home stays intact for already-running sessions");
+
+  for (const [build, marker] of [[buildA, "marker-a"], [buildB, "marker-b"]]) {
+    const skillsDir = path.join(build.codexHome, "skills");
+    assert.equal(fs.lstatSync(skillsDir).isDirectory(), true);
+    assert.equal(fs.lstatSync(skillsDir).isSymbolicLink(), false);
+    assert.equal(fs.readlinkSync(path.join(skillsDir, "brand")), path.join(account.sharedHome, "skills", "brand"));
+    assert.equal(fs.readFileSync(path.join(skillsDir, "brand", "SKILL.md"), "utf8"), "---\nname: brand\n---\n");
+    fs.mkdirSync(path.join(skillsDir, ".system"), { recursive: true });
+    fs.writeFileSync(path.join(skillsDir, ".system", ".codex-system-skills.marker"), marker);
+    assert.equal(fs.readlinkSync(path.join(build.codexHome, "auth.json")), path.join(account.accountRoot, "auth.json"));
+    assert.equal(fs.readlinkSync(path.join(build.codexHome, "installation_id")), path.join(account.accountRoot, "installation_id"));
+    assert.equal(fs.readFileSync(path.join(build.codexHome, "AGENTS.md"), "utf8"), "standing instructions\n");
+    assert.equal(fs.readlinkSync(path.join(build.codexHome, "sessions")), path.join(account.sharedHome, "sessions"));
+    assert.equal(fs.statSync(path.join(build.codexHome, ".credentials.json")).ino, fs.statSync(path.join(shared, ".credentials.json")).ino);
+    // Child processes inheriting CODEX_HOME resolve back to the same sharedHome.
+    const child = codexAccountPaths({ ...options, env: { CODEX_HOME: build.codexHome } });
+    assert.equal(child.sharedHome, account.sharedHome);
+  }
+  assert.equal(fs.readFileSync(path.join(buildA.codexHome, "skills", ".system", ".codex-system-skills.marker"), "utf8"), "marker-a");
+  assert.equal(fs.readFileSync(path.join(buildB.codexHome, "skills", ".system", ".codex-system-skills.marker"), "utf8"), "marker-b");
+  assert.equal(fs.readFileSync(path.join(shared, "skills", ".system", ".codex-system-skills.marker"), "utf8"), "legacy-marker\n");
+
+  // Installing a new skill directly into buildA/skills/test-add promotes it to sharedHome/skills and exposes it in buildB.
+  fs.mkdirSync(path.join(buildA.codexHome, "skills", "test-add"), { recursive: true });
+  fs.writeFileSync(path.join(buildA.codexHome, "skills", "test-add", "SKILL.md"), "---\nname: test-add\n---\n");
+  prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "2".repeat(64) });
+  assert.equal(fs.readFileSync(path.join(shared, "skills", "test-add", "SKILL.md"), "utf8"), "---\nname: test-add\n---\n");
+  assert.equal(fs.readlinkSync(path.join(buildA.codexHome, "skills", "test-add")), path.join(account.sharedHome, "skills", "test-add"));
+  assert.equal(fs.readlinkSync(path.join(buildB.codexHome, "skills", "test-add")), path.join(account.sharedHome, "skills", "test-add"));
+  assert.equal(fs.readFileSync(path.join(buildB.codexHome, "skills", "test-add", "SKILL.md"), "utf8"), "---\nname: test-add\n---\n");
+
+  // Reverse direction: adding a skill in sharedHome/skills reaches buildA and buildB, and deleting it prunes dangling links.
+  fs.mkdirSync(path.join(shared, "skills", "from-common"), { recursive: true });
+  fs.writeFileSync(path.join(shared, "skills", "from-common", "SKILL.md"), "---\nname: from-common\n---\n");
+  prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "1".repeat(64) });
+  assert.equal(fs.readFileSync(path.join(buildA.codexHome, "skills", "from-common", "SKILL.md"), "utf8"), "---\nname: from-common\n---\n");
+
+  // Cross-account: a skill installed in account 1 build A promotes to sharedHome/skills and reaches account 2 build B.
+  fs.mkdirSync(path.join(buildA.codexHome, "skills", "cross-account-skill"), { recursive: true });
+  fs.writeFileSync(path.join(buildA.codexHome, "skills", "cross-account-skill", "SKILL.md"), "---\nname: cross-account-skill\n---\n");
+  const account2 = prepareCodexAccountState({ ...options, accountId: "second-account" });
+  const account2BuildB = prepareCodexBuildHome({ account: account2, homeDir: options.homeDir, artifactSet: "2".repeat(64) });
+  assert.equal(fs.readFileSync(path.join(shared, "skills", "cross-account-skill", "SKILL.md"), "utf8"), "---\nname: cross-account-skill\n---\n");
+  assert.equal(fs.readFileSync(path.join(account2BuildB.codexHome, "skills", "cross-account-skill", "SKILL.md"), "utf8"), "---\nname: cross-account-skill\n---\n");
+
+  fs.rmSync(path.join(shared, "skills", "from-common"), { recursive: true, force: true });
+  prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "1".repeat(64) });
+  assert.equal(fs.existsSync(path.join(buildA.codexHome, "skills", "from-common")), false);
+  // .system stays isolated throughout.
+  assert.equal(fs.readFileSync(path.join(shared, "skills", ".system", ".codex-system-skills.marker"), "utf8"), "legacy-marker\n");
+});
+
+test("live Codex build skills supervisor syncs new installs in both directions without touching .system", async t => {
+  const options = fixture(t);
+  const shared = path.join(options.homeDir, ".codex");
+  fs.mkdirSync(path.join(shared, "skills", "brand"), { recursive: true });
+  fs.writeFileSync(path.join(shared, "skills", "brand", "SKILL.md"), "---\nname: brand\n---\n");
+  const account = prepareCodexAccountState(options);
+  const buildA = prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "1".repeat(64) });
+  const buildB = prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "2".repeat(64) });
+  const supA = superviseCodexBuildSkills({ account: buildA, debounceMs: 25 });
+  const supB = superviseCodexBuildSkills({ account: buildB, debounceMs: 25 });
+  t.after(() => { supA.close(); supB.close(); });
+  const waitFor = async (predicate, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+  };
+
+  // Build A -> common + Build B
+  fs.mkdirSync(path.join(buildA.codexHome, "skills", "live-add"), { recursive: true });
+  fs.writeFileSync(path.join(buildA.codexHome, "skills", "live-add", "SKILL.md"), "---\nname: live-add\n---\n");
+  await waitFor(() => fs.existsSync(path.join(shared, "skills", "live-add", "SKILL.md"))
+    && fs.existsSync(path.join(buildB.codexHome, "skills", "live-add", "SKILL.md")));
+  assert.equal(fs.readFileSync(path.join(shared, "skills", "live-add", "SKILL.md"), "utf8"), "---\nname: live-add\n---\n");
+  assert.equal(fs.readFileSync(path.join(buildB.codexHome, "skills", "live-add", "SKILL.md"), "utf8"), "---\nname: live-add\n---\n");
+
+  // Common -> Build A + Build B
+  fs.mkdirSync(path.join(shared, "skills", "live-common"), { recursive: true });
+  fs.writeFileSync(path.join(shared, "skills", "live-common", "SKILL.md"), "---\nname: live-common\n---\n");
+  await waitFor(() => fs.existsSync(path.join(buildA.codexHome, "skills", "live-common", "SKILL.md"))
+    && fs.existsSync(path.join(buildB.codexHome, "skills", "live-common", "SKILL.md")));
+  assert.equal(fs.readFileSync(path.join(buildA.codexHome, "skills", "live-common", "SKILL.md"), "utf8"), "---\nname: live-common\n---\n");
+  assert.equal(fs.readFileSync(path.join(buildB.codexHome, "skills", "live-common", "SKILL.md"), "utf8"), "---\nname: live-common\n---\n");
+});
+
+test("promoting new relative and absolute user skill links preserves their targets across build depths and siblings", t => {
+  // 1. Shallow build depth: builds/one/skills/linked -> ../../../user/linked
+  const archive = fs.mkdtempSync(path.join(os.tmpdir(), "codex-rel-skill-"));
+  t.after(() => fs.rmSync(archive, { recursive: true, force: true }));
+  const userLinked = path.join(archive, "user", "linked");
+  const shallowBuild = path.join(archive, "builds", "one");
+  const shallowShared = path.join(archive, "shared");
+  fs.mkdirSync(userLinked, { recursive: true });
+  fs.writeFileSync(path.join(userLinked, "SKILL.md"), "---\nname: linked\n---\n");
+  fs.mkdirSync(path.join(shallowBuild, "skills"), { recursive: true });
+  fs.mkdirSync(path.join(shallowShared, "skills"), { recursive: true });
+  const shallowLink = path.join(shallowBuild, "skills", "linked");
+  fs.symlinkSync("../../../user/linked", shallowLink);
+  assert.equal(fs.realpathSync(shallowLink), fs.realpathSync(userLinked), "shallow relative link resolves before sync");
+
+  syncCodexBuildSkills({
+    account: { codexHome: shallowBuild, sharedHome: shallowShared, accountRoot: archive },
+    includeSiblings: false,
+  });
+
+  const shallowSharedLink = path.join(shallowShared, "skills", "linked");
+  assert.equal(fs.readlinkSync(shallowSharedLink), "../../user/linked");
+  assert.equal(fs.realpathSync(shallowSharedLink), fs.realpathSync(userLinked));
+  assert.equal(fs.readFileSync(path.join(shallowSharedLink, "SKILL.md"), "utf8"), "---\nname: linked\n---\n");
+  assert.equal(fs.readlinkSync(shallowLink), shallowSharedLink);
+  assert.equal(fs.realpathSync(shallowLink), fs.realpathSync(userLinked));
+  assert.equal(fs.readFileSync(path.join(shallowLink, "SKILL.md"), "utf8"), "---\nname: linked\n---\n");
+
+  // 2. Real prepareCodexBuildHome depth + sibling projection and sibling promotion
+  const options = fixture(t);
+  const shared = path.join(options.homeDir, ".codex");
+  const account = prepareCodexAccountState(options);
+  const buildA = prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "1".repeat(64) });
+  const buildB = prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "2".repeat(64) });
+
+  const deepTarget = path.join(options.homeDir, "user", "linked-deep");
+  fs.mkdirSync(deepTarget, { recursive: true });
+  fs.writeFileSync(path.join(deepTarget, "SKILL.md"), "---\nname: linked-deep\n---\n");
+  const buildADeepLink = path.join(buildA.codexHome, "skills", "linked-deep");
+  const deepRel = path.relative(path.join(buildA.codexHome, "skills"), deepTarget);
+  assert.equal(path.isAbsolute(deepRel), false);
+  fs.symlinkSync(deepRel, buildADeepLink);
+  assert.equal(fs.realpathSync(buildADeepLink), fs.realpathSync(deepTarget), "deep relative link resolves before sync");
+
+  syncCodexBuildSkills({ account: buildA, includeSiblings: true });
+
+  for (const dir of [shared, buildA.codexHome, buildB.codexHome]) {
+    const entry = path.join(dir, "skills", "linked-deep");
+    assert.equal(fs.realpathSync(entry), fs.realpathSync(deepTarget));
+    assert.equal(fs.readFileSync(path.join(entry, "SKILL.md"), "utf8"), "---\nname: linked-deep\n---\n");
+  }
+  assert.equal(fs.readlinkSync(path.join(shared, "skills", "linked-deep")), "../../user/linked-deep");
+
+  // 3. Relative link created in sibling buildA is promoted when buildB syncs
+  const siblingTarget = path.join(options.homeDir, "user", "linked-sibling");
+  fs.mkdirSync(siblingTarget, { recursive: true });
+  fs.writeFileSync(path.join(siblingTarget, "SKILL.md"), "---\nname: linked-sibling\n---\n");
+  const buildASiblingLink = path.join(buildA.codexHome, "skills", "linked-sibling");
+  const siblingRel = path.relative(path.join(buildA.codexHome, "skills"), siblingTarget);
+  assert.equal(path.isAbsolute(siblingRel), false);
+  fs.symlinkSync(siblingRel, buildASiblingLink);
+  assert.equal(fs.realpathSync(buildASiblingLink), fs.realpathSync(siblingTarget));
+
+  prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "2".repeat(64) });
+
+  for (const dir of [shared, buildA.codexHome, buildB.codexHome]) {
+    const entry = path.join(dir, "skills", "linked-sibling");
+    assert.equal(fs.realpathSync(entry), fs.realpathSync(siblingTarget));
+    assert.equal(fs.readFileSync(path.join(entry, "SKILL.md"), "utf8"), "---\nname: linked-sibling\n---\n");
+  }
+  assert.equal(fs.readlinkSync(path.join(shared, "skills", "linked-sibling")), "../../user/linked-sibling");
+
+  // 4. Absolute symlink promoted from build home keeps its target intact
+  const absTarget = path.join(options.homeDir, "user", "linked-abs");
+  fs.mkdirSync(absTarget, { recursive: true });
+  fs.writeFileSync(path.join(absTarget, "SKILL.md"), "---\nname: linked-abs\n---\n");
+  fs.symlinkSync(absTarget, path.join(buildA.codexHome, "skills", "linked-abs"));
+  prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "2".repeat(64) });
+  assert.equal(fs.readlinkSync(path.join(shared, "skills", "linked-abs")), absTarget);
+  for (const dir of [shared, buildA.codexHome, buildB.codexHome]) {
+    const entry = path.join(dir, "skills", "linked-abs");
+    assert.equal(fs.realpathSync(entry), fs.realpathSync(absTarget));
+    assert.equal(fs.readFileSync(path.join(entry, "SKILL.md"), "utf8"), "---\nname: linked-abs\n---\n");
+  }
 });

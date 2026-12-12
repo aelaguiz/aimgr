@@ -12,6 +12,7 @@ export const CODEX_SHARED_INSTRUCTION_NAMES = Object.freeze(["AGENTS.md", "AGENT
 const SHARED_DIRECTORIES = ["skills", "agents", "rules", "memories", "memory", "sessions", "archived_sessions", "plugins", "marketplaces", "prompts", "thread-writer-locks"];
 export const CODEX_SHARED_STATE_NAMES = Object.freeze([...SHARED_DIRECTORIES, ...CODEX_SHARED_INSTRUCTION_NAMES, "history.jsonl", "session_index.jsonl"]);
 const SHARED = new Set(CODEX_SHARED_STATE_NAMES);
+const BUILD_SHARED_STATE_NAMES = Object.freeze(CODEX_SHARED_STATE_NAMES.filter(name => name !== "skills"));
 
 // MCP OAuth tokens are OS-user scoped, independent of account or settings
 // origin. Reuse native's ordinary default-home lock inodes so those sessions
@@ -236,4 +237,291 @@ export function prepareCodexAccountState({ homeDir, env = {}, accountId, label, 
   // Dangling links preserve that behavior and make later authored files visible.
   for (const name of SHARED) codexStateLink(path.join(prepared.codexHome, name), path.join(prepared.sharedHome, name));
   return Object.freeze({ ...prepared, label, installationId });
+}
+
+const isSharedSkillEntryName = name => typeof name === "string" && name.length > 0 && !name.startsWith(".");
+
+function readDirNamesOrEmpty(directory) {
+  try { return fs.readdirSync(directory); }
+  catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return [];
+    throw error;
+  }
+}
+
+function linkTargetOrNull(file) {
+  const stat = lstatOrNull(file);
+  if (!stat?.isSymbolicLink()) return null;
+  try { return path.resolve(path.dirname(file), fs.readlinkSync(file)); }
+  catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function realpathOrPath(file) {
+  try { return fs.realpathSync(file); }
+  catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return path.resolve(file);
+    throw error;
+  }
+}
+
+function replaceWithSymlink(file, target) {
+  const staged = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+  try {
+    fs.symlinkSync(target, staged);
+    fs.renameSync(staged, file);
+  } catch (error) {
+    try { fs.unlinkSync(staged); } catch {}
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+}
+
+function promoteSkillEntry(buildEntry, sharedEntry) {
+  const current = lstatOrNull(buildEntry);
+  if (!current) return false;
+  if (current.isSymbolicLink() && linkTargetOrNull(buildEntry) === sharedEntry) return false;
+  // Never overwrite an already-present shared skill.
+  if (lstatOrNull(sharedEntry)) return false;
+  if (current.isSymbolicLink()) {
+    let rawTarget;
+    try { rawTarget = fs.readlinkSync(buildEntry); }
+    catch (error) { if (error.code === "ENOENT") return false; throw error; }
+    const realSharedDir = realpathOrPath(path.dirname(sharedEntry));
+    const realSharedEntry = path.join(realSharedDir, path.basename(sharedEntry));
+    const resolvedTarget = path.isAbsolute(rawTarget)
+      ? path.resolve(rawTarget)
+      : path.resolve(realpathOrPath(path.dirname(buildEntry)), rawTarget);
+    if (resolvedTarget === sharedEntry || resolvedTarget === realSharedEntry) return false;
+    const target = path.isAbsolute(rawTarget)
+      ? rawTarget
+      : (path.relative(realSharedDir, resolvedTarget) || ".");
+    try {
+      fs.symlinkSync(target, sharedEntry);
+    } catch (error) {
+      if (error.code === "EEXIST") return false;
+      throw error;
+    }
+    replaceWithSymlink(buildEntry, sharedEntry);
+    return true;
+  }
+  try {
+    fs.renameSync(buildEntry, sharedEntry);
+  } catch (error) {
+    if (["ENOENT", "EEXIST", "ENOTEMPTY"].includes(error.code)) return false;
+    if (error.code === "EXDEV") {
+      const staged = path.join(path.dirname(sharedEntry), `.${path.basename(sharedEntry)}.${randomUUID()}.tmp`);
+      try {
+        fs.cpSync(buildEntry, staged, { recursive: true, verbatimSymlinks: true, errorOnExist: true });
+        if (lstatOrNull(sharedEntry)) {
+          fs.rmSync(staged, { recursive: true, force: true });
+          return false;
+        }
+        fs.renameSync(staged, sharedEntry);
+        fs.rmSync(buildEntry, { recursive: true, force: true });
+      } catch (copyError) {
+        try { fs.rmSync(staged, { recursive: true, force: true }); } catch {}
+        throw copyError;
+      }
+    } else {
+      throw error;
+    }
+  }
+  try {
+    fs.symlinkSync(sharedEntry, buildEntry);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  return true;
+}
+
+function isAccessibleDirectory(directory) {
+  try { return fs.statSync(directory).isDirectory(); }
+  catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return false;
+    throw error;
+  }
+}
+
+function promoteLocalBuildSkills(buildSkillsDir, sharedSkillsDir) {
+  let promoted = false;
+  for (const name of readDirNamesOrEmpty(buildSkillsDir)) {
+    if (!isSharedSkillEntryName(name)) continue;
+    const buildEntry = path.join(buildSkillsDir, name);
+    const sharedEntry = path.join(sharedSkillsDir, name);
+    // Clean up legacy skills/shared -> sharedSkillsDir links from earlier builds.
+    if (name === "shared" && linkTargetOrNull(buildEntry) === sharedSkillsDir) {
+      try { fs.unlinkSync(buildEntry); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      continue;
+    }
+    if (linkTargetOrNull(buildEntry) !== sharedEntry) {
+      if (promoteSkillEntry(buildEntry, sharedEntry)) promoted = true;
+    }
+  }
+  return promoted;
+}
+
+function projectSharedSkills(buildSkillsDir, sharedSkillsDir) {
+  const sharedNames = new Set(readDirNamesOrEmpty(sharedSkillsDir).filter(isSharedSkillEntryName));
+  for (const name of sharedNames) {
+    const buildEntry = path.join(buildSkillsDir, name);
+    const sharedEntry = path.join(sharedSkillsDir, name);
+    if (!lstatOrNull(buildEntry)) {
+      try { fs.symlinkSync(sharedEntry, buildEntry); }
+      catch (error) { if (error.code !== "EEXIST") throw error; }
+    }
+  }
+  for (const name of readDirNamesOrEmpty(buildSkillsDir)) {
+    if (!isSharedSkillEntryName(name)) continue;
+    const buildEntry = path.join(buildSkillsDir, name);
+    const sharedEntry = path.join(sharedSkillsDir, name);
+    if (linkTargetOrNull(buildEntry) === sharedEntry && !sharedNames.has(name) && !lstatOrNull(sharedEntry)) {
+      try { fs.unlinkSync(buildEntry); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    }
+  }
+}
+
+export function syncCodexBuildSkills({ account, includeSiblings = true } = {}) {
+  if (!account?.codexHome || !account?.sharedHome || !account?.accountRoot) return;
+  const buildSkillsDir = path.join(account.codexHome, "skills");
+  const sharedSkillsDir = path.join(account.sharedHome, "skills");
+  if (!isAccessibleDirectory(buildSkillsDir) || !isAccessibleDirectory(sharedSkillsDir)) return;
+  const siblingSkillsDirs = [];
+  if (includeSiblings) {
+    const sharedHash = hash(account.sharedHome);
+    const accountRoots = [];
+    const accountsDir = account.base ? path.join(account.base, "accounts", "openai-codex") : null;
+    if (accountsDir && isAccessibleDirectory(accountsDir)) {
+      for (const name of readDirNamesOrEmpty(accountsDir)) {
+        const candidate = path.join(accountsDir, name);
+        if (lstatOrNull(candidate)?.isDirectory()) accountRoots.push(candidate);
+      }
+    }
+    if (!accountRoots.includes(account.accountRoot)) accountRoots.push(account.accountRoot);
+    for (const root of accountRoots) {
+      const buildsRoot = path.join(root, "builds");
+      for (const artifactDir of readDirNamesOrEmpty(buildsRoot)) {
+        const siblingHome = path.join(buildsRoot, artifactDir, sharedHash);
+        const candidate = path.join(siblingHome, "skills");
+        if (candidate === buildSkillsDir) continue;
+        if (!lstatOrNull(candidate)?.isDirectory()) continue;
+        const owner = readOwner(siblingHome);
+        if (owner?.schema !== 1 || owner.sharedHome !== account.sharedHome || owner.environmentId !== account.environmentId) continue;
+        siblingSkillsDirs.push(candidate);
+      }
+    }
+  }
+  let promoted = promoteLocalBuildSkills(buildSkillsDir, sharedSkillsDir);
+  for (const siblingSkillsDir of siblingSkillsDirs) {
+    if (promoteLocalBuildSkills(siblingSkillsDir, sharedSkillsDir)) promoted = true;
+  }
+  projectSharedSkills(buildSkillsDir, sharedSkillsDir);
+  if (promoted) {
+    for (const siblingSkillsDir of siblingSkillsDirs) {
+      projectSharedSkills(siblingSkillsDir, sharedSkillsDir);
+    }
+  }
+}
+
+export function superviseCodexBuildSkills({ account, debounceMs = 150 } = {}) {
+  const buildSkillsDir = path.join(account.codexHome, "skills");
+  const sharedSkillsDir = path.join(account.sharedHome, "skills");
+  const watchers = [];
+  let timer = null;
+  let closed = false;
+
+  const flush = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    try { syncCodexBuildSkills({ account, includeSiblings: true }); }
+    catch { /* Best-effort live sync; next launch reconciles cleanly. */ }
+  };
+
+  const schedule = delay => {
+    if (closed) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      if (closed) return;
+      flush();
+    }, delay);
+    timer.unref?.();
+  };
+
+  const watchDir = (directory, delay) => {
+    if (!isAccessibleDirectory(directory)) return;
+    try {
+      const watcher = fs.watch(directory, (_eventType, filename) => {
+        if (closed) return;
+        if (typeof filename === "string" && filename.startsWith(".")) return;
+        schedule(delay);
+      });
+      watcher.on("error", () => {});
+      watcher.unref?.();
+      watchers.push(watcher);
+    } catch {
+      // Fall back to launch/close reconciliation if the OS cannot watch this dir.
+    }
+  };
+
+  watchDir(buildSkillsDir, debounceMs);
+  watchDir(sharedSkillsDir, Math.min(50, debounceMs));
+
+  return {
+    flush,
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const watcher of watchers) {
+        try { watcher.close(); } catch {}
+      }
+      watchers.length = 0;
+      flush();
+    },
+  };
+}
+
+export function prepareCodexBuildHome({ account, homeDir, artifactSet }) {
+  if (!account?.accountRoot || !account?.sharedHome || !account?.accountId || !account?.environmentId) {
+    throw new Error("Codex build home requires prepared account state.");
+  }
+  if (typeof artifactSet !== "string" || !/^[a-f0-9]{64}$/.test(artifactSet)) {
+    throw new Error("Codex build home requires a valid artifact set digest.");
+  }
+  const codexHome = path.join(account.accountRoot, "builds", artifactSet, hash(account.sharedHome));
+  for (const directory of [codexHome, path.join(codexHome, "skills"), codexMcpLockDirectory(homeDir)]) {
+    durableCodexMkdir(directory);
+  }
+  const ownerFile = path.join(codexHome, ".aim-account.json");
+  createOnce(ownerFile, JSON.stringify({
+    schema: 1,
+    accountId: account.accountId,
+    environmentId: account.environmentId,
+    sharedHome: account.sharedHome,
+    accountRoot: account.accountRoot,
+    artifactSet,
+  }) + "\n");
+  const owner = readOwner(codexHome);
+  if (owner?.schema !== 1 || owner.accountId !== account.accountId || owner.environmentId !== account.environmentId
+    || owner.sharedHome !== account.sharedHome || owner.accountRoot !== account.accountRoot
+    || owner.artifactSet !== artifactSet) {
+    throw new Error("Codex build home belongs to a different account, environment, settings origin or artifact build.");
+  }
+  for (const name of ["auth.json", "auth.lock", "installation_id"]) {
+    codexStateLink(path.join(codexHome, name), path.join(account.accountRoot, name));
+  }
+  codexStateLink(path.join(codexHome, "mcp-oauth-locks"), codexMcpLockDirectory(homeDir));
+  linkCodexMcpCredentials({ sharedHome: account.sharedHome, codexHome });
+  for (const name of BUILD_SHARED_STATE_NAMES) {
+    codexStateLink(path.join(codexHome, name), path.join(account.sharedHome, name));
+  }
+  const buildAccount = Object.freeze({ ...account, codexHome, artifactSet });
+  // Keep $CODEX_HOME/skills/.system isolated per Codex artifact build so mixed
+  // builds on the same Mac never overwrite each other's bundled skills or
+  // trigger cross-session FSEvents rescans, while exposing every shared user
+  // skill directly at $CODEX_HOME/skills/<name> and promoting new installs back
+  // to sharedHome/skills across builds.
+  syncCodexBuildSkills({ account: buildAccount, includeSiblings: true });
+  return buildAccount;
 }

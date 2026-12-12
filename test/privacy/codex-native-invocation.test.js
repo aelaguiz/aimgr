@@ -126,3 +126,71 @@ test("relative --cd is projected once while native retains its original process 
     }), /ordinary preparation retained/);
   }
 });
+
+test("mixed Codex artifact builds on one account use isolated build homes and keep shared skills writable", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codex-mixed-artifacts-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homeDir = path.join(root, "home"), cwd = path.join(root, "project");
+  const sharedSkills = path.join(homeDir, ".codex", "skills");
+  const linkedSkillTarget = path.join(root, "external-skills", "linked-skill");
+  for (const dir of [homeDir, cwd, path.join(sharedSkills, "local-skill"), linkedSkillTarget]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  fs.symlinkSync(linkedSkillTarget, path.join(sharedSkills, "linked-skill"));
+  fs.writeFileSync(path.join(homeDir, ".codex", "AGENTS.md"), "standing rules\n");
+  const environment = { binding: "a".repeat(64) };
+  const prepared = { ...prepareCodexAccountState({ homeDir, accountId: "api-provider:deepseek", label: "fixture", environment }), keyBacked: true };
+  const makeArtifact = (digest, version) => {
+    const policy = path.join(root, `policy-${version}.json`);
+    fs.writeFileSync(policy, JSON.stringify({ schema: 1, version, platform: process.platform, arch: process.arch,
+      settingsManifest: 1, sourceCommit: "b".repeat(40) }));
+    return { command: `/synthetic/${version}/codex`, launcher: `/synthetic/${version}/launcher`, artifactSet: digest,
+      version, policy, readPaths: [], stateIO: fileURLToPath(new URL("../../native/codex/state_io.py", import.meta.url)) };
+  };
+  const art173 = makeArtifact("1".repeat(64), "0.173.0");
+  const art177 = makeArtifact("2".repeat(64), "0.177.1");
+  const launches = [];
+  for (const artifact of [art173, art177]) {
+    const invocation = await prepareCodexNativeInvocation({
+      prepared, homeDir, cwd, args: [], environment,
+      env: { HOME: homeDir, PATH: "/usr/bin:/bin" },
+      admitArtifact: () => artifact,
+      inspectManagedPolicy: () => ({ files: [] }),
+      nativeInputs: async ({ prepared: effective }) => ({
+        cwd, reads: [], writes: [], database_roots: [prepared.sharedHome],
+        skill_roots: [path.join(effective.codexHome, "skills")],
+        writable_skill_roots: [path.join(effective.codexHome, "skills")],
+        system_skill_roots: [path.join(effective.codexHome, "skills", ".system")],
+        mcp_store: "file",
+      }),
+    });
+    launches.push(invocation);
+  }
+  try {
+    const [first, second] = launches;
+    assert.notEqual(first.prepared.codexHome, second.prepared.codexHome);
+    assert.notEqual(first.environment.CODEX_HOME, second.environment.CODEX_HOME);
+    assert.equal(first.environment.CODEX_SQLITE_HOME, prepared.sharedHome);
+    assert.equal(second.environment.CODEX_SQLITE_HOME, prepared.sharedHome);
+    for (const inv of launches) {
+      const skillsDir = path.join(inv.prepared.codexHome, "skills");
+      assert.equal(fs.lstatSync(skillsDir).isDirectory(), true);
+      assert.equal(fs.lstatSync(skillsDir).isSymbolicLink(), false);
+      assert.equal(fs.readlinkSync(path.join(skillsDir, "local-skill")), path.join(sharedSkills, "local-skill"));
+      assert.equal(fs.readlinkSync(path.join(skillsDir, "linked-skill")), path.join(sharedSkills, "linked-skill"));
+      assert.equal(fs.existsSync(path.join(skillsDir, "shared")), false);
+      assert.equal(fs.readFileSync(path.join(inv.prepared.codexHome, "AGENTS.md"), "utf8"), "standing rules\n");
+      assert.ok(inv.inputs.writes.includes(sharedSkills), "shared user skills root remains writable");
+      assert.ok(inv.inputs.writes.includes(linkedSkillTarget), "symlinked user skills remain writable");
+      assert.equal(inv.args[2], fs.realpathSync(inv.prepared.codexHome));
+    }
+    // New skill installed in build 1 reaches sharedSkills and build 2 on flush/close.
+    fs.mkdirSync(path.join(first.prepared.codexHome, "skills", "installed-skill"), { recursive: true });
+    fs.writeFileSync(path.join(first.prepared.codexHome, "skills", "installed-skill", "SKILL.md"), "---\nname: installed-skill\n---\n");
+    first.flushSkills();
+    assert.equal(fs.readFileSync(path.join(sharedSkills, "installed-skill", "SKILL.md"), "utf8"), "---\nname: installed-skill\n---\n");
+    assert.equal(fs.readFileSync(path.join(second.prepared.codexHome, "skills", "installed-skill", "SKILL.md"), "utf8"), "---\nname: installed-skill\n---\n");
+  } finally {
+    for (const inv of launches) await inv.close();
+  }
+});
