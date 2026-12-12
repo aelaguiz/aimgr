@@ -192,3 +192,38 @@ test("resolveParentSessionId falls back across Claude/Codex/AGY env vars and exc
   const selfParsed = JSON.parse(fs.readFileSync(selfTarget, "utf8"));
   assert.equal(selfParsed.parent_session_id, null);
 });
+
+test("writeSessionOwner is write-once and preserves original parent_session_id and recorded_at", () => {
+  const home = tmpDir();
+  const childSid = "33333333-4444-5555-6666-777777777777";
+  const firstMs = Date.parse("2026-12-11T22:30:49.000Z");
+  const laterMs = Date.parse("2026-12-12T00:49:45.000Z");
+
+  const target = writeSessionOwner({
+    homeDir: home,
+    runtime: "codex",
+    sessionId: childSid,
+    nowMs: firstMs,
+    env: {
+      PD_OWNER_POD: "system",
+      PD_OWNER_SEAT: "system-architect",
+      CODEX_THREAD_ID: "parent-codex-uuid",
+    },
+  });
+
+  // Simulate parent exit or codex resume re-recording the same sessionId without parent_session_id.
+  writeSessionOwner({
+    homeDir: home,
+    runtime: "codex",
+    sessionId: childSid,
+    nowMs: laterMs,
+    env: {
+      PD_OWNER_POD: "system",
+      PD_OWNER_SEAT: "system-architect",
+    },
+  });
+
+  const parsed = JSON.parse(fs.readFileSync(target, "utf8"));
+  assert.equal(parsed.parent_session_id, "parent-codex-uuid");
+  assert.equal(parsed.recorded_at, "2026-12-11T22:30:49.000Z");
+});
