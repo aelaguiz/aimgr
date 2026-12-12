@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { readCodexEnvironment } from "../../src/privacy/codex-environment.js";
-import { prepareCodexAccountState, codexAccountPaths, linkCodexMcpCredentials } from "../../src/privacy/codex-account-state.js";
+import { prepareCodexAccountState, prepareCodexBuildHome, codexAccountPaths, linkCodexMcpCredentials } from "../../src/privacy/codex-account-state.js";
 
 const environment = { binding: "a".repeat(64) };
 function fixture(t) {
@@ -223,4 +223,44 @@ test("MCP File store linking follows a linked shared file, replaces home symlink
   linkCodexMcpCredentials({ sharedHome: legacy, codexHome: diverged });
   assert.equal(fs.readFileSync(path.join(diverged, ".credentials.json"), "utf8"), '{"own":1}');
   assert.equal(fs.readFileSync(real, "utf8"), '{"real":1}');
+});
+
+test("build-scoped Codex homes isolate skills/.system per artifact while sharing user skills, instructions, sessions and credentials", t => {
+  const options = fixture(t);
+  const shared = path.join(options.homeDir, ".codex");
+  fs.mkdirSync(path.join(shared, "skills", "user-skill"), { recursive: true });
+  fs.writeFileSync(path.join(shared, "skills", "user-skill", "SKILL.md"), "---\nname: user-skill\n---\n");
+  fs.mkdirSync(path.join(shared, "skills", ".system"), { recursive: true });
+  fs.writeFileSync(path.join(shared, "skills", ".system", ".codex-system-skills.marker"), "legacy-marker\n");
+  fs.writeFileSync(path.join(shared, "AGENTS.md"), "standing instructions\n");
+  nativeMcpWrite(path.join(shared, ".credentials.json"), '{"mcp":1}');
+
+  const account = prepareCodexAccountState(options);
+  const buildA = prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "1".repeat(64) });
+  const buildB = prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "2".repeat(64) });
+
+  assert.notEqual(buildA.codexHome, buildB.codexHome);
+  assert.notEqual(buildA.codexHome, account.codexHome);
+  assert.equal(fs.lstatSync(path.join(account.codexHome, "skills")).isSymbolicLink(), true, "legacy home stays intact for already-running sessions");
+
+  for (const [build, marker] of [[buildA, "marker-a"], [buildB, "marker-b"]]) {
+    const skillsDir = path.join(build.codexHome, "skills");
+    assert.equal(fs.lstatSync(skillsDir).isDirectory(), true);
+    assert.equal(fs.lstatSync(skillsDir).isSymbolicLink(), false);
+    assert.equal(fs.readlinkSync(path.join(skillsDir, "shared")), path.join(account.sharedHome, "skills"));
+    assert.equal(fs.readFileSync(path.join(skillsDir, "shared", "user-skill", "SKILL.md"), "utf8"), "---\nname: user-skill\n---\n");
+    fs.mkdirSync(path.join(skillsDir, ".system"), { recursive: true });
+    fs.writeFileSync(path.join(skillsDir, ".system", ".codex-system-skills.marker"), marker);
+    assert.equal(fs.readlinkSync(path.join(build.codexHome, "auth.json")), path.join(account.accountRoot, "auth.json"));
+    assert.equal(fs.readlinkSync(path.join(build.codexHome, "installation_id")), path.join(account.accountRoot, "installation_id"));
+    assert.equal(fs.readFileSync(path.join(build.codexHome, "AGENTS.md"), "utf8"), "standing instructions\n");
+    assert.equal(fs.readlinkSync(path.join(build.codexHome, "sessions")), path.join(account.sharedHome, "sessions"));
+    assert.equal(fs.statSync(path.join(build.codexHome, ".credentials.json")).ino, fs.statSync(path.join(shared, ".credentials.json")).ino);
+    // Child processes inheriting CODEX_HOME resolve back to the same sharedHome.
+    const child = codexAccountPaths({ ...options, env: { CODEX_HOME: build.codexHome } });
+    assert.equal(child.sharedHome, account.sharedHome);
+  }
+  assert.equal(fs.readFileSync(path.join(buildA.codexHome, "skills", ".system", ".codex-system-skills.marker"), "utf8"), "marker-a");
+  assert.equal(fs.readFileSync(path.join(buildB.codexHome, "skills", ".system", ".codex-system-skills.marker"), "utf8"), "marker-b");
+  assert.equal(fs.readFileSync(path.join(shared, "skills", ".system", ".codex-system-skills.marker"), "utf8"), "legacy-marker\n");
 });

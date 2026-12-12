@@ -12,6 +12,7 @@ export const CODEX_SHARED_INSTRUCTION_NAMES = Object.freeze(["AGENTS.md", "AGENT
 const SHARED_DIRECTORIES = ["skills", "agents", "rules", "memories", "memory", "sessions", "archived_sessions", "plugins", "marketplaces", "prompts", "thread-writer-locks"];
 export const CODEX_SHARED_STATE_NAMES = Object.freeze([...SHARED_DIRECTORIES, ...CODEX_SHARED_INSTRUCTION_NAMES, "history.jsonl", "session_index.jsonl"]);
 const SHARED = new Set(CODEX_SHARED_STATE_NAMES);
+const BUILD_SHARED_STATE_NAMES = Object.freeze(CODEX_SHARED_STATE_NAMES.filter(name => name !== "skills"));
 
 // MCP OAuth tokens are OS-user scoped, independent of account or settings
 // origin. Reuse native's ordinary default-home lock inodes so those sessions
@@ -236,4 +237,47 @@ export function prepareCodexAccountState({ homeDir, env = {}, accountId, label, 
   // Dangling links preserve that behavior and make later authored files visible.
   for (const name of SHARED) codexStateLink(path.join(prepared.codexHome, name), path.join(prepared.sharedHome, name));
   return Object.freeze({ ...prepared, label, installationId });
+}
+
+export function prepareCodexBuildHome({ account, homeDir, artifactSet }) {
+  if (!account?.accountRoot || !account?.sharedHome || !account?.accountId || !account?.environmentId) {
+    throw new Error("Codex build home requires prepared account state.");
+  }
+  if (typeof artifactSet !== "string" || !/^[a-f0-9]{64}$/.test(artifactSet)) {
+    throw new Error("Codex build home requires a valid artifact set digest.");
+  }
+  const codexHome = path.join(account.accountRoot, "builds", artifactSet, hash(account.sharedHome));
+  for (const directory of [codexHome, path.join(codexHome, "skills"), codexMcpLockDirectory(homeDir)]) {
+    durableCodexMkdir(directory);
+  }
+  const ownerFile = path.join(codexHome, ".aim-account.json");
+  createOnce(ownerFile, JSON.stringify({
+    schema: 1,
+    accountId: account.accountId,
+    environmentId: account.environmentId,
+    sharedHome: account.sharedHome,
+    accountRoot: account.accountRoot,
+    artifactSet,
+  }) + "\n");
+  const owner = readOwner(codexHome);
+  if (owner?.schema !== 1 || owner.accountId !== account.accountId || owner.environmentId !== account.environmentId
+    || owner.sharedHome !== account.sharedHome || owner.accountRoot !== account.accountRoot
+    || owner.artifactSet !== artifactSet) {
+    throw new Error("Codex build home belongs to a different account, environment, settings origin or artifact build.");
+  }
+  for (const name of ["auth.json", "auth.lock", "installation_id"]) {
+    codexStateLink(path.join(codexHome, name), path.join(account.accountRoot, name));
+  }
+  codexStateLink(path.join(codexHome, "mcp-oauth-locks"), codexMcpLockDirectory(homeDir));
+  linkCodexMcpCredentials({ sharedHome: account.sharedHome, codexHome });
+  for (const name of BUILD_SHARED_STATE_NAMES) {
+    codexStateLink(path.join(codexHome, name), path.join(account.sharedHome, name));
+  }
+  // Keep $CODEX_HOME/skills/.system isolated per Codex artifact build so mixed
+  // builds on the same Mac never overwrite each other's bundled skills or
+  // trigger cross-session FSEvents rescans, while exposing all shared user
+  // skills through a single symlink to sharedHome/skills (Codex's user-skill
+  // BFS ignores dotfiles like sharedHome/skills/.system).
+  codexStateLink(path.join(codexHome, "skills", "shared"), path.join(account.sharedHome, "skills"));
+  return Object.freeze({ ...account, codexHome, artifactSet });
 }

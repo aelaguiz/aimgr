@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { admitCodexArtifact } from "./codex-artifacts.js";
 import { CODEX_BUDGET_THREAD_BOUNDARY, codexBudgetHomeLabel, prepareCodexAccountState, prepareCodexBudgetAccountState,
-  codexStateLink } from "./codex-account-state.js";
+  prepareCodexBuildHome, codexStateLink } from "./codex-account-state.js";
 import { readCodexEnvironment } from "./codex-environment.js";
 import { readLocalCodexCredential } from "../credentials/codex-local.js";
 import { OPENAI_API_PROVIDER } from "../core/constants.js";
@@ -138,10 +138,13 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     const policy = JSON.parse(fs.readFileSync(artifact.policy, "utf8"));
     if (policy.schema !== 1 || policy.version !== artifact.version || policy.platform !== process.platform || policy.arch !== process.arch
       || policy.settingsManifest !== 1 || !/^[a-f0-9]{40}$/.test(policy.sourceCommit ?? "")) throw new Error("Codex approved settings compatibility record is invalid.");
+    if (!inspectionOnly && !modelOnly && !budget) {
+      effectiveAccount = prepareCodexBuildHome({ account, homeDir, artifactSet: artifact.artifactSet });
+    }
     const managed = inspectManagedPolicy({ artifact, credential: local.credential });
     const entries = (inspectionOnly || modelOnly || budget ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {
       const entry = codexSettingsView({ base: account.base, source: path.join(account.sharedHome, name), home: homeDir });
-      codexStateLink(path.join(account.codexHome, name), entry.view);
+      codexStateLink(path.join(effectiveAccount.codexHome, name), entry.view);
       return entry;
     });
     if (entries.length) supervisor = await superviseCodexSettings(entries, { onWarning, onError,
@@ -170,8 +173,11 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     const writes = [...new Set([...inputs.writes, ...entries.map(entry => codexCanonicalPath(path.dirname(entry.view)))])];
     const reads = [...new Set([...inputs.reads, ...artifact.readPaths])];
     const databases = [...new Set(inputs.databases)];
-    const denied = [codexCanonicalPath(path.join(account.sharedHome, "secrets", "codex_auth.age")),
-      codexCanonicalPath(path.join(account.codexHome, "secrets", "codex_auth.age"))];
+    const denied = [...new Set([
+      codexCanonicalPath(path.join(account.sharedHome, "secrets", "codex_auth.age")),
+      codexCanonicalPath(path.join(account.codexHome, "secrets", "codex_auth.age")),
+      codexCanonicalPath(path.join(effectiveAccount.codexHome, "secrets", "codex_auth.age")),
+    ])];
     // Doctor reads the desktop installation ID outside CODEX_HOME. An explicit
     // project/import grant must not turn that automatic identity read back on.
     if (process.platform === "darwin") for (const root of new Set([homeDir, env.HOME || homeDir])) {
