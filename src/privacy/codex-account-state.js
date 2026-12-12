@@ -259,18 +259,60 @@ function linkTargetOrNull(file) {
   }
 }
 
+function realpathOrPath(file) {
+  try { return fs.realpathSync(file); }
+  catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return path.resolve(file);
+    throw error;
+  }
+}
+
+function replaceWithSymlink(file, target) {
+  const staged = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+  try {
+    fs.symlinkSync(target, staged);
+    fs.renameSync(staged, file);
+  } catch (error) {
+    try { fs.unlinkSync(staged); } catch {}
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+}
+
 function promoteSkillEntry(buildEntry, sharedEntry) {
   const current = lstatOrNull(buildEntry);
   if (!current) return false;
   if (current.isSymbolicLink() && linkTargetOrNull(buildEntry) === sharedEntry) return false;
   // Never overwrite an already-present shared skill.
   if (lstatOrNull(sharedEntry)) return false;
+  if (current.isSymbolicLink()) {
+    let rawTarget;
+    try { rawTarget = fs.readlinkSync(buildEntry); }
+    catch (error) { if (error.code === "ENOENT") return false; throw error; }
+    const realSharedDir = realpathOrPath(path.dirname(sharedEntry));
+    const realSharedEntry = path.join(realSharedDir, path.basename(sharedEntry));
+    const resolvedTarget = path.isAbsolute(rawTarget)
+      ? path.resolve(rawTarget)
+      : path.resolve(realpathOrPath(path.dirname(buildEntry)), rawTarget);
+    if (resolvedTarget === sharedEntry || resolvedTarget === realSharedEntry) return false;
+    const target = path.isAbsolute(rawTarget)
+      ? rawTarget
+      : (path.relative(realSharedDir, resolvedTarget) || ".");
+    try {
+      fs.symlinkSync(target, sharedEntry);
+    } catch (error) {
+      if (error.code === "EEXIST") return false;
+      throw error;
+    }
+    replaceWithSymlink(buildEntry, sharedEntry);
+    return true;
+  }
   try {
     fs.renameSync(buildEntry, sharedEntry);
   } catch (error) {
     if (["ENOENT", "EEXIST", "ENOTEMPTY"].includes(error.code)) return false;
     if (error.code === "EXDEV") {
-      const staged = `${sharedEntry}.${randomUUID()}.tmp`;
+      const staged = path.join(path.dirname(sharedEntry), `.${path.basename(sharedEntry)}.${randomUUID()}.tmp`);
       try {
         fs.cpSync(buildEntry, staged, { recursive: true, verbatimSymlinks: true, errorOnExist: true });
         if (lstatOrNull(sharedEntry)) {
