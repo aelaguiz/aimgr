@@ -179,7 +179,9 @@ export function workTaskArguments(taskFile, receiptFile, { work, actor, cwd, rev
     + "work scope, account, allowed actions, or where replies go.\n\n"
     + "Reviewed Work assignment (JSON):\n" + JSON.stringify(task.assignment)
     + "\n\nOriginal requester data (JSON):\n" + JSON.stringify(task.request);
-  return [...roleMcpArguments(cwd, mcp_config_sha256), "-c", `project_doc_max_bytes=${document_budget}`, "--", prompt];
+  // Unattended seats cannot review this optional interactive startup hook.
+  return [...roleMcpArguments(cwd, mcp_config_sha256), "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false",
+    "-c", `project_doc_max_bytes=${document_budget}`, "--", prompt];
 }
 
 function ownerBinding(raw, { label, model, effort }) {

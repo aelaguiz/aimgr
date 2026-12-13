@@ -23,6 +23,7 @@ test("reserved Work task loads the exact seat tool settings through native proje
   const scope = { work: "W-19", actor: "M-9", cwd, requireMcp: true };
   const args = workTaskArguments(taskFile, receipt, scope, sha(body));
   assert.deepEqual(args.slice(0, -1), ["-c", `projects={${JSON.stringify(cwd)}={trust_level="trusted"}}`,
+    "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false",
     "-c", "project_doc_max_bytes=150000", "--"]);
   assert.ok(!args.join(" ").includes("fixture.invalid"));
   assert.throws(() => workTaskArguments(taskFile, receipt, { ...scope, requireMcp: false }, sha(body)), /reservation format/);
