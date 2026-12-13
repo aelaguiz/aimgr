@@ -109,12 +109,13 @@ export function codexSharedHome({ homeDir, env = {}, environment }) {
   return sharedHome;
 }
 
-export function codexAccountPaths({ homeDir, accountId, env = {}, environment = readCodexEnvironment() }) {
+export function codexAccountPaths({ homeDir, accountId, memberBinding, env = {}, environment = readCodexEnvironment() }) {
   if (typeof accountId !== "string" || !accountId.trim()) throw new Error("Codex private state requires the underlying account identity.");
   const base = path.join(homeDir, ".aimgr");
   const sharedHome = codexSharedHome({ homeDir, env, environment });
   if (!/^[a-f0-9]{64}$/.test(environment?.binding)) throw new Error("Codex account state requires a provisioned environment identity.");
-  const accountRoot = path.join(base, "accounts", "openai-codex", hash(`${environment.binding}\0${accountId}`));
+  const identity = memberBinding ? `${accountId}\0${memberBinding}` : accountId;
+  const accountRoot = path.join(base, "accounts", "openai-codex", hash(`${environment.binding}\0${identity}`));
   // A custom settings origin gets its own native home, but the same account's
   // credentials/ID and native refresh lock remain at one canonical target.
   const codexHome = path.join(accountRoot, "homes", hash(sharedHome));
@@ -189,12 +190,12 @@ export function codexStateLink(file, target) {
   catch (error) { if (error.code !== "EEXIST") throw error; codexStateLink(file, target); }
 }
 
-export function prepareCodexAccountState({ homeDir, env = {}, accountId, label, environment }) {
-  let prepared = codexAccountPaths({ homeDir, env, accountId, environment });
+export function prepareCodexAccountState({ homeDir, env = {}, accountId, label, environment, memberBinding, legacyMember }) {
+  let prepared = codexAccountPaths({ homeDir, env, accountId, environment, memberBinding: legacyMember ? null : memberBinding });
   durableCodexMkdir(prepared.sharedHome);
   // New explicit homes can lie beneath a symlinked parent. Resolve their
   // native origin after provisioning, before recording a private-home owner.
-  prepared = codexAccountPaths({ homeDir, env, accountId, environment });
+  prepared = codexAccountPaths({ homeDir, env, accountId, environment, memberBinding: legacyMember ? null : memberBinding });
   for (const directory of [prepared.accountRoot, prepared.codexHome, codexMcpLockDirectory(homeDir)]) durableCodexMkdir(directory);
   const ownerFile = path.join(prepared.codexHome, ".aim-account.json");
   createOnce(ownerFile, JSON.stringify({ schema: 1, accountId, environmentId: prepared.environmentId, sharedHome: prepared.sharedHome, accountRoot: prepared.accountRoot }) + "\n");
@@ -236,7 +237,7 @@ export function prepareCodexAccountState({ homeDir, env = {}, accountId, label, 
   // An absent override must stay absent so native falls back to AGENTS.md.
   // Dangling links preserve that behavior and make later authored files visible.
   for (const name of SHARED) codexStateLink(path.join(prepared.codexHome, name), path.join(prepared.sharedHome, name));
-  return Object.freeze({ ...prepared, label, installationId });
+  return Object.freeze({ ...prepared, label, ...(memberBinding ? { memberBinding, legacyMember } : {}), installationId });
 }
 
 const isSharedSkillEntryName = name => typeof name === "string" && name.length > 0 && !name.startsWith(".");

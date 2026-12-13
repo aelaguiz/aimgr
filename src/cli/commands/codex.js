@@ -18,6 +18,7 @@ import { accountNoteFor, formatAccountNote } from "../../status/account-notes.js
 import { resolveBlobPolicy } from "../../targets/codex-thread-copy.js";
 import { loadCodexRuntime } from "../../coordination/codex-runtime.js";
 import { ensureCodexAccountMetadata } from "../../coordination/codex-metadata.js";
+import { codexMemberBinding, codexMemberDigest, decodeJwtPayload } from "../../credentials/jwt.js";
 import { loginCodexManually } from "../../credentials/codex-manual-login.js";
 import { maintainLocalCodexCredential, saveLocalCodexLogin, logoutLocalCodexCredential } from "../../credentials/codex-local.js";
 import { createManualCallbackStdioProtocol, readNonEmptyLineFromStdin, parseManualCallbackStdioInput, writeJsonLine } from "../manual-callback-stdio.js";
@@ -579,12 +580,16 @@ async function handleRedisCodexResumeFresh(context) {
       context.stderr.write(`${warning} because its rollout does not record the creating account.\n`);
     } else {
       try {
+        const creator = plan.meta.raw.creator_user_id;
         const source = { homeDir, env: { CODEX_HOME: codexHome }, environment, accountId };
+        if (creator) source.memberBinding = codexMemberDigest(accountId, creator);
         const local = await maintainLocalCodexCredential(source, { fetchJsonWithTimeoutImpl: context.fetchJsonWithTimeoutImpl, signal: context.signal });
         if (local.status !== "ready") {
           context.stderr.write(`${warning} because its creating account needs a healthy local login.\n`);
         } else {
-          const prepared = prepareCodexAccountState(source);
+          const sourcePlan = decodeJwtPayload(local.credential.access)?.["https://api.openai.com/auth"]?.chatgpt_plan_type;
+          if (!creator && /business|team|enterprise/.test(sourcePlan)) throw new Error("Missing creator member.");
+          const prepared = prepareCodexAccountState({ ...source, legacyMember: local.credential.legacyMember });
           const archiveEnv = codexLaunchEnv(context, prepared);
           delete archiveEnv.CODEX_THREAD_ID;
           const archived = await runCodexInteractiveImpl({
@@ -619,8 +624,13 @@ async function handleCodexLocalLogin(context) {
       fetchJsonWithTimeoutImpl: context.fetchJsonWithTimeoutImpl, signal: context.signal });
     runtime = await loadCodexRuntime(context);
     if (runtime.environment.binding !== environment.binding) throw new Error("The local Codex environment changed during login. Sign in again on this machine.");
-    await ensureCodexAccountMetadata(runtime.store, { label, accountId: credential.accountId });
-    saveLocalCodexLogin({ homeDir: context.homeDir, env: context.env, environment: runtime.environment, label, accountId: credential.accountId }, credential);
+    const plan = decodeJwtPayload(credential.access)?.["https://api.openai.com/auth"]?.chatgpt_plan_type ?? "";
+    const workspace = /business|team|enterprise/.test(plan) || runtime.snapshot.credentials.some(
+      item => item.identity.accountId === credential.accountId && (item.label !== label || item.identity.memberBinding));
+    const memberBinding = workspace ? codexMemberBinding(credential) : null;
+    if (workspace && !memberBinding) throw new Error("Codex workspace login is missing the member identity.");
+    await ensureCodexAccountMetadata(runtime.store, { label, memberBinding, accountId: credential.accountId });
+    saveLocalCodexLogin({ homeDir: context.homeDir, env: context.env, environment: runtime.environment, label, memberBinding, accountId: credential.accountId }, credential);
     const result = { type: "result", ok: true, label, provider: OPENAI_CODEX_PROVIDER, authority: "environment-local" };
     if (context.opts.manualCallbackStdio || context.opts.json) writeJsonLine(context.stdout, result);
     else context.stdout.write(`Codex ${label} is signed in on this machine.\n`);
@@ -636,8 +646,8 @@ async function handleCodexLocalLogout(context) {
   const runtime = await loadCodexRuntime(context);
   try {
     const record = runtime.snapshot.credentials.find(item => item.label === label);
-    if (!record?.identity?.accountId) throw new Error(`Unknown Codex label: ${label}.`);
-    const result = logoutLocalCodexCredential({ homeDir: context.homeDir, env: context.env, environment: runtime.environment, accountId: record.identity.accountId });
+    if (!record?.identity?.accountId || record.identity.unbound) throw new Error(`Unknown Codex label: ${label}.`);
+    const result = logoutLocalCodexCredential({ homeDir: context.homeDir, env: context.env, environment: runtime.environment, memberBinding: record.identity.memberBinding, accountId: record.identity.accountId });
     if (!result.committed) throw new Error("Codex login changed while signing out. Retry the command.");
     context.stdout.write(`Codex ${label} is signed out on this machine.\n`);
   } finally { await closeRedisRuntime(runtime); }

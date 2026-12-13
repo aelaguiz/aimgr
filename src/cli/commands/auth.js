@@ -159,8 +159,8 @@ async function handleOAuthMaintain(context) {
     let environment = null;
     try { environment = (context.readCodexEnvironmentImpl ?? readCodexEnvironment)(); } catch { /* No local runtime/grants to maintain. */ }
     if (environment) for (const item of await readCodexAccountMetadata(runtime.store)) {
-      if (!item.accountId) continue;
-      const options = { homeDir, env: context.env, environment, accountId: item.accountId };
+      if (!item.accountId || item.unbound) continue;
+      const options = { homeDir, env: context.env, environment, accountId: item.accountId, memberBinding: item.memberBinding };
       let outcome, reason;
       try {
         const before = readLocalCodexCredential(options);

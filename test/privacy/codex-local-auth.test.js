@@ -171,3 +171,29 @@ test("alternative native auth modes cannot override an admitted local ChatGPT gr
   fs.writeFileSync(file, JSON.stringify({ ...original, agent_identity: { synthetic: "legitimate native cached metadata" } }));
   assert.equal(readLocalCodexCredential(options).status, "ready");
 });
+
+import { codexMemberBinding } from "../../src/credentials/jwt.js";
+
+test("Business members keep independent logins, including an existing workspace home", async t => {
+  const options = fixture(t);
+  function seat(user) {
+    const claims = { exp: Math.floor(Date.now()/1000) + 3600,
+      "https://api.openai.com/auth": { chatgpt_user_id: user, chatgpt_account_id: options.accountId } };
+    const access = `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+    const grant = { ...credential(user), access, idToken: access };
+    return [{ ...options, memberBinding: codexMemberBinding(grant), label: user }, grant];
+  }
+  const [one, a] = seat("one"), [two, b] = seat("two");
+  const original = saveLocalCodexLogin(options, a);
+  assert.equal(readLocalCodexCredential(one).paths.accountRoot, original.paths.accountRoot);
+  assert.equal(readLocalCodexCredential(two).credential, null);
+  assert.throws(() => saveLocalCodexLogin(two, a), /member/);
+  const second = saveLocalCodexLogin(two, b);
+  assert.notEqual(second.paths.accountRoot, original.paths.accountRoot);
+  await assert.rejects(maintainLocalCodexCredential(one, { refreshBeforeMs: Infinity,
+    fetchJsonWithTimeoutImpl: async () => refreshed(b) }), /foreign/);
+  assert.equal(readLocalCodexCredential(one).credential.refresh, "one");
+  logoutLocalCodexCredential(one);
+  assert.equal(readLocalCodexCredential(one).credential, null);
+  assert.equal(readLocalCodexCredential(two).credential.refresh, "two");
+});

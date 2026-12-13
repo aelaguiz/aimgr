@@ -32,11 +32,13 @@ export function buildWarningsFromState(state) {
     if (!isObject(cred)) continue;
     const accountId = typeof cred.accountId === "string" ? cred.accountId : null;
     if (!accountId) continue;
-    const list = byAccountId.get(accountId) ?? [];
+    const identity = cred.memberBinding ?? accountId;
+    const list = byAccountId.get(identity) ?? [];
     list.push(label);
-    byAccountId.set(accountId, list);
+    byAccountId.set(identity, list);
   }
-  for (const [accountId, labels] of byAccountId.entries()) {
+  for (const labels of byAccountId.values()) {
+    const accountId = codexCredsByLabel[labels[0]].accountId;
     if (labels.length > 1) {
       warnings.push({ kind: "account_id_collision", provider: OPENAI_CODEX_PROVIDER, accountId, labels });
     }

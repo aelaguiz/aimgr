@@ -504,3 +504,13 @@ BrowserOS neo profile configured on its Gemini keys before opening AI Studio.
 It uses the Google login configured for that profile in the page URLs. An
 account with no configured profile is skipped, and a failed binding stops
 that account's read. This routing was verified with mocked browser calls.
+
+### Codex Business member identity (December 13, 2026)
+
+Three local Business sign-ins on separate machines had the same workspace
+claim and distinct ChatGPT user claims. AIM formerly used the workspace alone
+to select a local login. Shared metadata now pins a SHA-256 digest of the
+workspace and member pair to the label. A matching existing home stays in
+place. Other members get separate local grants, locks and installation IDs.
+AIM still supplies the workspace ID in the usage request header. This was a
+local ownership and status check, without a capture of native client traffic.

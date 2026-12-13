@@ -52,6 +52,7 @@ export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
       plan: account.plan || "--",
       resetCredits: codex && isCodexSignedIn(account.operator?.status) ? readStatusAccountResetCredits(account.usage) : null,
     }),
+    ...(codex && account.memberBinding ? { memberBound: true } : {}),
     money: structuredClone(money[index]),
     ...(!codex && account.provider === ANTHROPIC_PROVIDER ? { usage: projectClaudeUsageMoney(account.usage) } : {}),
     ...(entries[index].countsTowardPool === false ? { countsTowardPool: false } : {}),

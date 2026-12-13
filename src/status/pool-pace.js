@@ -111,14 +111,16 @@ export function projectLastsUntil(rows, left, perDay, nowMs) {
 export async function recordStatusPoolPace(store, pools, nowMs) {
   const results = await Promise.all(Object.entries(pools).map(async ([name, pool]) => {
     const perAccount = await Promise.all(pool.accountRows.filter((row) => row.countsTowardPool !== false).map(async ({
-      label, plan, observedAtMs, weekUsedPercent, weekResetAt,
+      label, plan, memberBound, observedAtMs, weekUsedPercent, weekResetAt,
     }) => {
       const sample = observedAtMs !== null && weekUsedPercent !== null
         ? { observedAtMs, weekUsedPercent, weekResetAt }
         : null;
       const [usedPercent, startMs, dayUsedPercent, dayStartMs] = await store.client.eval(RECORD_WEEKLY_USAGE, {
+        // Workspace-only histories may alternate between different members.
         // Old Team samples measured its first (5-hour) window, not the week.
-        keys: [store.keys.poolUsage({ pool: name === "codex" && plan === "team" ? "codex-team-week" : name, label })],
+        keys: [store.keys.poolUsage({ pool: name === "codex" && memberBound ? "codex-member-week"
+          : name === "codex" && plan === "team" ? "codex-team-week" : name, label })],
         arguments: [JSON.stringify(sample), String(nowMs - HISTORY_MS), String(SAMPLE_SPACING_MS), String(nowMs - PACE_WINDOW_MS),
           String(nowMs - DAY_PACE_WINDOW_MS)],
       });

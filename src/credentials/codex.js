@@ -65,13 +65,9 @@ export function findCodexLabelByAccountId(state, accountId) {
   const targetAccountId = String(accountId ?? "").trim();
   if (!targetAccountId) return null;
   const byLabel = isObject(state?.credentials?.[OPENAI_CODEX_PROVIDER]) ? state.credentials[OPENAI_CODEX_PROVIDER] : {};
-  for (const [label, cred] of Object.entries(byLabel)) {
-    if (!isObject(cred)) continue;
-    if (String(cred.accountId ?? "").trim() === targetAccountId) {
-      return label;
-    }
-  }
-  return null;
+  const matches = Object.entries(byLabel).filter(([, cred]) => isObject(cred) &&
+    String(cred.accountId ?? "").trim() === targetAccountId);
+  return matches.length === 1 && !matches[0][1].memberBinding ? matches[0][0] : null;
 }
 
 export function findCodexLabelByTokenPair(state, { accessToken, refreshToken }) {

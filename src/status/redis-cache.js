@@ -7,7 +7,7 @@ import { resolveAimgrRedisCachePath } from "../io/paths.js";
 import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney } from "../pool/money.js";
 
 export const AIMGR_REDIS_CACHE_KIND = "aimgr.redis-cache.v2";
-export const AIMGR_REDIS_STATUS_CACHE_KIND = "aimgr.redis-status-fallback.v1";
+export const AIMGR_REDIS_STATUS_CACHE_KIND = "aimgr.redis-status-fallback.v2";
 export const AIMGR_REDIS_CACHE_VERSION = 2;
 export const AIMGR_PROVIDER_USAGE_CACHE_VERSION = 3;
 export const AIMGR_REDIS_CACHE_MAX_BYTES = 2 * 1024 * 1024;

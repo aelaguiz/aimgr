@@ -242,6 +242,12 @@ function codexRows(machines) {
   const codexAccounts = (machine) => (Array.isArray(machine.view?.accounts) ? machine.view.accounts : [])
     .filter((account) => account?.provider === OPENAI_CODEX_PROVIDER);
   return collectByLabel(machines, codexAccounts).map(([label, byMachine]) => {
+    // Do not mix a legacy workspace-only observation into a bound seat
+    // during a rolling fleet upgrade.
+    const memberBinding = [...byMachine.values()].find(a => a.memberBinding)?.memberBinding;
+    if (memberBinding) for (const [machine, account] of byMachine) {
+      if (account.memberBinding !== memberBinding) byMachine.delete(machine);
+    }
     const entries = [...byMachine.entries()].map(([machine, account]) => ({
       machine,
       account,
@@ -272,6 +278,7 @@ function codexRows(machines) {
       label,
       provider: OPENAI_CODEX_PROVIDER,
       plan: normalizeCodexPlan(best.account.plan),
+      ...(memberBinding ? { memberBinding } : {}),
       usage,
     };
     const latest = readCodexCreditBalance(usage);

@@ -167,3 +167,32 @@ test("Redis calculates fractional usage from the latest retained baseline and va
     }
   }
 });
+
+test("Business seats ignore mixed history and refill independently at their own weekly resets", async () => {
+  const { buildStatusAccountTable } = await import("../../src/status/render.js");
+  const client = new FakeRedisClient({ nowMs: NOW });
+  const store = await connectRedisStore({ client, keyPrefix: "aimgr:pace-test" });
+  const accounts = [1, 2].map(i => ({
+    label: "seat" + i, memberBinding: String(i).repeat(64), provider: "openai-codex",
+    plan: "self_serve_business_prolite", operator: { status: "ready" },
+    usage: { ok: true, observedAtMs: NOW, windows: [
+      { label: "Week", usedPercent: i * 10, resetAt: NOW + i * 5 * HOUR },
+    ] },
+  }));
+  const { pool } = buildStatusAccountTable(accounts, NOW, { codex: true });
+  assert.equal(pool.returns["6h"], 0.1);
+  assert.equal(pool.returns["12h"].toFixed(2), "0.30");
+  for (const row of pool.accountRows) {
+    const key = pool => store.keys.poolUsage({ pool, label: row.label });
+    await client.set(key("codex"), JSON.stringify([reading(1, 90)]));
+    await client.set(key("codex-member-week"), JSON.stringify([
+      reading(24, row.weekUsedPercent - 8, row.weekResetAt),
+      reading(1.1, row.weekUsedPercent - 3, row.weekResetAt),
+      reading(1, row.weekUsedPercent - 3, row.weekResetAt),
+    ]));
+  }
+  await recordStatusPoolPace(store, { codex: pool }, NOW);
+  assert.equal(pool.pace.used, 0.06);
+  assert.equal(pool.pace24h.used, 0.16);
+  assert.equal(pool.pace.lastsUntilMs, NOW + Math.round(2 / pool.pace.perDay * DAY));
+});

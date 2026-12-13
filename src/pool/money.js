@@ -4,7 +4,7 @@ import { isObject } from "../core/normalize.js";
 const RATE_LIMIT_TYPE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$/;
 const CREDIT_DOLLARS = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const CREDIT_UNITS = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
-const WORKSPACE_PLANS = new Set(["team", "business", "enterprise"]);
+const WORKSPACE_PLANS = new Set(["team", "business", "self_serve_business_prolite", "self_serve_business_usage_based", "enterprise"]);
 
 function findNamedWindow(windows, names) {
   return Array.isArray(windows)

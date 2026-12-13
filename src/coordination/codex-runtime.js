@@ -11,9 +11,9 @@ import { connectRedisStore, closeRedisStore, readAccountNotes, REDIS_CONNECTION_
 export async function localCodexRecords({ store, homeDir, env = {}, environment, maintain = false, fetchJsonWithTimeoutImpl, signal }) {
   const records = [];
   for (const item of await readCodexAccountMetadata(store)) {
-    const options = { homeDir, env, environment, accountId: item.accountId };
+    const options = { homeDir, env, environment, accountId: item.accountId, memberBinding: item.memberBinding };
     let local = { status: environment ? "login_required" : "runtime_required", credential: null };
-    if (item.accountId && environment) {
+    if (item.accountId && !item.unbound && environment) {
       try {
         local = maintain ? await maintainLocalCodexCredential(options, { fetchJsonWithTimeoutImpl, signal })
           : readLocalCodexCredential(options);
@@ -23,7 +23,7 @@ export async function localCodexRecords({ store, homeDir, env = {}, environment,
         local = { status: "local_auth_unavailable", credential: null };
       }
     }
-    records.push({ provider: OPENAI_CODEX_PROVIDER, label: item.label, identity: { accountId: item.accountId },
+    records.push({ provider: OPENAI_CODEX_PROVIDER, label: item.label, identity: { accountId: item.accountId, memberBinding: item.memberBinding, unbound: item.unbound },
       localAccountKey: local.paths ? path.basename(local.paths.accountRoot) : null,
       credential: local.credential ?? {}, policy: { ...item.policy,
         reauth: { mode: "manual-callback", required: !local.credential } },

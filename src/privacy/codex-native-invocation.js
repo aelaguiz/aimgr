@@ -85,12 +85,12 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     const account = budget
       ? prepareCodexBudgetAccountState({ homeDir, label: prepared.label, createdAt: prepared.budgetCreatedAt,
         environment, apiKey: normalizeApiKey(env.OPENAI_API_KEY, OPENAI_API_PROVIDER) })
-      : prepareCodexAccountState({ homeDir, accountId: prepared.accountId, label: prepared.label,
+      : prepareCodexAccountState({ homeDir, accountId: prepared.accountId, memberBinding: prepared.memberBinding, legacyMember: prepared.legacyMember, label: prepared.label,
         env: { ...env, CODEX_HOME: prepared.codexHome }, environment });
     if (account.codexHome !== prepared.codexHome || account.accountRoot !== prepared.accountRoot) throw new Error("Codex prepared account state changed before launch.");
     const local = budget || (prepared.keyBacked && prepared.accountId === "api-provider:deepseek") ? { status: "ready", credential: null }
-      : readLocalCodexCredential({ homeDir, env: { CODEX_HOME: account.sharedHome }, accountId: account.accountId, environment });
-    if (local.status !== "ready") throw new Error(`Codex account ${account.label ?? "selected"} needs a healthy local login (${local.status}).`);
+      : readLocalCodexCredential({ homeDir, env: { CODEX_HOME: account.sharedHome }, accountId: account.accountId, memberBinding: account.memberBinding, environment });
+    if (local.status !== "ready" || (account.memberBinding && local.paths.accountRoot !== account.accountRoot)) throw new Error(`Codex account ${account.label ?? "selected"} needs a healthy local login (${local.status}).`);
     // Only the unlinked environment descriptor is staged here. Native Codex
     // and ordinary tools retain the caller's TMPDIR, including after exit.
     scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), `aim-codex-${process.getuid()}-`));

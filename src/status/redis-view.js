@@ -197,6 +197,7 @@ function projectStatusAccount(value) {
   const account = {
     label,
     provider,
+    ...(provider === OPENAI_CODEX_PROVIDER && /^[a-f0-9]{64}$/.test(value?.memberBinding ?? "") ? { memberBinding: value.memberBinding } : {}),
     ...(provider === OPENAI_CODEX_PROVIDER && /^[a-f0-9]{64}$/.test(value?.localAccountKey ?? "") ? { localAccountKey: value.localAccountKey } : {}),
     plan: typeof value?.plan === "string" && /^[a-z0-9_]+(?:\/[a-z0-9_]+)?$/.test(value.plan) ? value.plan : null,
     ...(provider === ANTHROPIC_PROVIDER ? { egress: projectClaudeEgress(value?.egress) } : {}),
@@ -402,7 +403,7 @@ function buildCodexAccounts({ snapshot, usageByLabel, lockedLabels, lockSource, 
       ? lockedLabels.has(record.label) ? "held" : "free"
       : "unknown";
     const previous = previousAccounts.get(record.label);
-    const priorAccount = record.localAccountKey && previous?.localAccountKey === record.localAccountKey
+    const priorAccount = record.localAccountKey && previous?.localAccountKey === record.localAccountKey && previous?.memberBinding === record.identity?.memberBinding
       ? projectStatusAccount(previous) : null;
     const priorObservedAtMs = priorAccount?.usage.observedAtMs;
     // Usage is an account-wide observation, not proof of a current local login.
@@ -414,6 +415,7 @@ function buildCodexAccounts({ snapshot, usageByLabel, lockedLabels, lockSource, 
       label: record.label,
       provider: OPENAI_CODEX_PROVIDER,
       localAccountKey: record.localAccountKey ?? null,
+      ...(record.identity?.memberBinding ? { memberBinding: record.identity.memberBinding } : {}),
       plan: normalizeCodexPlan(usage.plan) ?? codexCredentialPlan(record.credential) ?? priorAccount?.plan ?? null,
       credentials: {
         status: credentials.status,
@@ -731,7 +733,7 @@ export async function buildRedisStatusView({
       if (account.provider !== OPENAI_CODEX_PROVIDER) continue;
       let local = { status: environment ? "login_required" : "runtime_required", credential: null };
       if (environment && account.localAccountKey) {
-        try { local = readReferencedLocalCodexCredential({ homeDir, env, environment, accountKey: account.localAccountKey }); }
+        try { local = readReferencedLocalCodexCredential({ homeDir, env, environment, accountKey: account.localAccountKey, memberBinding: account.memberBinding }); }
         catch { local.status = "local_auth_unavailable"; }
       }
       account.credentials = { status: local.status === "ready" ? "ok" : local.status, source: "environment-local",

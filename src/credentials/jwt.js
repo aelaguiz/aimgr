@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isObject } from "../core/normalize.js";
 
 export function isLikelyJwt(value) {
@@ -53,4 +54,19 @@ export function extractJwtIdentityLabel(token, fallback = "device_code") {
     }
   }
   return fallback;
+}
+
+// The account claim selects the ChatGPT workspace. Only the pair identifies
+// a member's allowance. Keep raw member IDs out of shared metadata.
+export function codexMemberBinding({ access, idToken, accountId }) {
+  const member = token => decodeJwtPayload(token)?.["https://api.openai.com/auth"]?.chatgpt_user_id;
+  const user = member(access);
+  const other = member(idToken);
+  if (other && user !== other) throw new Error("Codex login has inconsistent workspace member claims.");
+  if (typeof user !== "string" || !user.trim()) return null;
+  return codexMemberDigest(accountId, user);
+}
+
+export function codexMemberDigest(accountId, user) {
+  return createHash("sha256").update(JSON.stringify([accountId, user])).digest("hex");
 }

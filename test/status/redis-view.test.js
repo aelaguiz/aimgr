@@ -196,7 +196,7 @@ test("status JSON and text share pool capacity, counts, account details, and pac
     money: { kind: "none", state: "limited", credits: null, extraUsage },
   }]);
   assert.match(claudeText, /claude\s+LIMITED.*free in 12\.0h/);
-  assert.deepEqual(codex.counts, { ready: 1, limited: 0, needsLogin: 0, credits: 0, blocked: 0 });
+  assert.deepEqual(codex.counts, { ready: 1, limited: 0, needsLogin: 0, credits: 0, usable: 1, blocked: 0 });
   assert.match(codexText, /CODEX ACCOUNTS \(1\)[\s\S]*\nboss\s+ready.*\s4\s+openai-codex/);
   assert.equal(codex.fable, null);
   assert.equal(codex.resetCredits, 4);
@@ -212,11 +212,11 @@ test("status JSON and text share pool capacity, counts, account details, and pac
   const unavailable = JSON.parse(await runCli([...args, "--json"], deps));
   assert.equal(unavailable.redis.status, "live");
   assert.deepEqual(unavailable.pools, {
-    claude: { ...claude, pace: null },
-    codex: { ...codex, pace: null },
+    claude: { ...claude, pace: null, pace24h: null },
+    codex: { ...codex, pace: null, pace24h: null },
     apiKeys: {
       unit: "USD", readings: "this machine", accounts: 0, ready: 0, budgetSpent: 0, unavailable: 0,
-      totalBudget: null, totalSpent: 0, totalLeft: null, totalSpendPerDay: 0, totalSpentLast24h: null, accountRows: [], console: {},
+      totalBudget: null, totalSpent: 0, totalLeft: null, totalSpendPerDay: 0, totalSpentLast24h: null, accountRows: [], console: {}, providers: {},
     },
     agy: { readings: "this machine", ...withAgyPoolSummary([], nowMs) },
   });
@@ -493,7 +493,7 @@ test("status carries real Codex credit readings through both caches and keeps th
   memberStop = true;
   const limited = await json();
   assert.deepEqual(limited.accounts[0].operator, { status: "limited", eligible: false });
-  assert.deepEqual(limited.pools.codex.counts, { ready: 0, limited: 1, credits: 0, needsLogin: 0, blocked: 0 });
+  assert.deepEqual(limited.pools.codex.counts, { ready: 0, limited: 1, credits: 0, needsLogin: 0, usable: 0, blocked: 0 });
   assert.equal(limited.accounts[0].money.credits.spendControlReached, true);
   assert.equal((await json(offline)).accounts[0].operator.status, "limited");
   assert.match(await text(), /0 on credits · 1 at a limit/);

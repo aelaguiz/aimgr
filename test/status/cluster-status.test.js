@@ -679,3 +679,21 @@ test("cluster Codex preserves freshest visible workspace credit balance and repo
   assert.equal(pools.codex.counts.credits, 1);
   assert.equal(pools.codex.counts.usable, 1);
 });
+
+test("Business seats reject a newer workspace-only reading during a rolling upgrade", () => {
+  const machines = ["old", "first", "second"].map((name, i) => ({
+    name, view: { accounts: [1, 2].map(seat => ({
+      ...codex("seat" + seat, i === 0 || i === seat ? "ready" : "blocked"),
+      ...(i ? { memberBinding: String(seat).repeat(64) } : {}),
+      plan: "self_serve_business_prolite",
+      usage: i && i !== seat ? { ok: false } : {
+        ok: true, observedAtMs: NOW - i * 1000,
+        windows: [{ label: "Week", usedPercent: i ? i * 10 : 99, resetAt: NOW + seat * DAY }],
+      },
+    })) },
+  }));
+  const { codex: pool } = buildClusterPools(machines, { nowMs: NOW });
+  assert.deepEqual(pool.accountRows.map(r => r.weekUsedPercent), [10, 20]);
+  assert.equal(pool.returns["24h"], 0.1);
+  assert.ok(pool.accountRows.every(r => r.memberBound));
+});

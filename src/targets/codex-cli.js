@@ -23,9 +23,9 @@ export function applyCodexCliFromState({ label, homeDir, env = {} }, state) {
   const selected = getCodexCredential(state, normalizedLabel);
   if (selected?.authority !== CODEX_LOCAL_AUTHORITY) throw new Error(`Sign in on this machine with \`aim codex login ${normalizedLabel}\` before using this Codex account.`);
   const environment = state.codexEnvironment ?? readCodexEnvironment();
-  const local = readLocalCodexCredential({ homeDir, env, environment, accountId: selected.accountId });
+  const local = readLocalCodexCredential({ homeDir, env, environment, memberBinding: selected.memberBinding, accountId: selected.accountId });
   if (local.status !== "ready") throw new Error(`Codex login is ${local.status} on this machine. Run \`aim codex login ${normalizedLabel}\`.`);
-  const prepared = prepareCodexAccountState({ homeDir, env, environment, accountId: selected.accountId, label: normalizedLabel });
+  const prepared = prepareCodexAccountState({ homeDir, env, environment, memberBinding: selected.memberBinding, accountId: selected.accountId, legacyMember: local.credential.legacyMember, label: normalizedLabel });
   const target = getCodexTargetState(state);
   target.homeDir = prepared.codexHome;
   target.activeLabel = normalizedLabel;
@@ -44,8 +44,9 @@ export function readCodexCliTargetStatus({ state, homeDir, env = {} }) {
   const environment = state.codexEnvironment ?? readCodexEnvironment();
   const accountId = target.expectedAccountId;
   let local = null;
-  if (accountId) {
-    try { local = readLocalCodexCredential({ homeDir, env, environment, accountId }); }
+  const active = state.credentials?.[OPENAI_CODEX_PROVIDER]?.[target.activeLabel];
+  if (accountId && active?.accountId === accountId) {
+    try { local = readLocalCodexCredential({ homeDir, env, environment, accountId, memberBinding: active.memberBinding }); }
     catch { local = { status: "local_auth_unavailable", credential: null }; }
   }
   const codexHome = local?.paths?.codexHome ?? null;
@@ -57,7 +58,7 @@ export function readCodexCliTargetStatus({ state, homeDir, env = {} }) {
     storeMode: "file", storeSource: "privacy policy", storeConfigPath: codexHome ? path.join(codexHome, "config.toml") : null,
     storeError: null, activeLabel, activeAccountPresent: Boolean(state.accounts[activeLabel]),
     activeCredentialPresent: Boolean(local?.credential), expectedAccountId: accountId ?? null, actualAccountId,
-    inferredLabel: actualAccountId ? findCodexLabelByAccountId(state, actualAccountId) : null,
+    inferredLabel: local?.credential?.memberBinding ? activeLabel : actualAccountId ? findCodexLabelByAccountId(state, actualAccountId) : null,
     readback: { exists: Boolean(local?.raw), ok: Boolean(local?.credential), accountId: actualAccountId,
       ...(local && !local.credential ? { error: local.status } : {}) },
     lastSelectionReceipt: target.lastSelectionReceipt ?? null, lastWatchReceipt: target.lastWatchReceipt ?? null,

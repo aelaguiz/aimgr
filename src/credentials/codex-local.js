@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { codexAccountPaths, prepareCodexAccountState } from "../privacy/codex-account-state.js";
 import { codexStateIO } from "../io/codex-state-io.js";
 import { buildCodexAuthDotJson } from "../targets/codex-store.js";
-import { decodeJwtPayload, extractOpenAICodexAccountIdFromToken, isLikelyJwt } from "./jwt.js";
+import { codexMemberBinding, decodeJwtPayload, extractOpenAICodexAccountIdFromToken, isLikelyJwt } from "./jwt.js";
 import { fetchJsonWithTimeout } from "../io/fetch.js";
 
 export const CODEX_LOCAL_AUTHORITY = "environment-local";
@@ -31,20 +31,30 @@ function parse(raw) {
 
 // Diagnostic caches keep an opaque local directory reference, not the
 // provider account ID or a credential. Revalidate ownership on every use.
-export function readReferencedLocalCodexCredential({ homeDir, env = {}, environment, accountKey }) {
+export function readReferencedLocalCodexCredential({ homeDir, env = {}, environment, accountKey, memberBinding }) {
   if (!/^[a-f0-9]{64}$/.test(accountKey ?? "")) return { status: "login_required", credential: null };
   const accountRoot = path.join(homeDir, ".aimgr", "accounts", "openai-codex", accountKey);
   const owner = parse(privateText(path.join(accountRoot, "owner.json")));
   if (owner?.schema !== 1 || owner.environmentId !== environment?.binding || typeof owner.accountId !== "string") {
     return { status: "login_required", credential: null };
   }
-  const options = { homeDir, env, environment, accountId: owner.accountId };
-  if (codexAccountPaths(options).accountRoot !== accountRoot) return { status: "login_required", credential: null };
-  return readLocalCodexCredential(options);
+  const options = { homeDir, env, environment, accountId: owner.accountId, memberBinding };
+  const local = readLocalCodexCredential(options);
+  return local.paths.accountRoot === accountRoot ? local : { status: "login_required", credential: null };
 }
 
 export function readLocalCodexCredential(options) {
   const paths = codexAccountPaths(options);
+  // Existing homes stay in place for running sessions. Reuse one only when
+  // the signed-in member matches, never just because the workspace matches.
+  if (options.memberBinding && !fs.existsSync(paths.accountRoot)) {
+    const legacy = readLocalCodexCredential({ ...options, memberBinding: null });
+    if (legacy.credential && codexMemberBinding(legacy.credential) === options.memberBinding) {
+      legacy.credential.memberBinding = options.memberBinding;
+      legacy.credential.legacyMember = true;
+      return legacy;
+    }
+  }
   const expectedOwner = { schema: 1, accountId: paths.accountId, environmentId: paths.environmentId };
   const owner = parse(privateText(path.join(paths.accountRoot, "owner.json")));
   if (owner && Object.keys(expectedOwner).some(key => owner[key] !== expectedOwner[key])) throw new Error("Codex credentials belong to a different account or environment.");
@@ -76,9 +86,12 @@ export function readLocalCodexCredential(options) {
         !isLikelyJwt(tokens?.id_token) || typeof tokens?.refresh_token !== "string" || !tokens.refresh_token || !Number.isFinite(expires) || expires <= 0) {
       return { ...result, status: "login_required" };
     }
+    if (options.memberBinding && codexMemberBinding({ access: tokens.access_token, idToken: tokens.id_token, accountId: paths.accountId }) !== options.memberBinding) {
+      return { ...result, status: "login_required" };
+    }
     return { ...result, status: expires * 1000 > Date.now() ? "ready" : "expired", credential: {
       access: tokens.access_token, refresh: tokens.refresh_token, idToken: tokens.id_token,
-      accountId: paths.accountId, expiresAt: new Date(expires * 1000).toISOString(),
+      ...(options.memberBinding ? { memberBinding: options.memberBinding } : {}), accountId: paths.accountId, expiresAt: new Date(expires * 1000).toISOString(),
       authority: CODEX_LOCAL_AUTHORITY, environmentId: paths.environmentId,
     } };
   }
@@ -98,7 +111,9 @@ function commit(snapshot, { mode, credential, stateIO = codexStateIO }) {
 // environment. No legacy/import path calls this function.
 export function saveLocalCodexLogin(options, credential) {
   if (credential.accountId !== options.accountId) throw new Error("Codex login account identity changed.");
-  prepareCodexAccountState(options);
+  if (options.memberBinding && codexMemberBinding(credential) !== options.memberBinding) throw new Error("Codex login member changed.");
+  const legacyMember = options.memberBinding && readLocalCodexCredential(options).credential?.legacyMember;
+  prepareCodexAccountState({ ...options, legacyMember });
   const snapshot = readLocalCodexCredential(options);
   if (!commit(snapshot, { mode: "login", credential }).committed) throw new Error("Codex login changed before it could be saved. Sign in again.");
   const saved = readLocalCodexCredential(options);
@@ -133,7 +148,7 @@ export async function maintainLocalCodexCredential(options, { fetchJsonWithTimeo
     idToken: body?.id_token ?? current.credential.idToken };
   const idAccount = extractOpenAICodexAccountIdFromToken(credential.idToken);
   const expires = Number(decodeJwtPayload(credential.access)?.exp);
-  if (typeof credential.refresh !== "string" || !credential.refresh || !isLikelyJwt(credential.idToken) ||
+  if ((options.memberBinding && codexMemberBinding(credential) !== options.memberBinding) || typeof credential.refresh !== "string" || !credential.refresh || !isLikelyJwt(credential.idToken) ||
       extractOpenAICodexAccountIdFromToken(credential.access) !== options.accountId || (idAccount && idAccount !== options.accountId) || !Number.isFinite(expires) || expires * 1000 <= now()) {
     throw new Error("Codex refresh returned incomplete or foreign credentials.");
   }
