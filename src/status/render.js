@@ -45,11 +45,18 @@ export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
       ...(codex ? { countsTowardPool: isCodexSignedIn(account.operator?.status) && money[index].kind !== "workspace_credits" } : {}),
     };
   });
+  function codexFreeAt({ week, session }) {
+    // Both limits must clear. A policy or credit stop alone has no known reset.
+    const limits = [week, session].filter(window => window?.usedPercent >= 100);
+    return limits.length && limits.every(window => Number.isFinite(window.resetAt) && window.resetAt > now)
+      ? Math.max(...limits.map(window => window.resetAt)) : null;
+  }
   const accountRows = accounts.map((account, index) => ({
     ...buildPoolAccountRow(entries[index], {
       label: account.label,
       status: account.operator?.status || "unknown",
       plan: account.plan || "--",
+      freeAtMs: codex && account.operator?.status === "limited" ? codexFreeAt(entries[index]) : null,
       resetCredits: codex && isCodexSignedIn(account.operator?.status) ? readStatusAccountResetCredits(account.usage) : null,
     }),
     ...(codex && account.memberBinding ? { memberBound: true } : {}),

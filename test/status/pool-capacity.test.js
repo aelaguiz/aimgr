@@ -91,3 +91,17 @@ test("an expired week counts as empty and a missing reading contributes no capac
     "Pool: no weekly usage readings",
   ]);
 });
+
+test("a limited Codex seat becomes available after the last full window resets", async () => {
+  const { buildStatusAccountTable } = await import("../../src/status/render.js");
+  const now = Date.now();
+  const full = (label, resetAt) => ({ label, usedPercent: 100, resetAt });
+  const freeAt = (...windows) => buildStatusAccountTable([{
+    label: "member", plan: "self_serve_business_prolite", operator: { status: "limited" },
+    usage: { ok: true, windows },
+  }], now, { codex: true }).pool.accountRows[0].freeAtMs;
+  assert.equal(freeAt(full("Week", now + 5000)), now + 5000);
+  assert.equal(freeAt(full("Week", now + 5000), full("5h", now + 6000)), now + 6000);
+  assert.equal(freeAt(full("Week", null)), null);
+  assert.equal(freeAt(), null);
+});
