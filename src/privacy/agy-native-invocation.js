@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { readAgyPlanScreen } from "./agy-plan-screen.js";
 import { runAgyAcp } from "./agy-acp.js";
-import { snapshotAgyConversationIds, writeSessionOwner } from "../session-owner.js";
+import { captureHelperLaunch, discoverAgyProcessSessions, resolveSessionOwner, writeSessionOwner } from "../session-owner.js";
 import { admitAgyArtifact } from "./agy-artifacts.js";
 import { stageLaunchEnvironment } from "./launch-environment.js";
 import { canonicalWorkingPath, workingDirectories } from "./working-directories.js";
@@ -204,6 +204,8 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   prepareRoute = prepareAgyNativeRoute,
   runAcp = runAgyAcp,
   watchOwner = watchAgyTerminalOwner,
+  discoverSessions = discoverAgyProcessSessions,
+  ownerPollMs = 2000,
   verifySharing = checkAgyAccount,
 } = {}) {
   const login = operation === "login";
@@ -278,13 +280,13 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   const launcherOperation = modelOnly ? "model-only" : interactive ? "terminal" : managementSession ? "resume" : operation;
   const tools = !modelOnly && ["terminal", "run", "resume"].includes(launcherOperation);
   const ownerCwd = project ?? cwd;
-  const priorAgyConversations = !status && !login ? snapshotAgyConversationIds(home) : new Set();
-  const recordAgyOwner = (sid) => {
-    if (!sid) return;
-    try { writeSessionOwner({ homeDir, runtime: "agy", sessionId: sid, env, cwd: ownerCwd }); } catch { /* non-fatal */ }
+  let helperLaunch;
+  const recordAgyOwner = (sessionId, bindingEvidence) => {
+    try {
+      writeSessionOwner({ homeDir, runtime: "agy", sessionId, env, cwd: ownerCwd, helperLaunch, bindingEvidence });
+    } catch { /* Attribution cannot interrupt a native session. */ }
   };
-  if (sessionId && !status && !login) recordAgyOwner(sessionId);
-  let envFd, closeWatcher, child, route;
+  let envFd, closeWatcher, child, route, ownerTimer;
   let signedOut = false;
   try {
     const launcherArgs = ["v1", launcherOperation, home, workspace, scratch, "3", String(roots.length), ...roots, "--", ...nativeArgs];
@@ -305,6 +307,8 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
       });
       if (signedOut) throw new Error(`Antigravity account changed. Run \`aim agy login ${label}\` to enroll again.`);
     }
+    const launchedAtMs = Date.now();
+    helperLaunch = captureHelperLaunch(env, launchedAtMs);
     child = spawnImpl(route.command, route.args, {
       cwd: workspace,
       env: { PATH: "/usr/bin:/bin" },
@@ -319,10 +323,28 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
       const signalChild = signal => signalManagedProcess(child, signal);
       if (!acp) return await readStatusReport(child, signalChild);
       const wrappedOnCreated = (createdId, ...rest) => {
-        recordAgyOwner(createdId);
+        if (operation === "import" && createdId !== sessionId) recordAgyOwner(createdId, "agy_acp_create");
         return onCreated?.(createdId, ...rest);
       };
       return await runAcp(child, { operation, sessionId, accountHome: home, history, onCreated: wrappedOnCreated, cwd: workspace, args: launchArgs, stdout, stderr, signalChild });
+    }
+    // Native print and terminal runs inherit stdio. Account directories
+    // also contain unrelated concurrent launches and cannot identify ours.
+    if (operation === "run" && ownerPollMs > 0 && resolveSessionOwner(env) && Number.isInteger(child.pid) && child.pid > 0) {
+      const poll = () => {
+        if (child.exitCode != null || child.signalCode != null) return;
+        try {
+          const ids = discoverSessions(child.pid, home, launchedAtMs);
+          // Never switch to a different ID after a conflict or wait for one
+          // of two ambiguous writers to close and then claim the survivor.
+          if (ids.length === 1) recordAgyOwner(ids[0], "agy_transcript_fd");
+          if (ids.length) return;
+        } catch { /* A missed observation cannot interrupt the native client. */ }
+        ownerTimer = setTimeout(poll, ownerPollMs);
+        ownerTimer.unref();
+      };
+      ownerTimer = setTimeout(poll, Math.min(250, ownerPollMs));
+      ownerTimer.unref();
     }
     const exitCode = await childExitCode(child);
     if (signedOut) {
@@ -333,11 +355,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     const observed = await askAddress("Google address shown by Antigravity: ");
     return observed === account ? { exitCode, account } : { exitCode };
   } finally {
-    if (!status && !login) {
-      for (const sid of snapshotAgyConversationIds(home)) {
-        if (!priorAgyConversations.has(sid)) recordAgyOwner(sid);
-      }
-    }
+    clearTimeout(ownerTimer);
     route?.close?.();
     closeWatcher?.();
     if (envFd !== undefined) fs.closeSync(envFd);

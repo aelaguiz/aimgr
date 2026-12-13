@@ -5,6 +5,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const VALID_RUNTIMES = new Set(["claude", "codex", "agy"]);
+const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// A native revert adds a second ID to the filename for an existing thread.
+const CODEX_ROLLOUT_RE = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-f-]{36})\.jsonl$/i;
+const CODEX_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{4,128}$/;
 const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -67,6 +71,54 @@ export function resolveSessionOwner(env = process.env, { sessionId = null } = {}
   };
 }
 
+// Keep these prefixes in sync with the caller's record ID validation.
+// A seat's current workspace is shared and can no longer say what launched a helper.
+const WORK_PREFIXES = new Set([
+  "A", "AD", "ADM", "ADSET", "AGT", "AP", "AT", "AUD", "B", "BM", "BRD", "C", "CG", "CM",
+  "COL", "CON", "CR", "D", "DEF", "DEP", "DSN", "EXP", "F", "G", "I", "IDEA", "INC", "IS",
+  "J", "LOG", "M", "MC", "MON", "MSG", "N", "PDT", "PER", "PG", "PL", "PM", "POD", "PR",
+  "PROC", "PT", "PU", "Q", "QA", "R", "REL", "RES", "RM", "RQ", "RS", "RULE", "RUN", "S",
+  "SCR", "SR", "SRC", "ST", "STEP", "TH", "TL", "TP", "U", "V", "W", "WU", "X",
+]);
+const PROCESS_PREFIXES = new Set(["PV", "P", "T", "TM"]);
+const HELPER_KINDS = new Set(["helper", "helper_subprocess", "scheduled_job", "approvals_cold_read", "script"]);
+
+function scopeIds(work, processId, approvalPrefix) {
+  const prefix = id => typeof id === "string" && /^([A-Z]{1,20})-[0-9]{1,20}$/.exec(id)?.[1];
+  const fields = {};
+  const workPrefix = prefix(work);
+  if (workPrefix && !PROCESS_PREFIXES.has(workPrefix) &&
+      (WORK_PREFIXES.has(workPrefix) || workPrefix === clean(approvalPrefix)?.toUpperCase())) {
+    fields.work_thing = work;
+  }
+  if (PROCESS_PREFIXES.has(prefix(processId))) fields.process_or_timer = processId;
+  return fields;
+}
+
+// Capture before spawn. A later hook, descriptor poll or native subagent can
+// observe a different task in the same process tree.
+export function captureHelperLaunch(env, launchedAtMs) {
+  if (!HELPER_KINDS.has(env?.PD_LAUNCH_KIND) || !clean(env.PD_OWNER_POD) || !clean(env.PD_OWNER_SEAT)) return null;
+  return Object.freeze({
+    launchedAtMs,
+    owner_pod: clean(env.PD_OWNER_POD),
+    owner_seat: clean(env.PD_OWNER_SEAT),
+    owner_member: clean(env.PD_OWNER_MEMBER),
+    launch_kind: env.PD_LAUNCH_KIND,
+    ...scopeIds(env.PD_FOR, env.PD_PROCESS, env.POD_DASHBOARD_APPROVAL_PREFIX),
+  });
+}
+
+function launchFields(launch, owner, env, nowMs) {
+  if (!launch || !HELPER_KINDS.has(launch.launch_kind) || !launch.owner_pod || !launch.owner_seat ||
+      !Number.isSafeInteger(launch.launchedAtMs) || launch.launchedAtMs <= 0 || launch.launchedAtMs > nowMs ||
+      ["owner_pod", "owner_seat", "owner_member", "launch_kind"].some(key => launch[key] !== owner[key])) return {};
+  return {
+    launched_at: new Date(launch.launchedAtMs).toISOString(),
+    ...scopeIds(launch.work_thing, launch.process_or_timer, env.POD_DASHBOARD_APPROVAL_PREFIX),
+  };
+}
+
 export function sessionOwnersDir(homeDir = os.homedir(), runtime) {
   if (!VALID_RUNTIMES.has(runtime)) throw new Error(`Unsupported session owner runtime: ${runtime}`);
   return path.join(homeDir, ".aimgr", "session-owners", runtime);
@@ -111,6 +163,22 @@ export function pruneOldSessionOwners(dir, { nowMs = Date.now(), ttlMs = DEFAULT
   return removed;
 }
 
+// An atomic link can lose to another launch. A collision is idempotent only
+// when all launch details agree. The observation time itself can differ.
+function matchingAgyReceipt(target, expected) {
+  let fd;
+  try {
+    fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 4096) return false;
+    const found = JSON.parse(fs.readFileSync(fd, "utf8"));
+    return typeof found?.recorded_at === "string" && Number.isFinite(Date.parse(found.recorded_at))
+      && Object.keys(found).length === Object.keys(expected).length
+      && Object.keys(expected).every(key => key === "recorded_at" || expected[key] === found[key]);
+  } catch { return false; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
 export function writeSessionOwner({
   homeDir = os.homedir(),
   runtime,
@@ -119,22 +187,68 @@ export function writeSessionOwner({
   cwd = null,
   nowMs = Date.now(),
   ttlMs = DEFAULT_TTL_MS,
+  helperLaunch = null,
+  bindingEvidence = null,
+  rolloutStem = null,
+  workAccount = null,
+  workAssignment = null,
 } = {}) {
   if (!VALID_RUNTIMES.has(runtime)) return null;
+  const verifiedAgy = runtime === "agy" && ["agy_transcript_fd", "agy_acp_create"].includes(bindingEvidence);
+  const verifiedCodex = runtime === "codex" && bindingEvidence === "codex_rollout_fd";
+  if (bindingEvidence !== null && !verifiedCodex && !verifiedAgy) return null;
   const sid = clean(sessionId);
   if (!sid || !SAFE_SESSION_ID_RE.test(sid) || sid.includes("..")) return null;
+  if (verifiedAgy && (sid !== sessionId || !THREAD_ID_RE.test(sid) || sid !== sid.toLowerCase() || rolloutStem !== null)) return null;
+  if (verifiedCodex && (!codexThreadId(sid) || typeof rolloutStem !== "string"
+      || codexThreadId((rolloutStem + ".jsonl").match(CODEX_ROLLOUT_RE)?.[1]) !== sid)) return null;
   const owner = resolveSessionOwner(env, { sessionId: sid });
   if (!owner) return null;
+  const assignedHelper = verifiedCodex && workAssignment && owner.launch_kind === "subagent" &&
+    owner.parent_session_id && workAssignment.actor === owner.owner_member;
+  const accountBound = verifiedCodex && owner.launch_kind === "pod_seat" && !owner.parent_session_id &&
+    workAccount && /^[a-z0-9][a-z0-9_-]{0,127}$/.test(workAccount.label) &&
+    Number.isSafeInteger(workAccount.createdAtMs) && workAccount.createdAtMs > 0 && workAccount.createdAtMs <= nowMs &&
+    /^[0-9]+:[0-9]+$/.test(workAccount.fileId) && Number.isSafeInteger(workAccount.bytes) && workAccount.bytes > 0 &&
+    THREAD_ID_RE.test(workAccount.launchId);
+  const account = accountBound ? {
+    label: workAccount.label,
+    native_created_at: new Date(workAccount.createdAtMs).toISOString(),
+    file_id: workAccount.fileId,
+    launch_id: workAccount.launchId,
+    observed_bytes: workAccount.bytes,
+  } : null;
 
-  const dir = sessionOwnersDir(homeDir, runtime);
+  const ownerDir = sessionOwnersDir(homeDir, runtime);
+  // Prior Codex and Antigravity launchers scanned shared homes for new IDs.
+  // A different namespace keeps their first write or rename from winning.
+  const dir = bindingEvidence ? path.join(ownerDir, "verified") : ownerDir;
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const target = path.join(dir, `${sid}.json`);
-  if (fs.existsSync(target)) {
+  let previous;
+  if (account && fs.existsSync(target)) {
+    // The original verified writer may extend its observed prefix as more
+    // bytes arrive. An observer of a resume or a different file cannot.
+    let fd;
+    try {
+      fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      const info = fs.fstatSync(fd);
+      if (info.isFile() && info.uid === process.getuid() && (info.mode & 0o077) === 0 && info.size <= 4096) {
+        const current = JSON.parse(fs.readFileSync(fd, "utf8"));
+        const bound = current.work_account;
+        if (bound?.launch_id === account.launch_id && bound.file_id === account.file_id &&
+            bound.label === account.label && bound.native_created_at === account.native_created_at &&
+            bound.observed_bytes < account.observed_bytes) previous = current;
+      }
+    } catch { /* Preserve the existing receipt. */ }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  if (!verifiedAgy && !previous && fs.existsSync(target)) {
     pruneOldSessionOwners(dir, { nowMs, ttlMs });
-    return target;
+    return assignedHelper ? null : target;
   }
   const tmp = path.join(dir, `.${sid}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`);
-  const record = {
+  const record = previous ? { ...previous, work_account: account } : {
     session_id: sid,
     runtime,
     owner_pod: owner.owner_pod,
@@ -144,15 +258,22 @@ export function writeSessionOwner({
     parent_session_id: owner.parent_session_id,
     cwd: clean(cwd),
     recorded_at: new Date(nowMs).toISOString(),
+    ...launchFields(helperLaunch, owner, env, nowMs),
+    ...(bindingEvidence ? { binding_evidence: bindingEvidence } : {}),
+    ...(verifiedCodex ? { rollout_stem: rolloutStem } : {}),
+    ...(account ? { work_account: account } : {}),
+    ...(assignedHelper ? { work_thing: workAssignment.work, work_assignment: workAssignment } : {}),
   };
   try {
     fs.writeFileSync(tmp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
     try {
-      // Atomic write-once: never overwrite an existing sidecar (preserves original parent_session_id & recorded_at
-      // when a parent Codex session exits and snapshots child session IDs, or on codex resume).
-      fs.linkSync(tmp, target);
+      // Atomic write-once: competing observers cannot replace the first binding.
+      if (previous) fs.renameSync(tmp, target);
+      else fs.linkSync(tmp, target);
     } catch (linkErr) {
       if (linkErr?.code !== "EEXIST") throw linkErr;
+      if (verifiedAgy) return matchingAgyReceipt(target, record) ? target : null;
+      if (assignedHelper) return null;
     }
   } finally {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
@@ -205,39 +326,42 @@ export function mergeSessionStartHook(existingHooks, runtime, { scriptPath = THI
   return hooks;
 }
 
-export function readCodexRolloutMeta(filePath) {
-  const filenameMatch = path.basename(filePath).match(UUID_RE);
-  let sessionId = filenameMatch ? filenameMatch[0].toLowerCase() : null;
-  let parentThreadId = null;
+function codexThreadId(value) {
+  return typeof value === "string" && THREAD_ID_RE.test(value) ? value.toLowerCase() : null;
+}
+
+export function readCodexRolloutMeta(filePath, { readPath = filePath, device, inode, observedBytes } = {}) {
+  const filenameId = codexThreadId(path.basename(filePath).match(CODEX_ROLLOUT_RE)?.[1]);
+  if (!filenameId) return null;
   let fd;
   try {
-    fd = fs.openSync(filePath, "r");
-    const buf = Buffer.allocUnsafe(262144);
+    fd = fs.openSync(readPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) return null;
+    if (device !== undefined && (stat.dev !== device || stat.ino !== inode)) return null;
+    const buf = Buffer.allocUnsafe(256 * 1024);
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-    if (bytesRead > 0) {
-      const nl = buf.indexOf(0x0a, 0);
-      const line = buf.subarray(0, nl >= 0 && nl < bytesRead ? nl : bytesRead).toString("utf8").trim();
-      if (line.startsWith("{")) {
-        const parsed = JSON.parse(line);
-        const payload = parsed?.payload && typeof parsed.payload === "object" ? parsed.payload : {};
-        const metaId = clean(payload.id);
-        if (metaId && UUID_RE.test(metaId)) {
-          sessionId = metaId.toLowerCase();
-        }
-        const ptid = clean(payload.source?.subagent?.thread_spawn?.parent_thread_id);
-        if (ptid && UUID_RE.test(ptid)) {
-          parentThreadId = ptid.toLowerCase();
-        }
-      }
-    }
+    const newline = buf.subarray(0, bytesRead).indexOf(0x0a);
+    if (newline < 0) return null;
+    const { type, payload } = JSON.parse(buf.subarray(0, newline).toString("utf8"));
+    if (type !== "session_meta" || codexThreadId(payload?.id) !== filenameId) return null;
+    const directParent = payload.parent_thread_id;
+    const spawnParent = payload.source?.subagent?.thread_spawn?.parent_thread_id;
+    const parentThreadId = codexThreadId(directParent ?? spawnParent);
+    if ((directParent != null || spawnParent != null) && !parentThreadId) return null;
+    if (parentThreadId === filenameId || (spawnParent != null && codexThreadId(spawnParent) !== parentThreadId)) return null;
+    if (typeof payload.timestamp !== "string" || !CODEX_TIMESTAMP_RE.test(payload.timestamp)) return null;
+    const createdAtMs = Date.parse(payload.timestamp);
+    if (!Number.isFinite(createdAtMs)) return null;
+    return { sessionId: filenameId, parentThreadId, createdAtMs, cwd: clean(payload.cwd),
+      ...(Number.isSafeInteger(observedBytes) && observedBytes > 0 && observedBytes <= stat.size
+        ? { nativeFile: { path: filePath, fileId: `${stat.dev}:${stat.ino}`, bytes: observedBytes } }
+        : {}) };
   } catch {
-    // Non-fatal: fall back to filename UUID if line 1 is not flushed yet.
+    return null;
   } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch { /* ignore */ }
-    }
+    if (fd !== undefined) fs.closeSync(fd);
   }
-  return { sessionId, parentThreadId };
 }
 
 function normalizeSessionsPrefixes(codexHome) {
@@ -283,74 +407,88 @@ export function codexSessionsDirSignature(codexHome, now = new Date()) {
   return parts.join("|");
 }
 
-export function discoverCodexProcessSessions(pid, codexHome) {
-  if (!Number.isInteger(pid) || pid <= 0 || !codexHome) return [];
-  const prefixes = normalizeSessionsPrefixes(codexHome);
-  const openPaths = [];
+function childWritableJsonlDescriptors(pid) {
+  const descriptors = [];
   if (process.platform === "linux") {
-    const fdDir = `/proc/${pid}/fd`;
-    let entries;
-    try { entries = fs.readdirSync(fdDir); } catch { return []; }
-    for (const name of entries) {
+    const procDir = `/proc/${pid}`;
+    const status = fs.readFileSync(path.join(procDir, "status"), "utf8");
+    if (Number(status.match(/^PPid:\s+(\d+)$/m)?.[1]) !== process.pid) return descriptors;
+    const fdDir = path.join(procDir, "fd");
+    for (const fd of fs.readdirSync(fdDir)) {
+      if (!/^\d+$/.test(fd)) continue;
       try {
-        openPaths.push(fs.readlinkSync(path.join(fdDir, name)));
-      } catch { /* fd closed concurrently */ }
+        const readPath = path.join(fdDir, fd);
+        const filePath = fs.readlinkSync(readPath);
+        if (!filePath.endsWith(".jsonl")) continue;
+        const info = fs.readFileSync(path.join(procDir, "fdinfo", fd), "utf8");
+        const flags = info.match(/^flags:\s+([0-7]+)$/m)?.[1];
+        const inode = info.match(/^ino:\s+(\d+)$/m)?.[1];
+        if (!flags || !inode || ![1, 2].includes(Number.parseInt(flags, 8) & 3)) continue;
+        const found = fs.statSync(readPath, { bigint: true });
+        if (found.ino !== BigInt(inode)) continue;
+        // The proc fd names the same file object even if its pathname changes.
+        descriptors.push({ filePath, readPath, device: found.dev, inode: found.ino, observedBytes: Number(found.size) });
+      } catch { /* FD closed concurrently. */ }
     }
-  } else {
+  } else if (process.platform === "darwin") {
+    const out = execFileSync("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-F0pRfaDins"], {
+      encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"],
+    });
+    const [processFields, ...files] = out.split("\0\n");
+    const processInfo = processFields.split("\0");
+    if (!processInfo.includes(`p${pid}`) || !processInfo.includes(`R${process.pid}`)) return descriptors;
+    for (const fields of files) {
+      const file = Object.fromEntries(fields.split("\0").filter(Boolean).map(field => [field[0], field.slice(1)]));
+      if (!/^\d+$/.test(file.f) || !["w", "u"].includes(file.a) || !file.n?.endsWith(".jsonl")) continue;
+      if (!/^0x[0-9a-f]+$/i.test(file.D) || !/^\d+$/.test(file.i)) continue;
+      descriptors.push({ filePath: file.n, device: BigInt(file.D), inode: BigInt(file.i),
+        observedBytes: file.s === undefined ? undefined : Number(file.s) });
+    }
+  }
+  return descriptors;
+}
+
+export function discoverCodexProcessSessions(pid, codexHome) {
+  const sessions = [];
+  if (!Number.isInteger(pid) || pid <= 0 || !codexHome) return { sessions, pending: false };
+  const prefixes = normalizeSessionsPrefixes(codexHome);
+  let pending = false;
+  try {
+    for (const descriptor of childWritableJsonlDescriptors(pid)) {
+      const { filePath } = descriptor;
+      if (!prefixes.some(prefix => filePath.startsWith(prefix))) continue;
+      if (!CODEX_ROLLOUT_RE.test(path.basename(filePath))) continue;
+      const meta = readCodexRolloutMeta(filePath, descriptor);
+      if (meta) sessions.push({ ...meta, rolloutStem: path.basename(filePath, ".jsonl") });
+      else pending = true;
+    }
+  } catch {
+    // Enumeration can overlap with shutdown. A later poll can recover.
+    pending = true;
+  }
+  return { sessions, pending };
+}
+
+// Only a writable descriptor of our direct child proves which launch produced
+// this conversation. Never inspect the text of an Antigravity conversation.
+export function discoverAgyProcessSessions(pid, accountHome, launchedAtMs, descriptors = childWritableJsonlDescriptors) {
+  if (!Number.isInteger(pid) || pid <= 0 || !accountHome || !Number.isSafeInteger(launchedAtMs)) return [];
+  const brain = path.join(accountHome, ".gemini", "antigravity-cli", "brain");
+  const sessions = new Set();
+  for (const { filePath, inode, device } of descriptors(pid)) {
+    const [sid, generated, logs, file, ...extra] = path.relative(brain, filePath).split(path.sep);
+    if (!THREAD_ID_RE.test(sid) || extra.length || generated !== ".system_generated" ||
+        logs !== "logs" || file !== "transcript.jsonl") continue;
     try {
-      const out = execFileSync("lsof", ["-nP", "-a", "-p", String(pid), "-Fn"], {
-        encoding: "utf8",
-        timeout: 1500,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      for (const line of out.split("\n")) {
-        if (line.startsWith("n/")) openPaths.push(line.slice(1));
-      }
-    } catch {
-      return [];
-    }
+      const stat = fs.lstatSync(filePath, { bigint: true });
+      if (!stat.isFile() || stat.ino !== inode || stat.dev !== device || fs.realpathSync(filePath) !== filePath) continue;
+      // A terminal can also open old conversations. Only new conversations
+      // created after this launch can acquire their original owner here.
+      const created = fs.lstatSync(path.join(brain, sid), { bigint: true }).birthtimeNs;
+      if (created > BigInt(launchedAtMs) * 1000000n) sessions.add(sid);
+    } catch { /* The file disappeared or changed while inspecting its metadata. */ }
   }
-  const byId = new Map();
-  for (const filePath of openPaths) {
-    if (!filePath.endsWith(".jsonl")) continue;
-    if (!prefixes.some((prefix) => filePath.startsWith(prefix))) continue;
-    const { sessionId, parentThreadId } = readCodexRolloutMeta(filePath);
-    if (!sessionId || byId.has(sessionId)) continue;
-    byId.set(sessionId, { sessionId, filePath, parentThreadId });
-  }
-  return [...byId.values()];
-}
-
-export function snapshotCodexSessionIds(codexHome) {
-  const ids = new Set();
-  if (!codexHome) return ids;
-  const sessionsRoot = path.join(codexHome, "sessions");
-  const walk = (dir, depth) => {
-    if (depth > 4) return;
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
-        const m = ent.name.match(UUID_RE);
-        if (m) ids.add(m[0].toLowerCase());
-      }
-    }
-  };
-  walk(sessionsRoot, 0);
-  return ids;
-}
-
-export function extractCodexResumeId(args = []) {
-  for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === "resume" && typeof args[i + 1] === "string") {
-      const m = args[i + 1].match(UUID_RE);
-      if (m) return m[0].toLowerCase();
-    }
-  }
-  return null;
+  return [...sessions];
 }
 
 export function snapshotAgyConversationIds(accountHome) {
@@ -380,7 +518,13 @@ async function main() {
     const payload = input.trim() ? JSON.parse(input) : {};
     const sessionId = payload.session_id || payload.sessionId || payload.conversation_id || payload.thread_id;
     const cwd = payload.cwd || process.cwd();
-    writeSessionOwner({ runtime, sessionId, cwd, env: process.env });
+    let helperLaunch = null;
+    if (runtime === "claude" && payload.source === "startup" && !payload.agent_id &&
+        !payload.parent_session_id && process.env.AIMGR_CLAUDE_LAUNCH_SCOPE) {
+      try { helperLaunch = JSON.parse(process.env.AIMGR_CLAUDE_LAUNCH_SCOPE); }
+      catch { /* A malformed launch marker must not interfere with the ordinary owner hook. */ }
+    }
+    writeSessionOwner({ runtime, sessionId, cwd, env: process.env, helperLaunch });
   } catch {
     // Observer only: never fail or block a session start.
   }

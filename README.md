@@ -165,6 +165,11 @@ code: the same `pools`, built from every machine's freshest reading of each acco
 is in `readings` (`"this machine"` or `"every machine"`), and `stale` and `oldestAgeMs` count readings over
 an hour old. One machine's status stays the right read for what can launch on that machine now.
 
+Claude account rows include `opusUsedPercent`, `opusResetAt`, `opusObservedAtMs`
+and `opusBlocked` when the selected reading includes an active Opus usage
+window. The timestamps are in Unix milliseconds. Unavailable fields are
+`null`. A measured `0` means the window has no reported usage.
+
 Claude status lists paid extra usage by seat separately from Max 20x weeks.
 JSON reports the last known spending and monthly limit in `usage.extraUsage`
 and `money.extraUsage`. A `null` reading means no paid usage state was reported,

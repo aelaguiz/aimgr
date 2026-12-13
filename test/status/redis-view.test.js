@@ -192,6 +192,7 @@ test("status JSON and text share pool capacity, counts, account details, and pac
     label: "claude", status: "limited", plan: "max/max_20x", weight: 1,
     weekUsedPercent: 50, weekResetAt, sessionUsedPercent: null, sessionResetAt: null,
     fableUsedPercent: 100, fableResetAt, freeAtMs: fableResetAt, observedAtMs: nowMs, resetCredits: null,
+    opusUsedPercent: null, opusResetAt: null, opusObservedAtMs: null, opusBlocked: null,
     usage: { extraUsage, extraUsageObservedAtMs: nowMs },
     money: { kind: "none", state: "limited", credits: null, extraUsage },
   }]);

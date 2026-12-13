@@ -560,6 +560,53 @@ test("cluster Claude drops usage columns no account has a reading for", () => {
   assert.ok(header(render([signedIn("alpha", 40, NOW), opus])).includes("Opus"));
 });
 
+test("cluster Claude JSON carries the selected account's active Opus allowance", () => {
+  const account = (label, observedAt, window) => {
+    const reading = { ...signedIn(label, 20, observedAt), source: "live" };
+    if (window) {
+      reading.usage.windows.push({ label: "Opus", kind: "weekly_scoped", ...window });
+    }
+    return reading;
+  };
+  const machine = (name, ...accounts) => ({ name, view: { accounts: [] }, claude: { accounts } });
+  const resetAt = NOW + DAY;
+  const pools = buildClusterPools([
+    machine("first",
+      account("shared", NOW - 1000, { usedPercent: 90, resetAt }),
+      account("missing", NOW - 1000, { usedPercent: 5, resetAt }),
+    ),
+    machine("second",
+      account("shared", NOW, { usedPercent: 0, resetAt }),
+      account("missing", NOW),
+      account("projected", NOW, { usedPercent: 0, active: false }),
+      account("expired", NOW, { usedPercent: 12, resetAt: NOW }),
+      account("unread", NOW, { usedPercent: null, resetAt }),
+      account("limited", NOW, { usedPercent: 80, resetAt, severity: "blocked" }),
+      { ...account("session", NOW, { usedPercent: 0, resetAt, observedAtMs: NOW - 2 * DAY }), source: "session" },
+      { ...account("legacy-session", NOW, { usedPercent: 0, resetAt }), source: "session" },
+    ),
+  ], { nowMs: NOW });
+  const rows = new Map(pools.claude.accountRows.map((row) => [row.label, row]));
+  assert.equal(pools.claude.readings, "every machine");
+  assert.equal(rows.size, 8);
+  assert.equal(rows.get("shared").opusUsedPercent, 0);
+  assert.equal(rows.get("shared").opusResetAt, resetAt);
+  assert.equal(rows.get("shared").opusObservedAtMs, NOW);
+  assert.equal(rows.get("shared").opusBlocked, false);
+  assert.equal(rows.get("session").opusObservedAtMs, NOW - 2 * DAY);
+  assert.equal(rows.get("shared").observedAtMs, NOW);
+  assert.equal(rows.get("limited").opusUsedPercent, 80);
+  assert.equal(rows.get("limited").opusBlocked, true);
+  for (const label of ["missing", "projected", "expired", "unread", "legacy-session"]) {
+    assert.equal(rows.get(label).opusUsedPercent, null);
+  }
+  for (const label of ["missing", "projected", "expired", "unread", "legacy-session"]) {
+    assert.equal(rows.get(label).opusResetAt, null);
+    assert.equal(rows.get(label).opusBlocked, null);
+    assert.equal(rows.get(label).opusObservedAtMs, null);
+  }
+});
+
 test("remote status parsing keeps general status if the Claude report is invalid", () => {
   const status = machineStatus();
   assert.deepEqual(parseRemoteStatus(remoteText(status)), status);

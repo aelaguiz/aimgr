@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { claudeWorkingDirectories } from "./claude-working-directories.js";
+import { captureHelperLaunch } from "../session-owner.js";
 import { admitClaudeArtifact } from "./claude-artifacts.js";
 import { readClaudeActiveAppState } from "./claude-state-source.js";
 import { assertClaudeBudgetHome, assertClaudeBudgetSettings, assertClaudeIndividualOAuth, claudeBudgetProviderEnvironment,
@@ -220,6 +221,11 @@ export async function prepareClaudeNativeInvocation({
     // entry for builds/MCP. Native live PATH settings remain live, and an
     // explicit different selection must still pass ordinary artifact checks.
     environment.PATH = path.dirname(artifact.command) + (environment.PATH ? path.delimiter + environment.PATH : "");
+    // SessionStart runs later. Pass the original scope only through this
+    // launch's private environment, never the account's shared hook settings.
+    delete environment.AIMGR_CLAUDE_LAUNCH_SCOPE;
+    const helperLaunch = !modelOnly && !preparedLaunch.loginStaging && captureHelperLaunch(env, Date.now());
+    if (helperLaunch) environment.AIMGR_CLAUDE_LAUNCH_SCOPE = JSON.stringify(helperLaunch);
     environmentFd = stageClaudeLaunchEnvironment(environment, scratch);
     const combinedReads = modelOnly
       ? [...new Set([...readRoots, ...(artifact.readPaths ?? [])])]

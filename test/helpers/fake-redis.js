@@ -282,6 +282,17 @@ export class FakeRedisClient {
       if (this.values.get(targetKey) !== args[1]) return -1;
       return this.del(targetKey);
     }
+    if (script.includes("AIMGR_WORK_LAUNCH_CLAIM_V1")) {
+      const expiresAt = Number(args[0]);
+      if (expiresAt <= this.nowMs) return -1;
+      const result = await this.set(key, args[1], { condition: "NX",
+        expiration: { type: "PX", value: expiresAt - this.nowMs } });
+      return result === "OK" ? 1 : 0;
+    }
+    if (script.includes("AIMGR_WORK_LAUNCH_RELEASE_UNSUBMITTED_V1")) {
+      if (this.values.get(key) !== args[0]) return 0;
+      return this.del(key);
+    }
     throw new Error("Unsupported fake Redis script.");
   }
 

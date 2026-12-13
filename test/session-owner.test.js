@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
-  extractCodexResumeId,
+  captureHelperLaunch,
   buildSessionStartHookCommand,
   mergeSessionStartHook,
   pruneOldSessionOwners,
@@ -13,7 +13,6 @@ import {
   resolveSessionOwner,
   sessionOwnersDir,
   snapshotAgyConversationIds,
-  snapshotCodexSessionIds,
   writeSessionOwner,
 } from "../src/session-owner.js";
 
@@ -117,20 +116,72 @@ test("session-owner.js CLI hook records stdin SessionStart payload without block
   assert.equal(parsed.cwd, "/Users/test/pod-work");
 });
 
-test("mergeSessionStartHook is idempotent and snapshots detect Codex rollouts and AGY brains", () => {
+test("helper scope uses only explicit launch IDs with the dashboard record grammar", () => {
+  const base = { PD_OWNER_POD: "example", PD_OWNER_SEAT: "example-writer", PD_LAUNCH_KIND: "helper" };
+  const capture = overrides => captureHelperLaunch({ ...base, ...overrides }, 123);
+  for (const kind of ["script", "helper", "helper_subprocess", "scheduled_job", "approvals_cold_read"]) {
+    const scoped = capture({ PD_LAUNCH_KIND: kind, PD_FOR: "ST-123", PD_PROCESS: "PV-1" });
+    assert.equal(scoped.launch_kind, kind);
+    assert.equal(scoped.work_thing, "ST-123");
+    assert.equal(scoped.process_or_timer, "PV-1");
+  }
+  for (const kind of ["pod_seat", "subagent", "daemon", "script ", "", "unknown"])
+    assert.equal(capture({ PD_LAUNCH_KIND: kind }), null);
+  assert.equal(capture({ PD_OWNER_SEAT: "", POD_DASHBOARD_AGENT_TOKEN_FILE: "/tmp/other.token" }), null);
+  assert.equal(capture({ PD_OWNER_POD: "" }), null);
+  for (const proc of ["PV-1", "P-2", "T-3", "TM-4"]) {
+    const scoped = capture({ PD_PROCESS: proc, PD_FOR: proc, POD_DASHBOARD_APPROVAL_PREFIX: "PV" });
+    assert.equal(scoped.process_or_timer, proc);
+    assert.equal(scoped.work_thing, undefined);
+  }
+  for (const work of ["ST-123", "PROC-1", "AP-2", "J-1", "RQ-100", "IDEA-12345678901234567890", "EXTRA-3"]) {
+    const scoped = capture({ PD_FOR: work, PD_PROCESS: work, POD_DASHBOARD_APPROVAL_PREFIX: "extra" });
+    assert.equal(scoped.work_thing, work);
+    assert.equal(scoped.process_or_timer, undefined);
+  }
+  for (const junk of ["one ST-123", " X-1", "PV-1 ", "tm-20", "UNKNOWN-3", "ST-123456789012345678901",
+                      "ST-2\\n", "ST-1 PV-1", "/tmp/ST-1", 3, ["ST-1"]]) {
+    const scoped = capture({ PD_FOR: junk, PD_PROCESS: junk });
+    assert.equal(scoped.work_thing, undefined);
+    assert.equal(scoped.process_or_timer, undefined);
+  }
+});
+
+test("a helper cannot borrow a stale workspace, changed owner or later receipt timestamp", t => {
+  const home = tmpDir();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(home, "PD_FOR"), "ST-999");
+  const env = { PD_OWNER_POD: "example", PD_OWNER_SEAT: "example-builder", PD_OWNER_MEMBER: "M-4",
+    PD_LAUNCH_KIND: "scheduled_job", PD_PROCESS: "PV-12" };
+  const nowMs = Date.parse("2026-12-12T12:30:00Z");
+  const captured = captureHelperLaunch(env, nowMs - 90000);
+  let next = 1;
+  function save(helperLaunch, changes = {}) {
+    const file = writeSessionOwner({ homeDir: home, cwd: home, runtime: "agy", sessionId: "fresh-" + next++,
+      env: { ...env, ...changes }, nowMs, helperLaunch });
+    return JSON.parse(fs.readFileSync(file));
+  }
+  const accepted = save(captured, { PD_FOR: "ST-100" });
+  assert.equal(accepted.work_thing, undefined);
+  assert.equal(accepted.process_or_timer, "PV-12");
+  assert.equal(accepted.launched_at, "2026-12-12T12:28:30.000Z");
+  assert.equal(accepted.recorded_at, "2026-12-12T12:30:00.000Z");
+  for (const receipt of [save(undefined), save({ ...captured, launchedAtMs: null }),
+    save({ ...captured, launchedAtMs: nowMs + 1 }), save(captured, { PD_OWNER_POD: "other" }),
+    save(captured, { PD_OWNER_SEAT: "other" }), save(captured, { PD_OWNER_MEMBER: "M-90" }),
+    save(captured, { PD_LAUNCH_KIND: "script" })]) {
+    assert.equal(receipt.launched_at, undefined);
+    assert.equal(receipt.process_or_timer, undefined);
+  }
+});
+
+test("mergeSessionStartHook is idempotent and snapshots detect AGY brains", () => {
   const once = mergeSessionStartHook(null, "claude");
   const twice = mergeSessionStartHook(once, "claude");
   assert.equal(once.SessionStart.length, 1);
   assert.equal(twice.SessionStart.length, 1);
 
   const root = tmpDir();
-  const codexSessions = path.join(root, "sessions", "2026", "12", "09");
-  fs.mkdirSync(codexSessions, { recursive: true });
-  const cId = "12345678-1234-1234-1234-1234567890ab";
-  fs.writeFileSync(path.join(codexSessions, `rollout-2026-12-09T10-00-00-${cId}.jsonl`), "");
-  assert.deepEqual([...snapshotCodexSessionIds(root)], [cId]);
-  assert.equal(extractCodexResumeId(["exec", "resume", cId]), cId);
-
   const agyId = "abcdef12-3456-7890-abcd-ef1234567890";
   fs.mkdirSync(path.join(root, ".gemini", "antigravity-cli", "brain", agyId), { recursive: true });
   assert.deepEqual([...snapshotAgyConversationIds(root)], [agyId]);

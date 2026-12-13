@@ -222,6 +222,7 @@ test("resume-fresh rotates, copies the thread into a new id, scrubs it, and resu
   const newId = copiedLines[0].payload.id;
   assert.equal(copiedLines[0].payload.session_id, newId);
   assert.notEqual(newId, SOURCE_THREAD);
+  assert.equal(launched.resumeFreshThreadId, newId);
   assert.deepEqual(launched.args, ["-c", 'service_tier="default"', "-p", "yolo", "resume", newId]);
   assert.equal(launched.env.CODEX_THREAD_ID, undefined);
   assert.equal(launched.env.HERDR_PANE_ID, "w1:p1");

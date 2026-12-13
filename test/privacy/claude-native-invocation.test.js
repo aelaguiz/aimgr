@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,6 +35,39 @@ function fixture(t) {
     },
   } };
 }
+
+test("only a new Claude session takes the exact helper scope staged for this launch", async t => {
+  const f = fixture(t);
+  Object.assign(f.options.env, {
+    PD_OWNER_POD: "example", PD_OWNER_SEAT: "example-reader", PD_OWNER_MEMBER: "M-10",
+    PD_LAUNCH_KIND: "approvals_cold_read", PD_FOR: "AP-23", PD_PROCESS: "PV-4",
+    AIMGR_CLAUDE_LAUNCH_SCOPE: "stale",
+  });
+  const before = Date.now();
+  const prepared = await prepareClaudeNativeInvocation(f.options);
+  const after = Date.now();
+  try {
+    const hook = (id, source, changes = {}, extra = {}) => {
+      const env = { ...prepared.environment, PD_FOR: "AP-999", PD_PROCESS: "PV-999", ...changes };
+      const res = spawnSync(process.execPath, [path.resolve("src/session-owner.js"), "claude"], {
+        input: JSON.stringify({ session_id: id, cwd: f.root, source, ...extra }), env, encoding: "utf8",
+      });
+      assert.equal(res.status, 0);
+      return JSON.parse(fs.readFileSync(path.join(f.root, ".aimgr", "session-owners", "claude", id + ".json")));
+    };
+    const receipt = hook("new-1", "startup");
+    assert.equal(receipt.launch_kind, "approvals_cold_read");
+    assert.equal(receipt.work_thing, "AP-23");
+    assert.equal(receipt.process_or_timer, "PV-4");
+    assert.ok(before <= Date.parse(receipt.launched_at) && Date.parse(receipt.launched_at) <= after);
+    assert.equal(hook("resume-1", "resume").launched_at, undefined);
+    assert.equal(hook("nested-1", "startup", {}, { agent_id: "child" }).launched_at, undefined);
+    assert.equal(hook("conflict-1", "startup", { PD_OWNER_MEMBER: "M-20" }).work_thing, undefined);
+    assert.equal(hook("corrupt-1", "startup", { AIMGR_CLAUDE_LAUNCH_SCOPE: "broken" }).work_thing, undefined);
+  } finally {
+    prepared.disposeBeforeStart();
+  }
+});
 
 test("native preparation admits, validates exact composed bytes, then transfers environment privately", async t => {
   const f = fixture(t), prepared = await prepareClaudeNativeInvocation(f.options);

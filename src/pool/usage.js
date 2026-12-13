@@ -70,6 +70,7 @@ export async function fetchCodexUsageSnapshot({
   accountId,
   timeoutMs,
   fetchJsonWithTimeoutImpl = fetchJsonWithTimeout,
+  managedSubscription = false,
 }) {
   const headers = {
     Authorization: `Bearer ${accessToken}`,
@@ -135,11 +136,33 @@ export async function fetchCodexUsageSnapshot({
     });
   }
 
+  // Managed work requires measured usage on the exact windows. Keep legacy
+  // display estimates out of that admission decision.
+  const measuredUsage = seconds => {
+    const matching = [primary, secondary].filter(window => window?.limit_window_seconds === seconds);
+    const used = matching.length === 1 ? matching[0].used_percent : null;
+    return Number.isFinite(used) && used >= 0 && used <= 100 ? used : null;
+  };
+
   return {
     provider: OPENAI_CODEX_PROVIDER,
     ok: true,
     windows,
     plan: normalizeCodexPlan(data?.plan_type),
+    ...(managedSubscription ? {
+      managedWindowUsage: {
+        short: measuredUsage(18_000),
+        week: measuredUsage(604_800),
+        // A missing short reading is ambiguous. A sole full-week primary with an
+        // explicit empty secondary is a different subscription contract.
+        weekOnly: primary?.limit_window_seconds === 604_800 && secondary === null &&
+          Number.isSafeInteger(primary.reset_at) && primary.reset_at * 1000 > Date.now() &&
+          data.rate_limit.allowed === true && data.rate_limit.limit_reached === false &&
+          (data.additional_rate_limits == null ||
+            (Array.isArray(data.additional_rate_limits) && !data.additional_rate_limits.length)),
+      },
+      creditsExplicitlyOff: data?.credits?.has_credits === false && data.credits.unlimited === false,
+    } : {}),
     ...(resetCreditsAvailable !== null ? { resetCreditsAvailable } : {}),
     ...extractCodexUsageMoney(data),
   };

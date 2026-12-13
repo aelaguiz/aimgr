@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { prepareCodexNativeInvocation } from "../privacy/codex-native-invocation.js";
 import { codexArguments } from "../privacy/codex-arguments.js";
 import { superviseCodexAppServerStdio } from "../io/codex-app-server-stdio.js";
-import { codexSessionsDirSignature, discoverCodexProcessSessions, extractCodexResumeId, writeSessionOwner } from "../session-owner.js";
+import { captureHelperLaunch, codexSessionsDirSignature, discoverCodexProcessSessions, resolveSessionOwner, writeSessionOwner } from "../session-owner.js";
 
 function configDefinesBrowserOsNeo(homeDir, prepared) {
   const candidates = [
@@ -25,6 +26,16 @@ function configDefinesBrowserOsNeo(homeDir, prepared) {
   return false;
 }
 
+function relatedToWork(parent, observed, attached) {
+  const visited = new Set();
+  while (!attached.has(parent)) {
+    if (visited.has(parent) || !observed.has(parent)) return false;
+    visited.add(parent);
+    parent = observed.get(parent).parentThreadId;
+  }
+  return true;
+}
+
 export async function runCodexInteractive({
   homeDir,
   cwd = process.cwd(),
@@ -36,8 +47,13 @@ export async function runCodexInteractive({
   prepareInvocation = prepareCodexNativeInvocation,
   stdin = process.stdin,
   stdout = process.stdout,
+  resumeFreshThreadId = null,
   ownerFlushIntervalMs = 2000,
   discoverProcessSessions = discoverCodexProcessSessions,
+  beforeNativeSpawn,
+  nativeSpawnDeadlineMs,
+  onNativeUnsubmitted,
+  onNativeSession,
 } = {}) {
   if (!Array.isArray(args) || !args.every((arg) => typeof arg === "string")) {
     throw new Error("Codex launch arguments must be strings.");
@@ -56,56 +72,121 @@ export async function runCodexInteractive({
     : args;
   const effectiveEnv = isExec
     ? { PLAYWRIGHT_HEADLESS: "1", CHROMIUM_MUTE_AUDIO: "1", ...env }
-    : env;
+    : { ...env };
   const onError = error => process.stderr.write(`[aim] Codex settings reload failed: ${error.message}\n`);
   const invocation = await prepareInvocation({ prepared, homeDir, cwd, env: effectiveEnv, args: effectiveArgs, ownedAppServer, modelOnly,
     onWarning: warning => process.stderr.write(`[aim] Codex settings conflict in ${warning.source}; preserved alternative: ${warning.recovery}\n`),
     onError,
     onNotice: message => process.stderr.write(`[aim] ${message}\n`),
   });
-  const codexHomeForOwner = prepared?.codexHome || invocation.env?.CODEX_HOME || path.join(homeDir ?? os.homedir(), ".codex");
-  const recordedCodexSessions = new Set();
-  const resumedCodexId = extractCodexResumeId(args);
-  if (resumedCodexId) {
-    recordedCodexSessions.add(resumedCodexId);
-    try { writeSessionOwner({ homeDir: homeDir ?? os.homedir(), runtime: "codex", sessionId: resumedCodexId, env: effectiveEnv, cwd: invocation.cwd }); } catch { /* non-fatal */ }
-  }
+  const codexHomeForOwner = invocation.prepared?.codexHome ?? invocation.environment?.CODEX_HOME
+    ?? invocation.env?.CODEX_HOME ?? prepared?.codexHome ?? path.join(homeDir ?? os.homedir(), ".codex");
+  const collectOwner = ownerFlushIntervalMs > 0 && !parsed.inspection && resolveSessionOwner(effectiveEnv);
+  const seenCodexSessions = new Set();
+  const requestedResumeId = parsed.command === "resume" ? parsed.positionals[0]
+    : isExec && parsed.execSubcommand === "resume" ? parsed.positionals[1]
+    : null;
   let child;
+  let launchedAtMs, helperLaunch, workAssignment, workRoot;
+  const workThreads = new Set();
   let lastSessionsSig = null;
+  let nativeSessionRecorded = false;
+  const managedLaunchId = nativeSpawnDeadlineMs === undefined ? null : randomUUID();
+  let accountRollout;
   const flushOwnedCodexSessions = () => {
-    let wrote = 0;
-    const pid = child?.pid;
-    if (!Number.isInteger(pid) || pid <= 0) return 0;
-    // Cheap gate: once this child is bound, only invoke lsof / proc fd scan when
-    // $CODEX_HOME/sessions mtime changes (i.e. a new rollout file appeared).
-    const currentSig = codexSessionsDirSignature(codexHomeForOwner);
-    if (recordedCodexSessions.size > 0 && currentSig !== null && currentSig === lastSessionsSig) {
-      return 0;
-    }
-    lastSessionsSig = currentSig;
+    if (!Number.isInteger(child.pid) || child.pid <= 0 || child.exitCode != null || child.signalCode != null) return;
     try {
-      for (const entry of discoverProcessSessions(pid, codexHomeForOwner)) {
-        const sid = typeof entry === "string" ? entry : entry?.sessionId;
-        if (!sid || recordedCodexSessions.has(sid)) continue;
-        const parentThreadId = typeof entry === "object" ? entry?.parentThreadId : null;
+      const currentSig = codexSessionsDirSignature(codexHomeForOwner);
+      const awaitingFreshCopy = resumeFreshThreadId && !seenCodexSessions.has(resumeFreshThreadId);
+      const observedSize = accountRollout && fs.statSync(accountRollout.path, { throwIfNoEntry: false })?.size;
+      if (seenCodexSessions.size > 0 && !awaitingFreshCopy && (!onNativeSession || nativeSessionRecorded) &&
+          !(observedSize > accountRollout?.bytes) && currentSig === lastSessionsSig) return;
+      const { sessions, pending } = discoverProcessSessions(child.pid, codexHomeForOwner);
+      for (const { sessionId, parentThreadId, createdAtMs, rolloutStem, cwd: nativeCwd, nativeFile } of sessions) {
+        if (workAssignment && parentThreadId) continue;
+        const extendsAccount = accountRollout?.sessionId === sessionId &&
+          nativeFile?.fileId === accountRollout.fileId && nativeFile.bytes > accountRollout.bytes;
+        if (seenCodexSessions.has(sessionId) && !extendsAccount) continue;
+        // Ordinary resumes do not establish the original launch. The launcher
+        // can prove creation of the exact new ID it minted for resume-fresh.
+        const requestedResume = sessionId === requestedResumeId?.toLowerCase();
+        const mintedHere = requestedResume && sessionId === resumeFreshThreadId;
+        if (!mintedHere && (createdAtMs <= launchedAtMs || requestedResume)) {
+          seenCodexSessions.add(sessionId);
+          continue;
+        }
         const ownerEnv = parentThreadId
           ? { ...effectiveEnv, PD_PARENT_SESSION_ID: parentThreadId, PD_LAUNCH_KIND: "subagent" }
           : effectiveEnv;
-        writeSessionOwner({ homeDir: homeDir ?? os.homedir(), runtime: "codex", sessionId: sid, env: ownerEnv, cwd: invocation.cwd });
-        recordedCodexSessions.add(sid);
-        wrote++;
+        const managedWorkRoot = managedLaunchId && nativeFile && !parentThreadId && !requestedResume &&
+          nativeCwd === invocation.cwd && (!nativeSessionRecorded || extendsAccount);
+        const receipt = writeSessionOwner({
+          homeDir: homeDir ?? os.homedir(),
+          runtime: "codex",
+          sessionId,
+          env: ownerEnv,
+          helperLaunch: parentThreadId ? null : helperLaunch,
+          cwd: nativeCwd ?? invocation.cwd,
+          bindingEvidence: "codex_rollout_fd",
+          rolloutStem,
+          ...(managedWorkRoot ? { workAccount: { label: prepared.label, launchId: managedLaunchId,
+            createdAtMs, fileId: nativeFile.fileId, bytes: nativeFile.bytes } } : {}),
+        });
+        if (managedWorkRoot && receipt) accountRollout = { ...nativeFile, sessionId };
+        if (onNativeSession && !nativeSessionRecorded && !parentThreadId && !requestedResume) {
+          nativeSessionRecorded = onNativeSession({ sessionId, cwd: nativeCwd, createdAtMs }) === true;
+          if (!nativeSessionRecorded) continue;
+          if (workAssignment && managedWorkRoot && receipt) {
+            workRoot = { sessionId, createdAtMs, fileId: nativeFile.fileId };
+            workThreads.add(sessionId);
+          }
+        }
+        if (receipt) seenCodexSessions.add(sessionId);
       }
-    } catch { /* non-fatal */ }
-    return wrote;
+      // A numeric PID never establishes a helper's assignment. The scan uses
+      // writable descriptors of our held direct child, and each attachment
+      // still requires the exact confirmed root on that same child.
+      if (workRoot && sessions.some(session => session.sessionId === workRoot.sessionId &&
+          session.createdAtMs === workRoot.createdAtMs && session.nativeFile?.fileId === workRoot.fileId)) {
+        const observed = new Map(sessions.filter(session => session.parentThreadId && session.nativeFile &&
+          session.createdAtMs >= workRoot.createdAtMs).map(session => [session.sessionId, session]));
+        for (const session of observed.values()) {
+          if (workThreads.has(session.sessionId) || !relatedToWork(session.parentThreadId, observed, workThreads)) continue;
+          const receipt = writeSessionOwner({
+            homeDir: homeDir ?? os.homedir(), runtime: "codex", sessionId: session.sessionId,
+            env: { ...effectiveEnv, PD_PARENT_SESSION_ID: session.parentThreadId, PD_LAUNCH_KIND: "subagent" },
+            cwd: session.cwd ?? invocation.cwd, bindingEvidence: "codex_rollout_fd", rolloutStem: session.rolloutStem,
+            workAssignment: { ...workAssignment, root_session_id: workRoot.sessionId,
+              process_launch_id: managedLaunchId, root_file_id: workRoot.fileId, file_id: session.nativeFile.fileId },
+          });
+          if (receipt) workThreads.add(session.sessionId);
+        }
+      }
+      // Opening the file can precede its native header by an arbitrary amount.
+      // Recheck the descriptors while any header is missing.
+      lastSessionsSig = pending ? null : currentSig;
+    } catch { /* Ownership collection must not interrupt Codex. */ }
   };
+  let spawnAttempted = false;
   try {
     invocation.beforeSpawn?.();
+    if (beforeNativeSpawn) workAssignment = await beforeNativeSpawn();
+    launchedAtMs = Date.now();
+    helperLaunch = captureHelperLaunch(effectiveEnv, launchedAtMs);
+    if (nativeSpawnDeadlineMs !== undefined && Date.now() >= nativeSpawnDeadlineMs) {
+      throw new Error("The Work reservation expired before native launch.");
+    }
+    spawnAttempted = true;
     child = spawnImpl(invocation.command, invocation.args, {
       cwd: invocation.cwd, env: invocation.env,
       stdio: ownedAppServer ? ["pipe", "pipe", "inherit", invocation.environmentFd] : ["inherit", "inherit", "inherit", invocation.environmentFd], shell: false,
     });
-  } catch (error) { await invocation.close(); throw error; }
-  finally { invocation.closeEnvironment(); }
+  } catch (error) {
+    try {
+      if (!spawnAttempted) await onNativeUnsubmitted?.();
+    } finally { await invocation.close(); }
+    throw error;
+  } finally { invocation.closeEnvironment(); }
   if (child?.error) { await invocation.close(); throw child.error; }
   if (!child || typeof child.once !== "function") {
     await invocation.close();
@@ -116,28 +197,38 @@ export async function runCodexInteractive({
   let ownerTimer = null;
   let fastPollsRemaining = 8;
   const scheduleOwnerPoll = () => {
-    if (ownerFlushIntervalMs <= 0) return;
-    const delay = fastPollsRemaining > 0 && recordedCodexSessions.size === 0
+    if (!collectOwner) return;
+    const delay = fastPollsRemaining > 0 && seenCodexSessions.size === 0
       ? Math.min(250, ownerFlushIntervalMs)
       : ownerFlushIntervalMs;
     ownerTimer = setTimeout(() => {
       ownerTimer = null;
       if (fastPollsRemaining > 0) fastPollsRemaining -= 1;
-      const wrote = flushOwnedCodexSessions();
-      if (wrote > 0 && isExec) return;
+      flushOwnedCodexSessions();
       scheduleOwnerPoll();
     }, delay);
     ownerTimer.unref?.();
   };
   scheduleOwnerPoll();
+  let unsubmitted = false;
   try { return await new Promise((resolve, reject) => {
-    child.once("error", reject);
+    let spawned = false;
+    if (onNativeUnsubmitted) child.once("spawn", () => { spawned = true; });
+    child.once("error", error => {
+      // Node reports a failed spawn before its `spawn` event and without a
+      // PID. A provider failure or an uncertain child handle retains the claim.
+      unsubmitted = !!onNativeUnsubmitted && !spawned && child.pid === undefined;
+      reject(error);
+    });
     child.once("close", (code, signal) => {
       if (ownerTimer) { clearTimeout(ownerTimer); ownerTimer = null; }
       invocation.childClosed?.();
       resolve({ code: Number.isInteger(code) ? code : 1, signal: signal ?? null });
     });
-  }); } finally {
+  }); } catch (error) {
+    if (unsubmitted) await onNativeUnsubmitted();
+    throw error;
+  } finally {
     if (ownerTimer) { clearTimeout(ownerTimer); ownerTimer = null; }
     try { await transport?.finished; }
     finally { try { await transport?.close(); } finally { await invocation.close(); } }

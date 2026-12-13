@@ -1,0 +1,573 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { parseArgs } from "../../src/cli/args.js";
+import { writeAimgrConfig } from "../../src/config/aimgr-config.js";
+import { OPENAI_API_PROVIDER } from "../../src/core/constants.js";
+import { ensureCodexAccountMetadata } from "../../src/coordination/codex-metadata.js";
+import { claimWorkLaunch, releaseUnsubmittedWorkLaunch } from "../../src/coordination/work-launch.js";
+import { buildRedisKeys, createApiCredential } from "../../src/coordination/redis-store.js";
+import { requireSubscriptionAllowance, runCodexWork, workSubscription } from "../../src/cli/commands/codex-work.js";
+import { runCodexInteractive } from "../../src/targets/codex-runner.js";
+import { fetchCodexUsageSnapshot } from "../../src/pool/usage.js";
+import { runCli } from "../helpers/cli-runner.js";
+import { localCodexFixture, readCodexTestEnvironment } from "../helpers/codex-local.js";
+import { FakeRedisClient } from "../helpers/fake-redis.js";
+import { makeFakeJwt } from "../helpers/files.js";
+
+function reservationEnv(receipt, { work, actor, label, model, effort, ...overrides }) {
+  const taskFile = receipt.replace(/\.json$/, ".task.json");
+  const revision = overrides.revision ?? 2;
+  const task = JSON.stringify({ task: { assignment: { work, seat: actor, step: "PL-19:1:1", revision },
+    request: { words: "Check the first two clips" } }, document_budget: 150_000 });
+  fs.writeFileSync(taskFile, task, { mode: 0o600 });
+  return {
+    POD_WORK_TASK_FILE: taskFile,
+    POD_WORK_OWNER_BINDING: JSON.stringify({
+      schema: 1, company: "fixture", host: "local", launch_key: "work:" + path.basename(receipt),
+      revision, effect: 44, snapshot_id: 16, variant: "sol", definition_revision: 4,
+      model_approval: "D-1", account: label, runtime: "codex", model, effort, until_ms: Date.now() + 60_000,
+      core_sha256: "f".repeat(64), task_sha256: createHash("sha256").update(task).digest("hex"),
+      ...overrides,
+    }),
+  };
+}
+
+function claimFixture(root, nowMs) {
+  writeAimgrConfig({ homeDir: root, config: { redis: { url: "redis://127.0.0.1:1" } } });
+  const client = new FakeRedisClient({ nowMs });
+  return { client, keys: buildRedisKeys("work-fixture:") };
+}
+
+test("managed launch rejects a missing allowance or unverified credits", () => {
+  const ready = { ok: true, plan: "promax", allowed: true, creditsExplicitlyOff: true,
+    managedWindowUsage: { short: 97, week: 39 } };
+  requireSubscriptionAllowance(ready);
+  for (const invalid of [{ creditsExplicitlyOff: undefined }, { creditsExplicitlyOff: false },
+    { plan: "free" }, { allowed: false }, { limitReached: true },
+    { managedWindowUsage: { short: 2 } }, { managedWindowUsage: { short: 100, week: 2 } }]) {
+    assert.throws(() => requireSubscriptionAllowance({ ...ready, ...invalid }), /subscription allowance/);
+  }
+});
+
+test("provider readback requires explicit credit flags from the exact account", async () => {
+  const reply = {
+    plan_type: "pro",
+    rate_limit: {
+      allowed: true, limit_reached: false,
+      primary_window: { limit_window_seconds: 18_000, used_percent: 5 },
+      secondary_window: { limit_window_seconds: 604_800, used_percent: 11 },
+    },
+  };
+  const probe = credits => fetchCodexUsageSnapshot({ accessToken: "synthetic", accountId: "fake-account", managedSubscription: true,
+    fetchJsonWithTimeoutImpl: async (url, options) => {
+      assert.equal(url, "https://chatgpt.com/backend-api/wham/usage");
+      assert.equal(options.headers["ChatGPT-Account-Id"], "fake-account");
+      return { ok: true, json: async () => ({ ...reply, credits }) };
+    } });
+  requireSubscriptionAllowance(await probe({ has_credits: false, unlimited: false }));
+  for (const credits of [null, {}, { has_credits: false }, { has_credits: false, unlimited: true },
+    { has_credits: true, unlimited: false }]) {
+    const result = await probe(credits);
+    assert.throws(() => requireSubscriptionAllowance(result), /subscription allowance/);
+  }
+  const result = await fetchCodexUsageSnapshot({ accessToken: "synthetic", accountId: "fake-account", managedSubscription: true,
+    fetchJsonWithTimeoutImpl: async () => ({ ok: true, json: async () => ({
+      ...reply, credits: { has_credits: false, unlimited: false },
+      rate_limit: { ...reply.rate_limit, primary_window: { limit_window_seconds: 18_000 } },
+    }) }) });
+  assert.throws(() => requireSubscriptionAllowance(result), /subscription allowance/);
+});
+
+test("managed launch pins OAuth, Work and exact fresh PID-bound native session", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-fake-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const nonce = "1cc7c73f-a89d-4ca3-9065-cbf26c21c335";
+  const file = path.join(root, nonce + ".json");
+  const nativeId = "568b5100-2252-4d5f-b7c7-fc676dfd03a7";
+  let createdAtMs;
+  const nativeRollout = path.join(root, "fake-native-rollout.jsonl");
+  fs.writeFileSync(nativeRollout, "header\n");
+  const model = "gpt-6.2-sol";
+  const { positional, opts } = parseArgs(["codex", "__work-run", "alpha", file, model, "xhigh", "--home", root]);
+  assert.equal(opts.home, root);
+  const env = { PD_FOR: "ST-19", PD_OWNER_POD: "system", PD_OWNER_SEAT: "engineer",
+    PD_OWNER_MEMBER: "M-9", PD_LAUNCH_KIND: "pod_seat", OPENAI_API_KEY: "dummy", CODEX_HOME: "/wrong",
+    CODEX_API_KEY: "dummy", CODEX_THREAD_ID: nativeId, PD_PARENT_SESSION_ID: nativeId,
+    ...reservationEnv(file, { work: "ST-19", actor: "M-9", label: "alpha", model, effort: "xhigh" }) };
+  const connectRedisStoreImpl = async () => store;
+  const store = claimFixture(root);
+  let nativeCalls = 0;
+  await runCodexWork({ positional, opts, env, homeDir: root, setExitCode: assert.fail, connectRedisStoreImpl,
+    runCodexInteractiveImpl: async options => {
+      assert.equal(options.env.PD_FOR, "ST-19");
+      for (const key of ["CODEX_THREAD_ID", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME", "PD_PARENT_SESSION_ID"]) {
+        assert.equal(options.env[key], undefined);
+      }
+      assert.ok(options.args.includes('forced_login_method="chatgpt"'));
+      assert.ok(options.args.includes('service_tier="default"'));
+      assert.ok(options.args.includes(model));
+      return runCodexInteractive({ ...options, ownerFlushIntervalMs: 1,
+        prepareInvocation: async () => ({ command: "never-executed", args: [], entries: [],
+          cwd: options.cwd, closeEnvironment() {}, close() {} }),
+        spawnImpl() {
+          nativeCalls++;
+          const child = new EventEmitter();
+          child.pid = 728;
+          setTimeout(() => fs.appendFileSync(nativeRollout, "usage\n"), 25);
+          setTimeout(() => child.emit("close", 0), 45);
+          return child;
+        },
+        discoverProcessSessions(pid) {
+          assert.equal(pid, 728);
+          createdAtMs ??= Date.now();
+          const stat = fs.statSync(nativeRollout);
+          return { sessions: [{ sessionId: nativeId, parentThreadId: null, createdAtMs,
+            rolloutStem: "rollout-2026-12-13T00-00-00-" + nativeId, cwd: options.cwd,
+            nativeFile: { path: nativeRollout, fileId: `${stat.dev}:${stat.ino}`, bytes: stat.size } }] };
+        },
+      });
+    },
+  }, { prepare: async (context, label) => ({ label, accountId: "opaque-account" }) });
+  assert.equal(nativeCalls, 1);
+  const scope = path.join(root, ".aimgr", "session-scopes", "codex", nativeId + ".jsonl");
+  assert.equal(fs.statSync(scope).mode & 0o077, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(scope)), {
+    at: new Date(createdAtMs).toISOString(), work_thing: "ST-19", process_or_timer: null,
+    source: "pod_launch", kind: "launch_receipt",
+  });
+  const owner = JSON.parse(fs.readFileSync(path.join(root, ".aimgr", "session-owners", "codex", "verified", nativeId + ".json")));
+  assert.equal(owner.work_account.label, "alpha");
+  assert.equal(owner.work_account.native_created_at, new Date(createdAtMs).toISOString());
+  assert.equal(owner.work_account.observed_bytes, fs.statSync(nativeRollout).size);
+  assert.equal(owner.accountId, undefined);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), {
+    nonce, session_id: nativeId, evidence: "codex_rollout_fd", model, account: "alpha", effort: "xhigh",
+    cwd: fs.realpathSync(process.cwd()), work: "ST-19", actor: "M-9", pod: "system", seat: "engineer",
+    owner_binding: JSON.parse(env.POD_WORK_OWNER_BINDING),
+  });
+  await assert.rejects(() => runCodexWork({ positional, opts, env }, { prepare: assert.fail }), /unused/);
+});
+
+test("Work accounting preserves later transitions and cannot interrupt a confirmed launch", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-accounting-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, ".aimgr", "session-scopes", "codex");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const createdAtMs = Date.parse("2026-12-13T05:31:00.000Z");
+  const transition = '{"at":"2026-12-13T05:32:00.000Z","work_thing":"W-100","source":"pd_take","kind":"take"}\n';
+  for (const [index, mode] of ["existing", "symlink", "missing-time"].entries()) {
+    const sessionId = "568b5100-2252-4d5f-b7c7-fc676dfd03a" + index;
+    const receipt = path.join(root, sessionId + ".json");
+    const scope = path.join(dir, sessionId + ".jsonl");
+    const untouched = path.join(root, "sentinel");
+    if (mode === "existing") fs.writeFileSync(scope, transition);
+    if (mode === "symlink") {
+      fs.writeFileSync(untouched, "unchanged");
+      fs.symlinkSync(untouched, scope);
+    }
+    await runCodexWork({
+      positional: ["codex", "__work-run", "alpha", receipt, "model", "high"],
+      opts: {}, homeDir: root, setExitCode: assert.fail,
+      env: { PD_FOR: "W-9", PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "job-lead",
+        PD_OWNER_MEMBER: "M-9", PD_LAUNCH_KIND: "pod_seat", PD_PROCESS: "PV-99",
+        ...reservationEnv(receipt, { work: "W-9", actor: "M-9", label: "alpha", model: "model", effort: "high" }) },
+      runCodexInteractiveImpl: async ({ cwd, onNativeSession }) => {
+        assert.equal(onNativeSession({ sessionId, cwd: "/another", createdAtMs }), false);
+        assert.equal(onNativeSession({ sessionId, cwd, createdAtMs: mode === "missing-time" ? undefined : createdAtMs }), true);
+        return { code: 0 };
+      },
+    }, { prepare: async (_, label) => ({ label, accountId: "opaque-account" }) });
+    assert.equal(JSON.parse(fs.readFileSync(receipt)).session_id, sessionId);
+    if (mode === "existing") {
+      const lines = fs.readFileSync(scope, "utf8");
+      assert.ok(lines.startsWith(transition));
+      assert.deepEqual(JSON.parse(lines.slice(transition.length)), { at: new Date(createdAtMs).toISOString(),
+        work_thing: "W-9", process_or_timer: null, source: "pod_launch", kind: "launch_receipt" });
+    }
+    if (mode === "symlink") assert.equal(fs.readFileSync(untouched, "utf8"), "unchanged");
+    if (mode === "missing-time") assert.equal(fs.existsSync(scope), false);
+  }
+});
+
+test("the managed CLI never falls back to a usable paid label or another healthy subscription", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-pool-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeAimgrConfig({ homeDir: root, config: { redis: { url: "redis://127.0.0.1:1" } } });
+  const store = { client: new FakeRedisClient(), keys: buildRedisKeys("work-fixture:"), keyPrefix: "work-fixture:" };
+  const account = "reserved";
+  const accountId = "synthetic_reserved";
+  const otherAccountId = "synthetic_alternate";
+  const file = path.join(root, "1cc7c73f-a89d-4ca3-9065-cbf26c21c335.json");
+  const argv = ["codex", "__work-run", account, file, "gpt-6.3", "low", "--home", root];
+  const read = [];
+  let launchCount = 0;
+  let shortUsage = 4;
+  const deps = {
+    connectRedisStoreImpl: async () => store,
+    readCodexEnvironmentImpl: readCodexTestEnvironment,
+    env: { HOME: root, PD_FOR: "ST-10", PD_OWNER_MEMBER: "M-3", PD_OWNER_POD: "POD-3",
+      PD_OWNER_SEAT: "fixture", PD_LAUNCH_KIND: "pod_seat", OPENAI_API_KEY: "sdk-fixture",
+      ...reservationEnv(file, { work: "ST-10", actor: "M-3", label: account, model: "gpt-6.3", effort: "low" }) },
+    fetchJsonWithTimeoutImpl: async (_, { headers }) => {
+      read.push(headers["ChatGPT-Account-Id"]);
+      return { ok: true, json: async () => ({
+        plan_type: "pro", credits: { has_credits: false, unlimited: false },
+        rate_limit: { allowed: true, limit_reached: false,
+          primary_window: { limit_window_seconds: 18_000, used_percent: shortUsage },
+          secondary_window: { limit_window_seconds: 604_800, used_percent: 3 } },
+      }) };
+    },
+    runCodexInteractiveImpl: async ({ args, env, prepared }) => {
+      launchCount++;
+      assert.equal(prepared.accountId, accountId);
+      assert.equal(env.OPENAI_API_KEY, undefined);
+      assert.ok(args.includes('model_reasoning_effort="low"'));
+      return { code: 0 };
+    },
+  };
+  function installGrant(id) {
+    const expiresAtMs = Date.now() + 60_000;
+    const token = makeFakeJwt({ exp: Math.floor(expiresAtMs / 1000),
+      "https://api.openai.com/auth": { chatgpt_account_id: id, chatgpt_plan_type: "pro" } });
+    localCodexFixture(root, id, { accountId: id, access: token, idToken: token, refresh: "fixture",
+      expiresAt: new Date(expiresAtMs).toISOString() });
+  }
+  await createApiCredential(store, { provider: OPENAI_API_PROVIDER, label: account,
+    apiKey: "sk-proj-paid-only-fixture", budget: { dollars: 10, scopeType: "project",
+      scopeId: "proj_fixture", startDate: new Date().toISOString().slice(0, 10) } });
+  await ensureCodexAccountMetadata(store, { label: "alternate", accountId: otherAccountId });
+  installGrant(otherAccountId);
+  await assert.rejects(() => runCli(argv, deps), /No explicit subscription account/);
+  await ensureCodexAccountMetadata(store, { label: account, accountId });
+  await assert.rejects(() => runCli(argv, deps), /no healthy local OAuth grant/);
+  assert.deepEqual(read, []);
+  installGrant(accountId);
+  shortUsage = 100;
+  await assert.rejects(() => runCli(argv, deps), /subscription allowance/);
+  assert.equal(launchCount, 0);
+  shortUsage = 4;
+  await runCli(argv, deps);
+  assert.equal(launchCount, 1);
+  assert.deepEqual(read, [accountId, accountId]);
+});
+
+test("Work respects the member identity and availability in the same AIM pool snapshot", () => {
+  const member = { label: "member", accountId: "workspace", memberBinding: "f".repeat(64) };
+  const other = { ...member, label: "someone-else", memberBinding: "e".repeat(64) };
+  assert.deepEqual(workSubscription([other, member], member.label),
+    { accountId: "workspace", memberBinding: member.memberBinding });
+  const personal = { label: "personal", accountId: "single" };
+  assert.deepEqual(workSubscription([personal], "personal"), { accountId: "single", memberBinding: undefined });
+  for (const rows of [[], [other], [member, member], [{ ...member, unbound: true }],
+    [{ ...member, policy: { pool: { enabled: false } } }]]) {
+    assert.throws(() => workSubscription(rows, "member"), /explicit subscription/);
+  }
+});
+
+test("two host preparations for one Work launch reach one native spawn", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-claim-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeAimgrConfig({ homeDir: root, config: { redis: { url: "redis://127.0.0.1:1" } } });
+  const now = Date.now();
+  const expiry = now + 60_000;
+  const server = new FakeRedisClient({ nowMs: now });
+  const keys = buildRedisKeys("work-fixture:");
+  const launch = "job:fixture:32:PL-19:1:1:1";
+  const children = [];
+  const exits = [];
+
+  async function start(host, { launchKey = launch, preparationFailure, redisFailure } = {}) {
+    const home = fs.mkdtempSync(path.join(root, host + "-"));
+    const receipt = path.join(home, randomUUID() + ".json");
+    const env = { PD_FOR: "W-19", PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "engineer",
+      PD_OWNER_MEMBER: "M-9", PD_LAUNCH_KIND: "pod_seat",
+      ...reservationEnv(receipt, { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high",
+        host, launch_key: launchKey, until_ms: expiry }) };
+    return runCodexWork({
+      positional: ["codex", "__work-run", "alpha", receipt, "gpt-6.3", "high"],
+      opts: {}, env, homeDir: root, setExitCode: code => exits.push(code),
+      connectRedisStoreImpl: async () => {
+        if (redisFailure) throw new Error("Redis unavailable");
+        // Each host connects separately to the same fixture Redis server.
+        return { client: { eval: (...args) => server.eval(...args) }, keys };
+      },
+      runCodexInteractiveImpl: options => runCodexInteractive({
+        ...options, ownerFlushIntervalMs: 0,
+        prepareInvocation: async () => {
+          if (preparationFailure) throw new Error("Local workspace is unavailable");
+          return { command: "never-executed", args: [], entries: [],
+            cwd: options.cwd, closeEnvironment() {}, close() {} };
+        },
+        spawnImpl() {
+          children.push(host);
+          const process = new EventEmitter();
+          queueMicrotask(() => process.emit("close", 1));
+          return process;
+        },
+      }),
+    }, { prepare: async (_, label) => ({ label, accountId: "opaque-account" }) });
+  }
+
+  await assert.rejects(start("a", { preparationFailure: true }), /Local workspace/);
+  await assert.rejects(start("b", { redisFailure: true }), /Redis unavailable/);
+  assert.deepEqual(children, []);
+  assert.equal(server.values.size, 0);
+
+  const results = await Promise.allSettled([start("a"), start("b")]);
+  assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+  assert.match(results.find(result => result.status === "rejected").reason.message, /already has an AI Manager claim/);
+  assert.equal(children.length, 1);
+  assert.deepEqual(exits, [1]);
+
+  // The only process returned without a confirmed session. Its same launch
+  // remains consumed, while a new assignment revision has its own claim.
+  await assert.rejects(start("b"), /already has an AI Manager claim/);
+  await start("b", { launchKey: "job:fixture:32:PL-19:1:1:3" });
+  assert.equal(children.length, 2);
+  server.advanceTime(expiry - now);
+  await assert.rejects(start("a"), /reservation expired/);
+  assert.equal(children.length, 2);
+});
+
+test("the managed Work entry requires a current owner reservation and task revision", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-revision-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const receipt = path.join(root, randomUUID() + ".json");
+  const seat = { PD_FOR: "W-19", PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "engineer",
+    PD_OWNER_MEMBER: "M-9", PD_LAUNCH_KIND: "pod_seat" };
+  const context = { positional: ["codex", "__work-run", "alpha", receipt, "gpt-6.3", "high"],
+    opts: {}, homeDir: root, env: seat, runCodexInteractiveImpl: assert.fail };
+  const options = { prepare: assert.fail };
+  await assert.rejects(runCodexWork(context, options), /active model approval and Work reservation/);
+  const reserved = reservationEnv(receipt, { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high" });
+  const binding = JSON.parse(reserved.POD_WORK_OWNER_BINDING);
+  await assert.rejects(runCodexWork({ ...context, env: { ...seat, ...reserved,
+    POD_WORK_OWNER_BINDING: JSON.stringify({ ...binding, revision: binding.revision + 1 }) } }, options), /task revision/);
+});
+
+test("only a proved unsubmitted native start releases its owned Work claim", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-release-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = claimFixture(root);
+  const until = Date.now() + 60_000;
+  const contextFor = (launchKey, disposition) => {
+    const receipt = path.join(root, randomUUID() + ".json");
+    return {
+      positional: ["codex", "__work-run", "alpha", receipt, "gpt-6.3", "high"], opts: {}, homeDir: root,
+      env: { PD_FOR: "W-19", PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "engineer",
+        PD_OWNER_MEMBER: "M-9", PD_LAUNCH_KIND: "pod_seat",
+        ...reservationEnv(receipt, { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high",
+          launch_key: launchKey, until_ms: until }) },
+      connectRedisStoreImpl: async () => store,
+      setExitCode: assert.fail,
+      runCodexInteractiveImpl: options => runCodexInteractive({
+        ...options, ownerFlushIntervalMs: 0,
+        prepareInvocation: async () => ({ command: "never-executed", args: [], entries: [],
+          cwd: options.cwd, closeEnvironment() {}, close() {} }),
+        spawnImpl() {
+          if (disposition === "unknown") throw new Error("Native submission status is unknown");
+          const child = new EventEmitter();
+          if (disposition !== "unsubmitted") child.pid = 299;
+          queueMicrotask(() => {
+            if (disposition === "submitted") child.emit("spawn");
+            child.emit("error", new Error(disposition));
+            child.emit("close", 1);
+          });
+          return child;
+        },
+      }),
+    };
+  };
+  const options = { prepare: async (_, label) => ({ label, accountId: "opaque-account" }) };
+  await assert.rejects(runCodexWork(contextFor("first", "unsubmitted"), options), /unsubmitted/);
+  assert.equal(store.client.values.size, 0);
+  await assert.rejects(runCodexWork(contextFor("first", "submitted"), options), /submitted/);
+  await assert.rejects(runCodexWork(contextFor("first", "unsubmitted"), options), /already has an AI Manager claim/);
+  await assert.rejects(runCodexWork(contextFor("second", "unknown"), options), /submission status is unknown/);
+  await assert.rejects(runCodexWork(contextFor("second", "unsubmitted"), options), /already has an AI Manager claim/);
+
+  const binding = { company: "fixture", launch_key: "replacement", until_ms: until };
+  const old = await claimWorkLaunch(store, binding);
+  store.client.advanceTime(until - store.client.nowMs);
+  const current = await claimWorkLaunch(store, { ...binding, until_ms: until + 60_000 });
+  assert.equal(await releaseUnsubmittedWorkLaunch(store, old), false);
+  assert.equal(await releaseUnsubmittedWorkLaunch(store, current), true);
+});
+
+test("Work expiry after Redis admission stops native spawn and releases the unused claim", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-expiry-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const store = claimFixture(root, now);
+  const until = now + 60_000;
+  const receipt = path.join(root, randomUUID() + ".json");
+  await assert.rejects(runCodexWork({
+    positional: ["codex", "__work-run", "alpha", receipt, "gpt-6.3", "high"], opts: {}, homeDir: root,
+    env: { PD_FOR: "W-19", PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "engineer",
+      PD_OWNER_MEMBER: "M-9", PD_LAUNCH_KIND: "pod_seat",
+      ...reservationEnv(receipt, { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high",
+        until_ms: until }) },
+    connectRedisStoreImpl: async () => store,
+    setExitCode: assert.fail,
+    runCodexInteractiveImpl: options => runCodexInteractive({
+      ...options,
+      async beforeNativeSpawn() {
+        await options.beforeNativeSpawn();
+        assert.equal(store.client.values.size, 1);
+        now = until;
+      },
+      prepareInvocation: async () => ({ command: "never-executed", args: [], entries: [],
+        cwd: options.cwd, closeEnvironment() {}, close() {} }),
+      spawnImpl: assert.fail,
+    }),
+  }, { prepare: async (_, label) => ({ label, accountId: "opaque-account" }) }), /expired before native launch/);
+  assert.equal(store.client.values.size, 0);
+});
+
+test("host rechecks the owner after account preparation and stops a revoked Work start", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-owner-recheck-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = claimFixture(root);
+  const grant = "fixture-host-grant-0".repeat(2);
+  const grantFile = path.join(root, "host-grant");
+  fs.writeFileSync(grantFile, grant, { mode: 0o600 });
+  const receipt = path.join(root, randomUUID() + ".json");
+  const env = {
+    PD_FOR: "W-19", PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "engineer",
+    PD_OWNER_MEMBER: "M-9", PD_LAUNCH_KIND: "pod_seat",
+    ...reservationEnv(receipt, { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high" }),
+    POD_WORK_HOST_START_CHECK: JSON.stringify({ origin: "https://fixture.invalid", grant_file: grantFile, duty: "maker" }),
+  };
+  let prepared = false, calls = 0;
+  await assert.rejects(runCodexWork({
+    positional: ["codex", "__work-run", "alpha", receipt, "gpt-6.3", "high"], opts: {}, homeDir: root, env,
+    connectRedisStoreImpl: async () => store,
+    setExitCode: assert.fail,
+    fetchWorkAuthorityImpl: async (url, request) => {
+      calls++;
+      assert.equal(prepared, true);
+      assert.equal(store.client.values.size, 1);
+      assert.equal(url.href, "https://fixture.invalid/api/fleet/delivery/v2/jobs/start-current");
+      assert.equal(request.headers.Authorization, "Bearer " + grant);
+      const binding = JSON.parse(env.POD_WORK_OWNER_BINDING);
+      assert.deepEqual(JSON.parse(request.body), { company: "fixture", binding: { launch_key: binding.launch_key,
+        account: "alpha", revision: binding.revision, effect: binding.effect, snapshot_id: binding.snapshot_id,
+        until_ms: binding.until_ms, actor: "M-9", work: "W-19", duty: "maker" } });
+      return { ok: true, json: async () => ({ allowed: false, company: "fixture", host: "local" }) };
+    },
+    runCodexInteractiveImpl: options => runCodexInteractive({
+      ...options,
+      prepareInvocation: async ({ env, cwd }) => {
+        assert.equal(env.POD_WORK_HOST_START_CHECK, undefined);
+        return { command: "never-executed", args: [], entries: [], cwd, closeEnvironment() {}, close() {} };
+      },
+      spawnImpl: assert.fail,
+    }),
+  }, { prepare: async (_, label) => {
+    prepared = true;
+    return { label, accountId: "opaque-account" };
+  } }), /did not confirm this reservation is current/);
+  assert.equal(calls, 1);
+  assert.equal(store.client.values.size, 0);
+});
+
+test("native helpers inherit only the confirmed Work assignment on the held Codex process", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-helpers-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  for (const registered of [true, false]) {
+    const home = path.join(root, registered ? "registered" : "ordinary");
+    fs.mkdirSync(home, { mode: 0o700 });
+    const store = claimFixture(home);
+    const receipt = path.join(home, randomUUID() + ".json");
+    const env = { PD_FOR: "W-19", PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "engineer",
+      PD_OWNER_MEMBER: "M-9", PD_LAUNCH_KIND: "pod_seat", PD_PARENT_SESSION_ID: randomUUID(),
+      ...reservationEnv(receipt, { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high" }) };
+    const grant = "fixture-host-grant".repeat(2);
+    if (registered) {
+      const grantFile = path.join(home, "host-grant");
+      fs.writeFileSync(grantFile, grant, { mode: 0o600 });
+      env.POD_WORK_HOST_START_CHECK = JSON.stringify({ origin: "https://fixture.invalid", grant_file: grantFile, duty: "maker" });
+    }
+    const binding = JSON.parse(env.POD_WORK_OWNER_BINDING);
+    const nativeIds = Array.from({ length: 7 }, () => randomUUID());
+    const [rootId, helperId, nestedId, otherId, staleId, reusedId, unknownParent] = nativeIds;
+    const nativeRollout = path.join(home, "root.jsonl");
+    fs.writeFileSync(nativeRollout, "header\n");
+    const readOwner = id => {
+      const file = path.join(home, ".aimgr", "session-owners", "codex", "verified", id + ".json");
+      if (!fs.existsSync(file)) return null;
+      assert.equal(fs.statSync(file).mode & 0o077, 0);
+      return JSON.parse(fs.readFileSync(file));
+    };
+    let born, child, scans = 0, authorizations = 0, timeout;
+    try {
+      await runCodexWork({
+        positional: ["codex", "__work-run", "alpha", receipt, "gpt-6.3", "high"],
+        opts: {}, homeDir: home, env, setExitCode: assert.fail, connectRedisStoreImpl: async () => store,
+        fetchWorkAuthorityImpl: async (url, request) => {
+          authorizations++;
+          assert.equal(url.origin, "https://fixture.invalid");
+          assert.equal(request.headers.Authorization, `Bearer ${grant}`);
+          assert.equal(JSON.parse(request.body).binding.launch_key, binding.launch_key);
+          return { ok: true, json: async () => ({ allowed: true, company: binding.company, host: binding.host }) };
+        },
+        runCodexInteractiveImpl: options => runCodexInteractive({
+          ...options, ownerFlushIntervalMs: 5,
+          prepareInvocation: async ({ cwd, env: nativeEnv }) => {
+            assert.equal(nativeEnv.PD_PARENT_SESSION_ID, undefined);
+            assert.equal(nativeEnv.POD_WORK_HOST_START_CHECK, undefined);
+            return { command: "never-executed", args: [], entries: [], cwd, closeEnvironment() {}, close() {} };
+          },
+          spawnImpl() {
+            child = new EventEmitter();
+            child.pid = 728;
+            timeout = setTimeout(() => child.emit("error", new Error("Timed out waiting for two descriptor scans")), 1_000);
+            return child;
+          },
+          discoverProcessSessions(pid) {
+            assert.equal(pid, child.pid);
+            born ??= Date.now();
+            const thread = (sessionId, parentThreadId, fileId, createdAtMs = born) => ({
+              sessionId, parentThreadId, createdAtMs, cwd: options.cwd,
+              nativeFile: { path: nativeRollout, fileId, bytes: 7 },
+              rolloutStem: "rollout-2026-12-13T00-00-00-" + sessionId,
+            });
+            if (++scans === 1) return { pending: true, sessions: [
+              thread(nestedId, helperId, "8:82"), thread(helperId, rootId, "8:81"),
+              thread(otherId, unknownParent, "8:83"), thread(staleId, rootId, "8:84", born - 60_000),
+              thread(rootId, null, "8:80"),
+            ] };
+            queueMicrotask(() => child.emit("close", 0));
+            return { pending: false, sessions: [thread(rootId, null, "8:90"), thread(reusedId, rootId, "8:91")] };
+          },
+        }),
+      }, { prepare: async (_, label) => ({ label, accountId: "opaque-account" }) });
+    } finally { clearTimeout(timeout); }
+    assert.equal(authorizations, registered ? 1 : 0);
+    assert.equal(scans, 2);
+    const owner = readOwner(rootId);
+    const assignment = { company: binding.company, host: binding.host, work: "W-19", actor: "M-9", duty: "maker",
+      launch_key: binding.launch_key, revision: binding.revision, effect: binding.effect, snapshot_id: binding.snapshot_id,
+      root_session_id: rootId, process_launch_id: owner.work_account.launch_id, root_file_id: "8:80" };
+    for (const [id, parent, fileId] of [[helperId, rootId, "8:81"], [nestedId, helperId, "8:82"]]) {
+      const helper = readOwner(id);
+      assert.equal(helper.parent_session_id, parent);
+      assert.equal(helper.launch_kind, "subagent");
+      assert.equal(helper.work_thing, registered ? "W-19" : undefined);
+      assert.deepEqual(helper.work_assignment, registered ? { ...assignment, file_id: fileId } : undefined);
+      assert.equal(JSON.stringify(helper).includes(grant), false);
+    }
+    if (registered) {
+      assert.equal(readOwner(otherId), null);
+      assert.equal(readOwner(reusedId), null);
+    }
+    assert.equal(readOwner(staleId), null);
+  }
+});

@@ -43,6 +43,7 @@ import {
 } from "../../targets/codex-thread-copy.js";
 import { findRolloutPathById, isCodexSessionId, listSpawnedSubagentIds, readMostRecentThreadIdForCwd } from "../../targets/codex-rollout.js";
 import { admitBudgetLaunch } from "../budget-admission.js";
+import { runCodexWork } from "./codex-work.js";
 
 function explicitCodexLabel(positional) {
   const subcmd = String(positional[1] ?? "").trim().toLowerCase();
@@ -570,6 +571,7 @@ async function handleRedisCodexResumeFresh(context) {
     env: freshLaunchEnv,
     prepared: activation.activated.prepared,
     args,
+    resumeFreshThreadId: plan.newId,
   }));
   if (archiveSource) {
     // Shared history and the selected account do not establish who owns this
@@ -673,6 +675,7 @@ export async function handleCodex(context) {
   if (subcmd === "login") return handleCodexLocalLogin(context);
   if (subcmd === "logout") return handleCodexLocalLogout(context);
   assertCodexMaintenanceClear();
+  if (subcmd === "__work-run") return runCodexWork(context);
   if (subcmd === "watch") {
     await handleRedisCodexWatch(context);
     return;

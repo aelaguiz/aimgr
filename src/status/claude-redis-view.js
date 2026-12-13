@@ -139,12 +139,17 @@ function normalizeBillingEvidence(record, nowMs) {
     : { evidenceGrade: null, evidenceAsOf: null };
 }
 
+function numericWindowValue(value) {
+  return typeof value === "number" || (typeof value === "string" && value.trim()) ? Number(value) : NaN;
+}
+
 function normalizeUsageWindow(value) {
   if (!isObject(value)) return null;
   const label = typeof value.label === "string" ? value.label.trim() : "";
-  const usedPercent = Number(value.usedPercent);
+  const usedPercent = numericWindowValue(value.usedPercent);
   if (!WINDOW_LABEL_PATTERN.test(label) || !Number.isFinite(usedPercent)) return null;
-  const resetAt = Number(value.resetAt);
+  const resetAt = numericWindowValue(value.resetAt);
+  const observedAtMs = normalizeTimestamp(value.observedAtMs, Number.MAX_SAFE_INTEGER);
   const kind = typeof value.kind === "string" && WINDOW_KINDS.has(value.kind.trim())
     ? value.kind.trim()
     : null;
@@ -155,6 +160,7 @@ function normalizeUsageWindow(value) {
     label,
     usedPercent: Math.max(0, Math.min(100, usedPercent)),
     ...(Number.isFinite(resetAt) ? { resetAt } : {}),
+    ...(observedAtMs === null ? {} : { observedAtMs }),
     ...(kind ? { kind } : {}),
     ...(severity ? { severity } : {}),
     ...(typeof value.active === "boolean" ? { active: value.active } : {}),
@@ -239,6 +245,10 @@ function normalizeCachedEntry(label, value, nowMs) {
   const usageObservedAtMs = normalizeTimestamp(value.usageObservedAtMs, nowMs);
   const usage = usageObservedAtMs === null ? emptyUsage() : normalizeUsage(value.usage);
   Object.assign(usage, recentClaudeUsageMoney(value.usage, nowMs));
+  const opus = findWindow(usage, ["Opus"]);
+  if (opus && opus.observedAtMs === undefined && value.origin !== "session") {
+    opus.observedAtMs = usageObservedAtMs;
+  }
   const rawAuthState = typeof value.authState === "string" ? value.authState.trim() : "";
   const authState = CACHEABLE_AUTH_STATES.has(rawAuthState)
     ? rawAuthState
@@ -671,6 +681,8 @@ function classifyUsageFailure(snapshot) {
 function buildLiveAccount(facts, snapshot, cachedEntry, nowMs, { forAccountSwitch = false } = {}) {
   const normalizedSnapshot = normalizeUsage({ ...snapshot, extraUsageObservedAtMs: nowMs });
   if (snapshot?.ok === true) {
+    const opus = findWindow(normalizedSnapshot, ["Opus"]);
+    if (opus) opus.observedAtMs = nowMs;
     // The recovery picker checks each window against the requested model and
     // the clock. Keep the reset timestamp so it can distinguish an elapsed
     // applicable window from one that never applied to this switch.
@@ -1566,6 +1578,14 @@ export function buildClaudeStatusAccountTable(result) {
   const countsByStatus = new Map();
   const accountRows = describedAccounts.map(({ account, operator }, index) => {
     countsByStatus.set(operator.status, (countsByStatus.get(operator.status) ?? 0) + 1);
+    const opus = findWindow(account.usage, ["Opus"]);
+    // Both local and fleet account rows carry the selected observation's window.
+    // A cached zero projected after a reset is not a new provider reading.
+    const opusObservedAtMs = normalizeTimestamp(
+      opus?.observedAtMs ?? (account.source === "live" ? account.usageObservedAtMs : null), nowMs,
+    );
+    const activeOpus = Number.isFinite(opus?.usedPercent) && opus.active !== false
+      && !(opus.resetAt <= nowMs) && opusObservedAtMs !== null ? opus : null;
     return {
       ...buildPoolAccountRow(columns.entries[index], {
         label: account.label,
@@ -1573,6 +1593,10 @@ export function buildClaudeStatusAccountTable(result) {
         plan: formatClaudePlan(account),
         freeAtMs: operator.freeAtMs,
       }),
+      opusUsedPercent: Number.isFinite(activeOpus?.usedPercent) ? activeOpus.usedPercent : null,
+      opusResetAt: Number.isFinite(activeOpus?.resetAt) ? activeOpus.resetAt : null,
+      opusObservedAtMs: activeOpus ? opusObservedAtMs : null,
+      opusBlocked: activeOpus ? ["exceeded", "blocked"].includes(activeOpus.severity) : null,
       usage: projectClaudeUsageMoney(account.usage),
       money: resolveAccountMoney({ provider: ANTHROPIC_PROVIDER }, { ...account.usage, status: account.authState }),
       ...(account.countsTowardPool === false ? { countsTowardPool: false } : {}),
