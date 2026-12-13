@@ -934,3 +934,71 @@ test("native fork receipt covers reordered and repeated zeroed copies only withi
   }
   assert.equal(fs.existsSync(missingStageLink), false);
 });
+
+test("a log moved to the archive drive lists, resolves and forks through its link; other links stay refused", () => {
+  const home = mkTempHome();
+  const threadId = THREAD_IDS[1];
+  const sourcePath = writeManagedSession({
+    home,
+    account: "pro12",
+    threadId,
+    cwd: path.join(home, "workspace", "website"),
+    timestamp: new Date(NOW_MS).toISOString(),
+    events: [{ type: "custom-title", customTitle: "Archived session", timestamp: new Date(NOW_MS).toISOString() }],
+  });
+  const companion = path.join(path.dirname(sourcePath), threadId, "subagents");
+  fs.mkdirSync(companion, { recursive: true });
+  const subagentPath = path.join(companion, "agent-1.jsonl");
+  fs.writeFileSync(subagentPath, `${JSON.stringify({ sessionId: threadId, note: "subagent" })}\n`, "utf8");
+  // As the nightly move leaves them: each file at <drive>/aimgr-claude-logs/<path under claude-homes>, linked back.
+  const homesRoot = path.join(home, ".aimgr", "claude-homes");
+  const drive = path.join(home, "Volumes", "T7", "aimgr-claude-logs");
+  const archive = (file) => {
+    const target = path.join(drive, path.relative(homesRoot, file));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.renameSync(file, target);
+    fs.symlinkSync(target, file);
+  };
+  archive(sourcePath);
+  archive(subagentPath);
+
+  const session = resolveManagedClaudeSession({ homeDir: home, selector: threadId });
+  assert.equal(session.threadId, threadId);
+  assert.equal(session.account, "pro12");
+  const targetConfigDir = path.join(homesRoot, "pro13", ".claude");
+  const staged = stageManagedClaudeSessionFork({ session, targetConfigDir });
+  assert.equal(fs.lstatSync(staged.targetTranscriptPath).isFile(), true);
+  assert.equal(fs.readFileSync(staged.targetTranscriptPath, "utf8").includes("Archived session"), true);
+  const copiedSubagent = path.join(staged.targetCompanionPath, "subagents", "agent-1.jsonl");
+  assert.equal(fs.lstatSync(copiedSubagent).isFile(), true);
+  assert.equal(fs.readFileSync(copiedSubagent, "utf8").includes("subagent"), true);
+  assert.equal(fs.readFileSync(copiedSubagent, "utf8").includes(threadId), false);
+  staged.cleanup();
+  assert.equal(fs.lstatSync(sourcePath).isSymbolicLink(), true, "the archived link is left as it was");
+
+  // A companion link to anything but its own mirrored path is refused.
+  const secret = path.join(home, "secret.txt");
+  fs.writeFileSync(secret, "not a log\n", "utf8");
+  fs.symlinkSync(secret, path.join(companion, "agent-2.txt"));
+  assert.throws(
+    () => stageManagedClaudeSessionFork({ session, targetConfigDir }),
+    /companion contains a symbolic link/,
+  );
+  fs.unlinkSync(path.join(companion, "agent-2.txt"));
+  // So is a link to another archived log's path.
+  const otherTarget = path.join(drive, "pro12", ".claude", "projects", "project", "other.jsonl");
+  fs.writeFileSync(otherTarget, "{}\n", "utf8");
+  fs.symlinkSync(otherTarget, path.join(companion, "agent-3.jsonl"));
+  assert.throws(
+    () => stageManagedClaudeSessionFork({ session, targetConfigDir }),
+    /companion contains a symbolic link/,
+  );
+  // And a transcript linked anywhere else is not listed at all.
+  const strayId = THREAD_IDS[2];
+  const strayPath = path.join(path.dirname(sourcePath), `${strayId}.jsonl`);
+  const strayTarget = path.join(home, "elsewhere", `${strayId}.jsonl`);
+  fs.mkdirSync(path.dirname(strayTarget), { recursive: true });
+  fs.writeFileSync(strayTarget, `${JSON.stringify({ type: "user", sessionId: strayId, cwd: home })}\n`, "utf8");
+  fs.symlinkSync(strayTarget, strayPath);
+  assert.deepEqual(findManagedClaudeSessionFiles({ homeDir: home, threadId: strayId }), []);
+});

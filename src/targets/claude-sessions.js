@@ -134,6 +134,33 @@ function compareSessions(left, right) {
     || left.threadId.localeCompare(right.threadId);
 }
 
+// A machine short of disk may move finished Claude logs to another drive, leaving each at its old path as a link
+// to the same relative path under <drive>/aimgr-claude-logs (devcluster config's nightly logs-to-drive). Such a
+// link is that log itself, so listing, resuming and forking read through it. Any other
+// link (one into another account's home, a credential, a different log) is still refused.
+const ARCHIVED_CLAUDE_LOGS_DIR = "aimgr-claude-logs";
+
+function isArchivedClaudeLog(filePath) {
+  const parts = path.resolve(filePath).split(path.sep);
+  const homesIndex = parts.lastIndexOf("claude-homes");
+  if (homesIndex < 0 || homesIndex === parts.length - 1) return false;
+  const relative = parts.slice(homesIndex + 1).join(path.sep);
+  try {
+    if (!fs.lstatSync(filePath).isSymbolicLink()) return false;
+    const target = fs.realpathSync(filePath);
+    return fs.lstatSync(target).isFile()
+      && target.endsWith(`${path.sep}${ARCHIVED_CLAUDE_LOGS_DIR}${path.sep}${relative}`);
+  } catch {
+    return false;
+  }
+}
+
+// lstat, except that an archived log reads as the file it links to.
+function lstatClaudeLog(filePath) {
+  const stat = fs.lstatSync(filePath);
+  return stat.isSymbolicLink() && isArchivedClaudeLog(filePath) ? fs.statSync(filePath) : stat;
+}
+
 function discoverManagedClaudeSessionCandidates({ homeDir, threadId: requestedId, account: requestedAccount }) {
   const homesRoot = path.join(resolveAimgrStateDir({ homeDir }), "claude-homes");
   const candidates = [];
@@ -151,7 +178,9 @@ function discoverManagedClaudeSessionCandidates({ homeDir, threadId: requestedId
       if (!projectEntry.isDirectory() || projectEntry.isSymbolicLink()) continue;
       const projectDir = path.join(projectsRoot, projectEntry.name);
       for (const fileEntry of readDirectory(projectDir)) {
-        if (!fileEntry.isFile() || !fileEntry.name.endsWith(".jsonl")) continue;
+        if (!fileEntry.name.endsWith(".jsonl")) continue;
+        if (!fileEntry.isFile() && !(fileEntry.isSymbolicLink()
+          && isArchivedClaudeLog(path.join(projectDir, fileEntry.name)))) continue;
         const threadId = fileEntry.name.slice(0, -".jsonl".length);
         if (!SESSION_ID_PATTERN.test(threadId)) continue;
         if (requestedId !== undefined && threadId.toLowerCase() !== requestedId.toLowerCase()) continue;
@@ -310,7 +339,7 @@ function copyRekeyedClaudeCompanion(sourceDir, targetDir, mapping, receipts) {
       targetDir,
       replaceClaudeTranscriptIdentifiers(entry.name, mapping),
     );
-    const stat = fs.lstatSync(sourcePath);
+    const stat = lstatClaudeLog(sourcePath);
     if (stat.isSymbolicLink()) {
       throw new Error("Managed Claude session companion contains a symbolic link.");
     }
@@ -405,7 +434,7 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
 
   let sourceStat;
   try {
-    sourceStat = fs.lstatSync(sourcePath);
+    sourceStat = lstatClaudeLog(sourcePath);
   } catch {
     throw new Error("Could not read the managed Claude source transcript.");
   }
@@ -551,7 +580,7 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
       copyRekeyedClaudeCompanion(sourceCompanionPath, targetCompanionPath, rekeyed.mapping, publishStagedCopy);
     }
 
-    const sourceStatAfter = fs.lstatSync(sourcePath);
+    const sourceStatAfter = lstatClaudeLog(sourcePath);
     if (
       !sourceStatAfter.isFile()
       || sourceStatAfter.isSymbolicLink()
