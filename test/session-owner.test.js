@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
   extractCodexResumeId,
+  buildSessionStartHookCommand,
   mergeSessionStartHook,
   pruneOldSessionOwners,
   resolveParentSessionId,
@@ -133,6 +134,32 @@ test("mergeSessionStartHook is idempotent and snapshots detect Codex rollouts an
   const agyId = "abcdef12-3456-7890-abcd-ef1234567890";
   fs.mkdirSync(path.join(root, ".gemini", "antigravity-cli", "brain", agyId), { recursive: true });
   assert.deepEqual([...snapshotAgyConversationIds(root)], [agyId]);
+});
+
+test("mergeSessionStartHook replaces a session-owner command copied from another machine and keeps other hooks", () => {
+  const command = buildSessionStartHookCommand("claude");
+  const stale = `"/no/such/node" ${JSON.stringify(path.join("/elsewhere", "src", "session-owner.js"))} claude`;
+  const other = { type: "command", command: "python3 /tmp/identity.py claude-session-start", timeout: 20 };
+  const codex = { type: "command", command: `"/no/such/node" "/x/session-owner.js" codex` };
+  const merged = mergeSessionStartHook({
+    SessionStart: [
+      { hooks: [other] },
+      { matcher: "*", hooks: [{ type: "command", command: stale, timeout: 5 }] },
+      { matcher: "*", hooks: [codex, { type: "command", command: stale }] },
+    ],
+    Stop: [{ hooks: [other] }],
+  }, "claude");
+  const commands = merged.SessionStart.flatMap((entry) => entry.hooks.map((h) => h.command));
+  assert.deepEqual(commands, [other.command, codex.command, command]);
+  assert.equal(commands.filter((c) => c === stale).length, 0);
+  assert.deepEqual(merged.Stop, [{ hooks: [other] }]);
+
+  const again = mergeSessionStartHook(merged, "claude");
+  assert.deepEqual(again, merged);
+  const doubled = mergeSessionStartHook({
+    SessionStart: [{ hooks: [{ type: "command", command }] }, { hooks: [{ type: "command", command }] }],
+  }, "claude");
+  assert.equal(doubled.SessionStart.flatMap((entry) => entry.hooks).length, 1);
 });
 
 test("resolveParentSessionId falls back across Claude/Codex/AGY env vars and excludes self-match", () => {

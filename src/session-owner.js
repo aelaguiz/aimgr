@@ -167,18 +167,35 @@ export function buildSessionStartHookCommand(runtime, { scriptPath = THIS_FILE }
   return `${safeNode} ${safeScript} ${runtime}`;
 }
 
+// The settings this reads can come from another machine (a synced ~/.claude/settings.json), so an
+// existing session-owner entry may name a Node or script path that does not exist here. Any entry
+// for this runtime whose command is not this machine's exact command is replaced, and other hooks
+// in the same entry are kept.
 export function mergeSessionStartHook(existingHooks, runtime, { scriptPath = THIS_FILE } = {}) {
   const command = buildSessionStartHookCommand(runtime, { scriptPath });
   const hooks = existingHooks && typeof existingHooks === "object" && !Array.isArray(existingHooks)
     ? structuredClone(existingHooks)
     : {};
-  const list = Array.isArray(hooks.SessionStart) ? [...hooks.SessionStart] : [];
-  const already = list.some((entry) =>
-    Array.isArray(entry?.hooks) && entry.hooks.some((h) =>
-      typeof h?.command === "string" && h.command.includes("session-owner.js") && h.command.includes(runtime),
-    ),
-  );
-  if (!already) {
+  const isOwnerHook = (h) =>
+    typeof h?.command === "string" && h.command.includes("session-owner.js") && h.command.includes(runtime);
+  let current = false;
+  const list = [];
+  for (const entry of Array.isArray(hooks.SessionStart) ? hooks.SessionStart : []) {
+    if (!Array.isArray(entry?.hooks) || !entry.hooks.some(isOwnerHook)) {
+      list.push(entry);
+      continue;
+    }
+    const kept = entry.hooks.filter((h) => {
+      if (!isOwnerHook(h)) return true;
+      if (h.command === command && !current) {
+        current = true;
+        return true;
+      }
+      return false;
+    });
+    if (kept.length > 0) list.push({ ...entry, hooks: kept });
+  }
+  if (!current) {
     list.push({
       matcher: "*",
       hooks: [{ type: "command", command, timeout: 5 }],
