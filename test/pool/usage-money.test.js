@@ -11,6 +11,7 @@ import {
   isCodexCreditsPaying,
   isCodexPlanLimitReached,
   projectClaudeExtraUsage,
+  projectCodexUsageMoney,
   resolveAccountMoney,
 } from "../../src/pool/money.js";
 import {
@@ -19,6 +20,7 @@ import {
   fetchCodexUsageSnapshot,
   getCodexUsagePercents,
 } from "../../src/pool/usage.js";
+import { buildClusterPools } from "../../src/status/cluster-view.js";
 import { buildLabelCapacityInfo } from "../../src/pool/token-usage.js";
 import { mkTempHome } from "../helpers/files.js";
 
@@ -62,6 +64,42 @@ test("WHAM retains workspace credit fields without putting the balance in the pl
   assert.deepEqual(await wham({}), {
     provider: OPENAI_CODEX_PROVIDER, ok: true, plan: null, windows: [],
     credits: null, spendControl: null, limitReached: false, allowed: null, rateLimitReachedType: null,
+  });
+});
+
+test("WHAM credit-off confirmation survives the cluster reading without granting ambiguous readings", async () => {
+  const rateLimit = {
+    allowed: true,
+    limit_reached: false,
+    primary_window: { limit_window_seconds: 18_000, used_percent: 10 },
+    secondary_window: { limit_window_seconds: 604_800, used_percent: 20 },
+  };
+  const reportedOff = await wham({
+    plan_type: "promax", rate_limit: rateLimit, credits: { has_credits: false, unlimited: false },
+  });
+  const partial = await wham({
+    plan_type: "promax", rate_limit: rateLimit, credits: { has_credits: false, unlimited: "false" },
+  });
+  const legacy = { ...reportedOff };
+  delete legacy.creditsExplicitlyOff;
+  assert.equal(partial.credits.unlimited, null);
+
+  // The provider cache uses this projection before cluster status can read it.
+  const accounts = Object.entries({ reportedOff, partial, legacy }).map(([label, usage]) => ({
+    label,
+    provider: OPENAI_CODEX_PROVIDER,
+    plan: "promax",
+    operator: { status: "ready", eligible: true },
+    usage: { ...usage, ...projectCodexUsageMoney(usage) },
+  }));
+  const rows = buildClusterPools([{ name: "fixture", view: { accounts } }]).codex.accountRows;
+  assert.deepEqual(Object.fromEntries(rows.map(row => [row.label, {
+    explicit: row.usage.creditsExplicitlyOff, flags: [row.usage.credits.hasCredits, row.usage.credits.unlimited],
+    line: row.money.credits.line, state: row.money.state, countsTowardPool: row.countsTowardPool !== false,
+  }])), {
+    reportedOff: { explicit: true, flags: [false, false], line: "Credits off", state: "ready", countsTowardPool: true },
+    partial: { explicit: undefined, flags: [false, null], line: "unknown credits", state: "ready", countsTowardPool: true },
+    legacy: { explicit: undefined, flags: [false, false], line: "unknown credits", state: "ready", countsTowardPool: true },
   });
 });
 

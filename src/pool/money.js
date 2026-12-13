@@ -20,6 +20,13 @@ export function findCodexSessionWindow(windows) {
   return findNamedWindow(windows, ["5h", "session"]);
 }
 
+// A zero passed through an older status reader may have come from an omitted field.
+export function projectCodexWindowUsage(window) {
+  const used = window?.usedPercent;
+  if (used === 0 && window.zeroUsageObserved === true) return { usedPercent: 0, zeroUsageObserved: true };
+  return { usedPercent: Number.isFinite(used) && used > 0 && used <= 100 ? used : null };
+}
+
 function reportedNumber(value) {
   if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
   const number = Number(value);
@@ -78,17 +85,23 @@ export function projectClaudeUsageMoney(usage) {
 // Use the same allowlist in the provider and diagnostic caches.
 export function projectCodexUsageMoney(usage) {
   const credits = isObject(usage?.credits) ? usage.credits : null;
+  const hasCredits = typeof credits?.hasCredits === "boolean" ? credits.hasCredits : null;
+  const unlimited = typeof credits?.unlimited === "boolean" ? credits.unlimited : null;
   const spendControl = isObject(usage?.spendControl) ? usage.spendControl : null;
   const balance = credits?.balanceVisible === false ? null : reportedNumber(credits?.balance);
   const type = typeof usage?.rateLimitReachedType === "string" ? usage.rateLimitReachedType.trim() : "";
   return {
     credits: credits ? {
-      hasCredits: credits.hasCredits === true,
-      unlimited: credits.unlimited === true,
+      hasCredits,
+      unlimited,
       overageLimitReached: credits.overageLimitReached === true,
       balance,
       balanceVisible: balance !== null,
     } : null,
+    // Older readings already collapsed missing flags to false. Only the
+    // provider reader can confirm that both switches were reported off.
+    ...(usage?.creditsExplicitlyOff === true && hasCredits === false && unlimited === false
+      ? { creditsExplicitlyOff: true } : {}),
     spendControl: spendControl ? {
       reached: spendControl.reached === true,
       individualLimit: reportedNumber(spendControl.individualLimit),
@@ -136,20 +149,20 @@ export function hasCodexUsageObservation(usage) {
     || isObject(usage?.credits) || isObject(usage?.spendControl);
 }
 
-function describeCodexCredits(credits, plan = "") {
+function describeCodexCredits(credits, plan, explicitlyOff) {
   const isWorkspace = WORKSPACE_PLANS.has(String(plan ?? "").trim().toLowerCase());
   const noun = isWorkspace ? "workspace credits" : "credits";
   const Noun = isWorkspace ? "Workspace credits" : "Credits";
   if (credits.overageLimitReached) return `${isWorkspace ? "Workspace credit" : "Credit"} limit reached`;
   if (credits.spendControlReached) return `${Noun} stopped at member limit`;
-  if (!credits.hasCredits && !credits.unlimited) return `${Noun} off`;
+  if (explicitlyOff) return `${Noun} off`;
   if (credits.balanceVisible) return `${CREDIT_UNITS.format(credits.balance)} ${noun}`;
   if (credits.unlimited) return `${Noun} unlimited`;
   return "unknown credits";
 }
 
 function resolveCodexMoney(usage, fallbackPlan = "") {
-  const { credits: reportedCredits, spendControl, rateLimitReachedType } = projectCodexUsageMoney(usage);
+  const { credits: reportedCredits, creditsExplicitlyOff, spendControl, rateLimitReachedType } = projectCodexUsageMoney(usage);
   const planLimitReached = isCodexPlanLimitReached(usage);
   const hasWindows = hasUsageWindows(usage);
   const spendStopped = isCodexCreditSpendStopped(usage);
@@ -165,7 +178,8 @@ function resolveCodexMoney(usage, fallbackPlan = "") {
     rateLimitReachedType,
   } : null;
   if (credits) {
-    credits.line = reportedCredits || spendStopped ? describeCodexCredits(credits, usage?.plan ?? fallbackPlan) : "Credits not reported";
+    credits.line = reportedCredits || spendStopped
+      ? describeCodexCredits(credits, usage?.plan ?? fallbackPlan, creditsExplicitlyOff) : "Credits not reported";
   }
 
   if (planLimitReached && usage?.ok === true && (credits?.hasCredits || credits?.unlimited) && !spendStopped) {

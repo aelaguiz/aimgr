@@ -60,7 +60,8 @@ function statusWindow(usage, selector) {
 }
 
 export function readStatusAccountUsedPercent(usage, selector) {
-  const usedPercent = Number(statusWindow(usage, selector)?.usedPercent);
+  const reading = statusWindow(usage, selector)?.usedPercent;
+  const usedPercent = reading == null ? Number.NaN : Number(reading);
   return Number.isFinite(usedPercent) ? usedPercent : null;
 }
 

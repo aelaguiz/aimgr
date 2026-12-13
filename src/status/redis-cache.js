@@ -4,7 +4,7 @@ import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js"
 import { isObject, normalizeLabel } from "../core/normalize.js";
 import { ensureDirectoryMode, writeJsonFileIfChanged } from "../io/json-store.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
-import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney } from "../pool/money.js";
+import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney, projectCodexWindowUsage } from "../pool/money.js";
 
 export const AIMGR_REDIS_CACHE_KIND = "aimgr.redis-cache.v2";
 export const AIMGR_REDIS_STATUS_CACHE_KIND = "aimgr.redis-status-fallback.v2";
@@ -69,13 +69,13 @@ function normalizeCachedUsage(provider, value) {
         const rawLabel = typeof windowLabel === "string" ? windowLabel.trim() : "";
         const label = normalizeUsageWindowLabel(provider, rawLabel);
         const usedPercent = Number(window.usedPercent);
-        if (!WINDOW_LABEL_PATTERN.test(label) || !Number.isFinite(usedPercent)) return null;
+        if (!WINDOW_LABEL_PATTERN.test(label) || (!codex && !Number.isFinite(usedPercent))) return null;
         const resetAt = normalizeCacheTimestamp(window.resetAt);
         const kind = normalizeCacheToken(window.kind);
         const severity = normalizeCacheToken(window.severity);
         return {
           label,
-          usedPercent: Math.max(0, Math.min(100, usedPercent)),
+          ...(codex ? projectCodexWindowUsage(window) : { usedPercent: Math.max(0, Math.min(100, usedPercent)) }),
           ...(resetAt !== null ? { resetAt } : {}),
           ...(kind ? { kind } : {}),
           ...(severity ? { severity } : {}),

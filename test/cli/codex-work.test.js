@@ -43,6 +43,30 @@ function claimFixture(root, nowMs) {
   return { client, keys: buildRedisKeys("work-fixture:") };
 }
 
+test("first maker pickup persists exact non-submission after failed account preparation", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-maker-first-pickup-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const nonce = randomUUID();
+  const file = path.join(root, nonce + ".json");
+  const selected = { work: "ST-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high" };
+  const reservation = reservationEnv(file, selected);
+  await assert.rejects(runCodexWork({
+    positional: ["codex", "__work-run", selected.label, file, selected.model, selected.effort],
+    opts: {}, homeDir: root, setExitCode: assert.fail,
+    env: { PD_FOR: selected.work, PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "maker",
+      PD_OWNER_MEMBER: selected.actor, PD_LAUNCH_KIND: "pod_seat", ...reservation,
+      POD_WORK_HOST_START_CHECK: JSON.stringify({ origin: "https://fixture.invalid",
+        grant_file: path.join(root, "grant"), duty: "maker" }) },
+    connectRedisStoreImpl: assert.fail, runCodexInteractiveImpl: assert.fail,
+  }, { prepare: async () => { throw new Error("The assigned subscription has no allowance."); } }), /no allowance/);
+  const failure = path.join(root, nonce + ".unsubmitted.json");
+  assert.equal(fs.statSync(failure).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(fs.readFileSync(failure)), {
+    nonce, owner_binding: JSON.parse(reservation.POD_WORK_OWNER_BINDING),
+  });
+  assert.equal(fs.existsSync(file), false);
+});
+
 test("managed work refuses a project instruction override before spawning Codex", async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-role-override-")));
   const previous = process.cwd();
@@ -509,7 +533,92 @@ test("host rechecks the owner after account preparation and stops a revoked Work
   assert.equal(store.client.values.size, 0);
 });
 
-test("native helpers inherit only the confirmed Work assignment on the held Codex process", async t => {
+test("maker expiry uses one authenticated start response and an acknowledged private deadline", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-owner-clock-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const grant = "fixture-host-clock".repeat(2);
+  const grantFile = path.join(root, "host-grant");
+  fs.writeFileSync(grantFile, grant, { mode: 0o600 });
+  const watchFd = 4000;
+  const scenarios = [
+    { name: "current", proof: true },
+    { name: "legacy server", omitSample: true },
+    { name: "legacy shim", omitWatchdog: true },
+    { name: "lead", duty: "lead" },
+    { name: "elapsed", elapsed: true, error: /no remaining server lease/ },
+    { name: "lost watchdog", lost: true, error: /watchdog did not arm/ },
+  ];
+
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async sub => {
+      const { duty = "maker", omitWatchdog, omitSample, elapsed, lost, proof, error } = scenario;
+      const store = claimFixture(root);
+      const receipt = path.join(root, randomUUID() + ".json");
+      const env = {
+        PD_FOR: "W-19", PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "engineer",
+        PD_OWNER_MEMBER: "M-9", PD_LAUNCH_KIND: "pod_seat",
+        ...reservationEnv(receipt, { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high" }),
+        POD_WORK_HOST_START_CHECK: JSON.stringify({ origin: "https://fixture.invalid", grant_file: grantFile, duty }),
+        ...(!omitWatchdog ? { POD_WORK_EXPIRY_FD: String(watchFd) } : {}),
+      };
+      const binding = JSON.parse(env.POD_WORK_OWNER_BINDING);
+      const serverMs = binding.until_ms - (elapsed ? 0 : 30_000);
+      const optIn = duty === "maker" && !omitWatchdog;
+      const calls = [];
+      const { writeSync, readSync } = fs;
+      sub.mock.method(fs, "writeSync", (fd, bytes, ...args) => {
+        if (fd !== watchFd) return writeSync(fd, bytes, ...args);
+        calls.push("sample");
+        assert.equal(bytes.readBigUInt64BE(), BigInt(serverMs));
+        return bytes.length;
+      });
+      sub.mock.method(fs, "readSync", (fd, bytes, ...args) => {
+        if (fd !== watchFd) return readSync(fd, bytes, ...args);
+        calls.push("ack");
+        if (lost) return 0;
+        bytes.write("1");
+        return 1;
+      });
+      const run = runCodexWork({
+        positional: ["codex", "__work-run", "alpha", receipt, "gpt-6.3", "high"],
+        opts: {}, homeDir: root, env, setExitCode: assert.fail, connectRedisStoreImpl: async () => store,
+        fetchWorkAuthorityImpl: async (url, request) => {
+          calls.push("authority");
+          assert.equal(url.href, "https://fixture.invalid/api/fleet/delivery/v2/jobs/start-current");
+          assert.equal(request.headers.Authorization, `Bearer ${grant}`);
+          assert.equal(request.headers["X-Pod-Work-Expiry"], optIn ? "1" : undefined);
+          const { launch_key, account, revision, effect, snapshot_id, until_ms } = binding;
+          assert.deepEqual(JSON.parse(request.body), { company: binding.company, binding: {
+            launch_key, account, revision, effect, snapshot_id, until_ms, work: "W-19", actor: "M-9", duty,
+          } });
+          return { ok: true, json: async () => ({
+            allowed: true, company: binding.company, host: binding.host,
+            ...(!omitSample ? { server_ms: serverMs } : {}),
+          }) };
+        },
+        async runCodexInteractiveImpl(options) {
+          assert.equal(options.env.POD_WORK_EXPIRY_FD, undefined);
+          assert.equal(options.env.POD_WORK_OWNER_BINDING, undefined);
+          await options.beforeNativeSpawn();
+          calls.push("native");
+          options.onNativeSession({ cwd: options.cwd, sessionId: randomUUID() });
+          return { code: 0 };
+        },
+      }, { prepare: async (_, label) => ({ label, accountId: "opaque-account" }) });
+      if (error) {
+        await assert.rejects(run, error);
+        assert.equal(fs.existsSync(receipt), false);
+      } else {
+        await run;
+        assert.deepEqual(JSON.parse(fs.readFileSync(receipt)).owner_binding,
+          proof ? { ...binding, hard_expiry: true } : binding);
+      }
+      assert.deepEqual(calls, ["authority", ...(proof || lost ? ["sample", "ack"] : []), ...(!error ? ["native"] : [])]);
+    });
+  }
+});
+
+test("native helpers retain their Work assignment and account only on the held Codex process", async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-helpers-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -531,7 +640,9 @@ test("native helpers inherit only the confirmed Work assignment on the held Code
     const nativeIds = Array.from({ length: 7 }, () => randomUUID());
     const [rootId, helperId, nestedId, otherId, staleId, reusedId, unknownParent] = nativeIds;
     const nativeRollout = path.join(home, "root.jsonl");
+    const helperRollout = path.join(home, "helper.jsonl");
     fs.writeFileSync(nativeRollout, "header\n");
+    fs.writeFileSync(helperRollout, "header\n");
     const readOwner = id => {
       const file = path.join(home, ".aimgr", "session-owners", "codex", "verified", id + ".json");
       if (!fs.existsSync(file)) return null;
@@ -560,7 +671,7 @@ test("native helpers inherit only the confirmed Work assignment on the held Code
           spawnImpl() {
             child = new EventEmitter();
             child.pid = 728;
-            timeout = setTimeout(() => child.emit("error", new Error("Timed out waiting for two descriptor scans")), 1_000);
+            timeout = setTimeout(() => child.emit("error", new Error("Timed out waiting for descriptor scans")), 1_000);
             return child;
           },
           discoverProcessSessions(pid) {
@@ -568,22 +679,31 @@ test("native helpers inherit only the confirmed Work assignment on the held Code
             born ??= Date.now();
             const thread = (sessionId, parentThreadId, fileId, createdAtMs = born) => ({
               sessionId, parentThreadId, createdAtMs, cwd: options.cwd,
-              nativeFile: { path: nativeRollout, fileId, bytes: 7 },
+              nativeFile: { path: sessionId === helperId ? helperRollout : nativeRollout, fileId,
+                bytes: sessionId === helperId ? fs.statSync(helperRollout).size : 7 },
               rolloutStem: "rollout-2026-12-13T00-00-00-" + sessionId,
             });
-            if (++scans === 1) return { pending: true, sessions: [
-              thread(nestedId, helperId, "8:82"), thread(helperId, rootId, "8:81"),
-              thread(otherId, unknownParent, "8:83"), thread(staleId, rootId, "8:84", born - 60_000),
-              thread(rootId, null, "8:80"),
+            if (++scans === 1) {
+              queueMicrotask(() => fs.appendFileSync(helperRollout, "usage\n"));
+              return { pending: !registered, sessions: [
+                thread(nestedId, helperId, "8:82"), thread(helperId, rootId, "8:81"),
+                thread(otherId, unknownParent, "8:83"), thread(staleId, rootId, "8:84", born - 60_000),
+                thread(rootId, null, "8:80"),
+              ] };
+            }
+            if (scans === 2) return { pending: true, sessions: [
+              thread(rootId, null, "8:80"), thread(helperId, rootId, "8:81"),
             ] };
             queueMicrotask(() => child.emit("close", 0));
-            return { pending: false, sessions: [thread(rootId, null, "8:90"), thread(reusedId, rootId, "8:91")] };
+            return { pending: false, sessions: [
+              thread(rootId, null, "8:90"), thread(reusedId, rootId, "8:91"), thread(helperId, rootId, "8:92"),
+            ] };
           },
         }),
       }, { prepare: async (_, label) => ({ label, accountId: "opaque-account" }) });
     } finally { clearTimeout(timeout); }
     assert.equal(authorizations, registered ? 1 : 0);
-    assert.equal(scans, 2);
+    assert.equal(scans, 3);
     const owner = readOwner(rootId);
     const assignment = { company: binding.company, host: binding.host, work: "W-19", actor: "M-9", duty: "maker",
       launch_key: binding.launch_key, revision: binding.revision, effect: binding.effect, snapshot_id: binding.snapshot_id,
@@ -594,6 +714,10 @@ test("native helpers inherit only the confirmed Work assignment on the held Code
       assert.equal(helper.launch_kind, "subagent");
       assert.equal(helper.work_thing, registered ? "W-19" : undefined);
       assert.deepEqual(helper.work_assignment, registered ? { ...assignment, file_id: fileId } : undefined);
+      assert.deepEqual(helper.work_account, registered ? {
+        label: "alpha", native_created_at: owner.work_account.native_created_at,
+        file_id: fileId, launch_id: owner.work_account.launch_id, observed_bytes: id === helperId ? 13 : 7,
+      } : undefined);
       assert.equal(JSON.stringify(helper).includes(grant), false);
     }
     if (registered) {

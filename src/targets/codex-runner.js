@@ -88,7 +88,7 @@ export async function runCodexInteractive({
     : null;
   let child;
   let launchedAtMs, helperLaunch, workAssignment, workRoot;
-  const workThreads = new Set();
+  const workThreads = new Map();
   let lastSessionsSig = null;
   let nativeSessionRecorded = false;
   const managedLaunchId = nativeSpawnDeadlineMs === undefined ? null : randomUUID();
@@ -100,7 +100,9 @@ export async function runCodexInteractive({
       const awaitingFreshCopy = resumeFreshThreadId && !seenCodexSessions.has(resumeFreshThreadId);
       const observedSize = accountRollout && fs.statSync(accountRollout.path, { throwIfNoEntry: false })?.size;
       if (seenCodexSessions.size > 0 && !awaitingFreshCopy && (!onNativeSession || nativeSessionRecorded) &&
-          !(observedSize > accountRollout?.bytes) && currentSig === lastSessionsSig) return;
+          !(observedSize > accountRollout?.bytes) && currentSig === lastSessionsSig &&
+          ![...workThreads].some(([id, file]) => id !== workRoot?.sessionId &&
+            fs.statSync(file.path, { throwIfNoEntry: false })?.size > file.bytes)) return;
       const { sessions, pending } = discoverProcessSessions(child.pid, codexHomeForOwner);
       for (const { sessionId, parentThreadId, createdAtMs, rolloutStem, cwd: nativeCwd, nativeFile } of sessions) {
         if (workAssignment && parentThreadId) continue;
@@ -138,7 +140,7 @@ export async function runCodexInteractive({
           if (!nativeSessionRecorded) continue;
           if (workAssignment && managedWorkRoot && receipt) {
             workRoot = { sessionId, createdAtMs, fileId: nativeFile.fileId };
-            workThreads.add(sessionId);
+            workThreads.set(sessionId, nativeFile);
           }
         }
         if (receipt) seenCodexSessions.add(sessionId);
@@ -151,15 +153,19 @@ export async function runCodexInteractive({
         const observed = new Map(sessions.filter(session => session.parentThreadId && session.nativeFile &&
           session.createdAtMs >= workRoot.createdAtMs).map(session => [session.sessionId, session]));
         for (const session of observed.values()) {
-          if (workThreads.has(session.sessionId) || !relatedToWork(session.parentThreadId, observed, workThreads)) continue;
+          const saved = workThreads.get(session.sessionId);
+          if ((saved && (saved.fileId !== session.nativeFile.fileId || saved.bytes >= session.nativeFile.bytes)) ||
+              !relatedToWork(session.parentThreadId, observed, workThreads)) continue;
           const receipt = writeSessionOwner({
             homeDir: homeDir ?? os.homedir(), runtime: "codex", sessionId: session.sessionId,
             env: { ...effectiveEnv, PD_PARENT_SESSION_ID: session.parentThreadId, PD_LAUNCH_KIND: "subagent" },
             cwd: session.cwd ?? invocation.cwd, bindingEvidence: "codex_rollout_fd", rolloutStem: session.rolloutStem,
             workAssignment: { ...workAssignment, root_session_id: workRoot.sessionId,
               process_launch_id: managedLaunchId, root_file_id: workRoot.fileId, file_id: session.nativeFile.fileId },
+            workAccount: { label: prepared.label, launchId: managedLaunchId, createdAtMs: session.createdAtMs,
+              fileId: session.nativeFile.fileId, bytes: session.nativeFile.bytes },
           });
-          if (receipt) workThreads.add(session.sessionId);
+          if (receipt) workThreads.set(session.sessionId, session.nativeFile);
         }
       }
       // Opening the file can precede its native header by an arbitrary amount.

@@ -206,8 +206,11 @@ export function writeSessionOwner({
   if (!owner) return null;
   const assignedHelper = verifiedCodex && workAssignment && owner.launch_kind === "subagent" &&
     owner.parent_session_id && workAssignment.actor === owner.owner_member;
-  const accountBound = verifiedCodex && owner.launch_kind === "pod_seat" && !owner.parent_session_id &&
-    workAccount && /^[a-z0-9][a-z0-9_-]{0,127}$/.test(workAccount.label) &&
+  const accountBound = verifiedCodex && workAccount &&
+    ((owner.launch_kind === "pod_seat" && !owner.parent_session_id) ||
+      (assignedHelper && workAssignment.file_id === workAccount.fileId &&
+        workAssignment.process_launch_id === workAccount.launchId)) &&
+    /^[a-z0-9][a-z0-9_-]{0,127}$/.test(workAccount.label) &&
     Number.isSafeInteger(workAccount.createdAtMs) && workAccount.createdAtMs > 0 && workAccount.createdAtMs <= nowMs &&
     /^[0-9]+:[0-9]+$/.test(workAccount.fileId) && Number.isSafeInteger(workAccount.bytes) && workAccount.bytes > 0 &&
     THREAD_ID_RE.test(workAccount.launchId);
@@ -236,7 +239,8 @@ export function writeSessionOwner({
       if (info.isFile() && info.uid === process.getuid() && (info.mode & 0o077) === 0 && info.size <= 4096) {
         const current = JSON.parse(fs.readFileSync(fd, "utf8"));
         const bound = current.work_account;
-        if (bound?.launch_id === account.launch_id && bound.file_id === account.file_id &&
+        if (current.parent_session_id === owner.parent_session_id &&
+            bound?.launch_id === account.launch_id && bound.file_id === account.file_id &&
             bound.label === account.label && bound.native_created_at === account.native_created_at &&
             bound.observed_bytes < account.observed_bytes) previous = current;
       }

@@ -28,7 +28,7 @@ import { decodeJwtPayload } from "../credentials/jwt.js";
 import { resolveAimgrRedisCachePath } from "../io/paths.js";
 import { readAnthropicBudgetSpend, readOpenAiBudgetSpend } from "../pool/budget-spend.js";
 import { projectConsoleBalance, projectGeminiBalances, projectGeminiReading, readConsoleBalance, readGeminiConsoleBalances } from "../pool/console-balance.js";
-import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney, resolveAccountMoney, resolveBudgetMoney } from "../pool/money.js";
+import { getCodexUsageRejectionStatus, projectClaudeUsageMoney, projectCodexUsageMoney, projectCodexWindowUsage, resolveAccountMoney, resolveBudgetMoney } from "../pool/money.js";
 import { collectCodexUsageSnapshots, probeUsageSnapshotsByProvider } from "../pool/usage.js";
 import { loadLocalState } from "../state/local-state.js";
 import { readClaudeCliTargetStatus } from "../targets/claude-status.js";
@@ -83,16 +83,17 @@ function safeTimestamp(value) {
 }
 
 export function projectUsage(value, provider) {
+  const codex = provider === OPENAI_CODEX_PROVIDER;
   const windows = Array.isArray(value?.windows)
     ? value.windows.slice(0, 16).map((window) => {
         const rawLabel = safeText(window?.label ?? window?.name);
-        const label = provider === OPENAI_CODEX_PROVIDER && rawLabel === "168h" ? "Week" : rawLabel;
+        const label = codex && rawLabel === "168h" ? "Week" : rawLabel;
         const usedPercent = Number(window?.usedPercent);
-        if (!label || !Number.isFinite(usedPercent)) return null;
+        if (!label || (!codex && !Number.isFinite(usedPercent))) return null;
         const resetAt = window?.resetAt == null ? Number.NaN : Number(window.resetAt);
         return {
           label,
-          usedPercent: Math.max(0, Math.min(100, usedPercent)),
+          ...(codex ? projectCodexWindowUsage(window) : { usedPercent: Math.max(0, Math.min(100, usedPercent)) }),
           ...(Number.isFinite(resetAt) ? { resetAt } : {}),
           ...(safeToken(window?.kind) ? { kind: safeToken(window.kind) } : {}),
           ...(safeToken(window?.severity) ? { severity: safeToken(window.severity) } : {}),
@@ -103,7 +104,6 @@ export function projectUsage(value, provider) {
   const ageMs = Number(value?.ageMs);
   const observedAtMs = Number(value?.observedAtMs ?? value?.usageObservedAtMs);
   const resetCreditsAvailable = value?.resetCreditsAvailable;
-  const codex = provider === OPENAI_CODEX_PROVIDER;
   return {
     provider: safeToken(value?.provider) ?? provider,
     ok: value?.ok === true && (codex || windows.length > 0),

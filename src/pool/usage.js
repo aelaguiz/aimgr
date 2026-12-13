@@ -17,7 +17,7 @@ import {
   releaseRedisCacheLock,
   writeCachedProviderUsage,
 } from "../status/redis-cache.js";
-import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, projectClaudeExtraUsage, projectCodexUsageMoney } from "./money.js";
+import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, projectClaudeExtraUsage, projectCodexUsageMoney, projectCodexWindowUsage } from "./money.js";
 
 export async function fetchXaiUsageSnapshot({
   accessToken,
@@ -113,28 +113,17 @@ export async function fetchCodexUsageSnapshot({
   const resetCreditsAvailable = Number.isInteger(resetCreditsAvailableRaw) && resetCreditsAvailableRaw >= 0
     ? resetCreditsAvailableRaw
     : null;
-  const windows = [];
-
   const primary = data?.rate_limit?.primary_window;
-  if (primary) {
-    const windowHours = Math.round(((primary.limit_window_seconds || 10800) * 1.0) / 3600);
-    windows.push({
-      label: windowHours >= 168 ? "Week" : windowHours >= 24 ? "Day" : `${windowHours}h`,
-      usedPercent: clampPercent(primary.used_percent || 0),
-      resetAt: primary.reset_at ? primary.reset_at * 1000 : undefined,
-    });
-  }
-
   const secondary = data?.rate_limit?.secondary_window;
-  if (secondary) {
-    const windowHours = Math.round(((secondary.limit_window_seconds || 86400) * 1.0) / 3600);
-    const label = windowHours >= 168 ? "Week" : windowHours >= 24 ? "Day" : `${windowHours}h`;
-    windows.push({
-      label,
-      usedPercent: clampPercent(secondary.used_percent || 0),
-      resetAt: secondary.reset_at ? secondary.reset_at * 1000 : undefined,
-    });
-  }
+  const windows = [[primary, 10800], [secondary, 86400]].flatMap(([window, fallbackSeconds]) => {
+    if (!window) return [];
+    const hours = Math.round((window.limit_window_seconds || fallbackSeconds) / 3600);
+    return [{
+      label: hours >= 168 ? "Week" : hours >= 24 ? "Day" : `${hours}h`,
+      ...projectCodexWindowUsage({ usedPercent: window.used_percent, zeroUsageObserved: window.used_percent === 0 }),
+      resetAt: window.reset_at ? window.reset_at * 1000 : undefined,
+    }];
+  });
 
   // Managed work requires measured usage on the exact windows. Keep legacy
   // display estimates out of that admission decision.
@@ -144,6 +133,8 @@ export async function fetchCodexUsageSnapshot({
     return Number.isFinite(used) && used >= 0 && used <= 100 ? used : null;
   };
 
+  const money = extractCodexUsageMoney(data);
+  const creditsExplicitlyOff = money.credits?.hasCredits === false && money.credits.unlimited === false;
   return {
     provider: OPENAI_CODEX_PROVIDER,
     ok: true,
@@ -161,10 +152,10 @@ export async function fetchCodexUsageSnapshot({
           (data.additional_rate_limits == null ||
             (Array.isArray(data.additional_rate_limits) && !data.additional_rate_limits.length)),
       },
-      creditsExplicitlyOff: data?.credits?.has_credits === false && data.credits.unlimited === false,
     } : {}),
     ...(resetCreditsAvailable !== null ? { resetCreditsAvailable } : {}),
-    ...extractCodexUsageMoney(data),
+    ...money,
+    ...(creditsExplicitlyOff ? { creditsExplicitlyOff } : {}),
   };
 }
 

@@ -406,7 +406,7 @@ test("redis-configured automatic codex use selects the lowest current weekly usa
       "openai-codex": {
         qa: {
           ok: true,
-          windows: [{ label: "5h", usedPercent: 92 }, { label: "Week", usedPercent: 0 }],
+          windows: [{ label: "5h", usedPercent: 92 }, { label: "Week", usedPercent: 0, zeroUsageObserved: true }],
         },
         pro2: {
           ok: true,

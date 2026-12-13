@@ -64,7 +64,16 @@ async function withWorkLaunchStore(context, operation) {
   }
 }
 
-async function requireCurrentHostStart(raw, binding, env, fetchImpl) {
+function armWorkExpiry(fd, serverMs) {
+  const sample = Buffer.alloc(8);
+  sample.writeBigUInt64BE(BigInt(serverMs));
+  const ack = Buffer.alloc(1);
+  if (fs.writeSync(fd, sample) !== sample.length || fs.readSync(fd, ack, 0, 1, null) !== 1 || ack.toString() !== "1") {
+    throw new Error("The Work watchdog did not arm the server deadline.");
+  }
+}
+
+async function requireCurrentHostStart(raw, binding, env, fetchImpl, expiryFd) {
   const check = JSON.parse(raw);
   const origin = new URL(check.origin);
   if (origin.protocol !== "https:" || origin.href !== origin.origin + "/" || origin.username || origin.password ||
@@ -85,11 +94,14 @@ async function requireCurrentHostStart(raw, binding, env, fetchImpl) {
   const { company, host, launch_key, account, revision, effect, snapshot_id, until_ms } = binding;
   const { PD_FOR: work, PD_OWNER_MEMBER: actor } = env;
   const assignment = { company, host, work, actor, duty: check.duty, launch_key, revision, effect, snapshot_id };
+  const expiry = expiryFd !== undefined && check.duty === "maker";
+  const headers = { Authorization: `Bearer ${grant}`, "Content-Type": "application/json" };
+  if (expiry) headers["X-Pod-Work-Expiry"] = "1";
   let result;
   try {
     const response = await fetchImpl(new URL("/api/fleet/delivery/v2/jobs/start-current", origin), {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(3_000),
-      headers: { Authorization: `Bearer ${grant}`, "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ company, binding: {
         launch_key, account, revision, effect, snapshot_id, until_ms, work, actor, duty: check.duty,
       } }),
@@ -101,7 +113,14 @@ async function requireCurrentHostStart(raw, binding, env, fetchImpl) {
   if (result?.allowed !== true || result.company !== company || result.host !== host) {
     throw new Error("The Work owner did not confirm this reservation is current.");
   }
-  return Object.freeze(assignment);
+  const hardExpiry = expiry && result.server_ms !== undefined;
+  if (hardExpiry) {
+    if (!Number.isSafeInteger(result.server_ms) || result.server_ms <= 0 || result.server_ms >= until_ms) {
+      throw new Error("The Work watchdog has no remaining server lease.");
+    }
+    armWorkExpiry(expiryFd, result.server_ms);
+  }
+  return { assignment: Object.freeze(assignment), hardExpiry };
 }
 
 export function requireSubscriptionAllowance(usage) {
@@ -186,7 +205,7 @@ export function workTaskArguments(taskFile, receiptFile, { work, actor, cwd, rev
 
 function ownerBinding(raw, { label, model, effort }) {
   const value = JSON.parse(raw ?? "null");
-  if (!value || ![1, 2].includes(value.schema) || value.runtime !== "codex"
+  if (!value || Object.hasOwn(value, "hard_expiry") || ![1, 2].includes(value.schema) || value.runtime !== "codex"
       || value.account !== label || value.model !== model || value.effort !== effort
       || ![value.company, value.host, value.launch_key, value.variant, value.model_approval]
         .every(field => typeof field === "string" && field.trim() && field.length <= 256)
@@ -222,6 +241,13 @@ function recordWorkScope(home, session, work) {
   } finally { fs.closeSync(fd); }
 }
 
+function writeWorkReceipt(file, data) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data) + "\n", { mode: 0o600, flag: "wx", flush: true });
+  try { fs.linkSync(tmp, file); }
+  finally { fs.unlinkSync(tmp); }
+}
+
 export async function runCodexWork(context, { prepare = prepareSubscription } = {}) {
   const [, , label, file, model, effort] = context.positional;
   if (context.positional.length !== 6 || context.opts.afterDoubleDash?.length || context.opts.codexMember ||
@@ -237,6 +263,11 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
   const cwd = fs.realpathSync(process.cwd());
   const taskFile = env.POD_WORK_TASK_FILE;
   const startCheck = env.POD_WORK_HOST_START_CHECK;
+  const expiryValue = env.POD_WORK_EXPIRY_FD;
+  const expiryFd = expiryValue === undefined ? undefined : Number(expiryValue);
+  if (expiryFd !== undefined && (!/^[1-9][0-9]*$/.test(expiryValue) || !Number.isSafeInteger(expiryFd) || expiryFd < 3)) {
+    throw new Error("Invalid Work watchdog descriptor.");
+  }
   const binding = ownerBinding(env.POD_WORK_OWNER_BINDING, { label, model, effort });
   if (!taskFile) throw new Error("Managed terminal requires its reserved Work task.");
   const taskArgs = workTaskArguments(taskFile, file, { work: env.PD_FOR, actor: env.PD_OWNER_MEMBER, cwd,
@@ -244,29 +275,53 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
   delete env.POD_WORK_TASK_FILE;
   delete env.POD_WORK_OWNER_BINDING;
   delete env.POD_WORK_HOST_START_CHECK;
+  delete env.POD_WORK_EXPIRY_FD;
   if (!env.PD_FOR || !env.PD_OWNER_POD || !env.PD_OWNER_SEAT || !env.PD_OWNER_MEMBER ||
       env.PD_LAUNCH_KIND !== "pod_seat") throw new Error("Managed Codex work requires an assigned seat.");
   for (const name of ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
     "CODEX_HOME", "CODEX_SQLITE_HOME", "CODEX_THREAD_ID", "PD_PARENT_SESSION_ID"]) delete env[name];
-  const prepared = await prepare(context, label, env);
-  if (prepared.label !== label || typeof prepared.accountId !== "string" || !prepared.accountId.trim() ||
-      prepared.accountId.startsWith("api-provider:") || prepared.keyBacked || prepared.budgetCreatedAt !== undefined) {
-    throw new Error("Managed Codex work requires the exact OAuth account.");
-  }
-  if (binding.until_ms <= Date.now()) {
-    throw new Error("The Work reservation expired before native launch.");
+  const nonce = path.basename(file, ".json");
+  const recordUnsubmitted = () => {
+    if (startCheck === undefined) return;
+    try {
+      if (JSON.parse(startCheck).duty !== "maker") return;
+      writeWorkReceipt(path.join(dir, `${nonce}.unsubmitted.json`), { nonce, owner_binding: binding });
+    } catch {
+      process.stderr.write("[aim] Work launch evidence could not be retained.\n");
+    }
+  };
+  let prepared;
+  try {
+    prepared = await prepare(context, label, env);
+    if (prepared.label !== label || typeof prepared.accountId !== "string" || !prepared.accountId.trim() ||
+        prepared.accountId.startsWith("api-provider:") || prepared.keyBacked || prepared.budgetCreatedAt !== undefined) {
+      throw new Error("Managed Codex work requires the exact OAuth account.");
+    }
+    if (binding.until_ms <= Date.now()) {
+      throw new Error("The Work reservation expired before native launch.");
+    }
+  } catch (error) {
+    recordUnsubmitted();
+    throw error;
   }
   const args = ["-m", model, "-c", `model_reasoning_effort="${effort}"`,
     "-c", 'service_tier="default"', "-c", 'model_provider="openai"',
     "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
     "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"', ...taskArgs];
   let claim;
+  let hardExpiry = false;
   const result = await context.runCodexInteractiveImpl({
     homeDir: context.homeDir, cwd, env, prepared, args,
     async beforeNativeSpawn() {
       claim = await withWorkLaunchStore(context, store => claimWorkLaunch(store, binding));
-      const assignment = startCheck === undefined ? undefined
-        : await requireCurrentHostStart(startCheck, binding, env, context.fetchWorkAuthorityImpl ?? fetch);
+      let assignment;
+      if (startCheck !== undefined) {
+        const start = await requireCurrentHostStart(
+          startCheck, binding, env, context.fetchWorkAuthorityImpl ?? fetch, expiryFd,
+        );
+        hardExpiry = start.hardExpiry;
+        assignment = start.assignment;
+      }
       // Codex prefers a project override over the exact registered AGENTS.md.
       if (fs.lstatSync(path.join(cwd, "AGENTS.override.md"), { throwIfNoEntry: false })) {
         throw new Error("The Work role has an unreviewed project instruction override.");
@@ -276,6 +331,7 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
     nativeSpawnDeadlineMs: binding.until_ms,
     async onNativeUnsubmitted() {
       if (!claim) return;
+      recordUnsubmitted();
       try {
         await withWorkLaunchStore(context, store => releaseUnsubmittedWorkLaunch(store, claim));
       } catch {
@@ -284,14 +340,11 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
     },
     onNativeSession(session) {
       if (session.cwd !== cwd) return false;
-      const tmp = `${file}.${process.pid}.tmp`;
-      const data = { nonce: path.basename(file, ".json"), session_id: session.sessionId,
+      const data = { nonce, session_id: session.sessionId,
         evidence: "codex_rollout_fd", account: label, model, effort, cwd, work: env.PD_FOR,
         actor: env.PD_OWNER_MEMBER, pod: env.PD_OWNER_POD, seat: env.PD_OWNER_SEAT,
-        owner_binding: binding };
-      fs.writeFileSync(tmp, JSON.stringify(data) + "\n", { mode: 0o600, flag: "wx", flush: true });
-      try { fs.linkSync(tmp, file); }
-      finally { fs.unlinkSync(tmp); }
+        owner_binding: hardExpiry ? { ...binding, hard_expiry: true } : binding };
+      writeWorkReceipt(file, data);
       // Accounting is best-effort and cannot turn a successful start into a retry.
       try { recordWorkScope(context.homeDir, session, data.work); }
       catch { process.stderr.write("[aim] Managed Work token scope unavailable.\n"); }
