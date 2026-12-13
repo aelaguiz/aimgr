@@ -29,15 +29,15 @@ export const AIM_FLEET = Object.freeze([
 // separated by this line. `aim claude status` exits 1 whenever an account is not ready,
 // so the remote command always exits 0 and a missing report is caught when parsing.
 export const CLAUDE_STATUS_SEPARATOR = "--- aim cluster: claude status ---";
-const REMOTE_COMMAND = `"$HOME/.local/bin/aim" status --json --all-accounts; echo '${CLAUDE_STATUS_SEPARATOR}'; `
-  + `"$HOME/.local/bin/aim" claude status --json; exit 0`;
-
 const execFileAsync = promisify(execFile);
 
-async function remoteStatus(target) {
+async function remoteStatus(target, refreshCodexLabel) {
+  const refreshArg = refreshCodexLabel ? ` --refresh-codex ${refreshCodexLabel}` : "";
+  const command = `"$HOME/.local/bin/aim" status --json --all-accounts${refreshArg}; echo '${CLAUDE_STATUS_SEPARATOR}'; `
+    + `"$HOME/.local/bin/aim" claude status --json; exit 0`;
   const { stdout } = await execFileAsync("ssh", [
     "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10",
-    "-o", "ServerAliveCountMax=2", target, REMOTE_COMMAND,
+    "-o", "ServerAliveCountMax=2", target, command,
   ], { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
   return stdout;
 }
@@ -77,6 +77,10 @@ export async function handleCluster(context) {
       || opts.accounts || opts.allAccounts || opts.assignments || opts.afterDoubleDash.length) {
     throw new Error("Usage: aim cluster status [--json]");
   }
+  const [refreshHost, refreshLabel] = (opts.refreshCodex ?? "").split("/");
+  if (opts.refreshCodex && (!opts.json || !refreshLabel || !AIM_FLEET.some(({ name }) => name === refreshHost))) {
+    throw new Error("Usage: aim cluster status --json --refresh-codex HOST/ACCOUNT");
+  }
   let localMachine;
   try {
     localMachine = (await readFile(path.join(homeDir, ".devcluster", "machine"), "utf8")).trim();
@@ -88,7 +92,7 @@ export async function handleCluster(context) {
   }
   const nowMs = Number.isFinite(Number(context.nowMs)) ? Number(context.nowMs) : Date.now();
   const runRemote = context.clusterRemoteStatusImpl ?? remoteStatus;
-  const runLocal = context.clusterLocalStatusImpl ?? (async () => {
+  const runLocal = context.clusterLocalStatusImpl ?? (async (refreshCodexLabel) => {
     const { view, claudeUsageStatus } = await buildRedisStatusView({
       homeDir: context.homeDir,
       env: context.env,
@@ -102,12 +106,15 @@ export async function handleCluster(context) {
       readLocalAgyStatusImpl: context.readLocalAgyStatusImpl,
       nowMs,
       includeBlocked: true,
+      refreshCodexLabel,
     });
     return { view: sanitizeForStatus(view), claude: claudeUsageStatus };
   });
   const results = await Promise.all(AIM_FLEET.map(async (machine) => {
     try {
-      const status = machine.name === localMachine ? await runLocal() : parseRemoteStatus(await runRemote(machine.target));
+      const refresh = machine.name === refreshHost ? refreshLabel : undefined;
+      const status = machine.name === localMachine
+        ? await runLocal(refresh) : parseRemoteStatus(await runRemote(machine.target, refresh));
       if (!Array.isArray(status?.view?.accounts)) {
         throw new Error("incomplete status response");
       }

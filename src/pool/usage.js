@@ -513,6 +513,7 @@ function codexUsageUnavailable() {
 }
 
 export const CODEX_USAGE_FRESH_MS = 5 * 60_000;
+const FLEET_CODEX_USAGE_FRESH_MS = 90_000;
 
 /**
  * Build the shared provider-usage snapshot consumed by status and automatic
@@ -524,6 +525,7 @@ export async function collectCodexUsageSnapshots({
   homeDir,
   env = {},
   nowMs = Date.now(),
+  refreshLabel,
   probeUsageSnapshotsByProviderImpl = probeUsageSnapshotsByProvider,
 } = {}) {
   ensureStateShape(state);
@@ -550,17 +552,20 @@ export async function collectCodexUsageSnapshots({
     const attemptAgeMs = Number.isFinite(lastAttemptAtMs) ? nowMs - lastAttemptAtMs : null;
     const usageObservedAtMs = Number(cachedEntry?.usageObservedAtMs);
     const usageAgeMs = Number.isFinite(usageObservedAtMs) ? Math.max(0, nowMs - usageObservedAtMs) : null;
+    const failedLatestAttempt = lastAttemptAtMs > usageObservedAtMs;
+    const cacheLifetime = label === refreshLabel && !failedLatestAttempt
+      ? FLEET_CODEX_USAGE_FRESH_MS : CODEX_USAGE_FRESH_MS;
     if (
       cacheMatches
       && Number.isFinite(attemptAgeMs)
       && attemptAgeMs >= 0
-      && attemptAgeMs <= CODEX_USAGE_FRESH_MS
+      && attemptAgeMs <= cacheLifetime
     ) {
       resolvedCodex[label] = {
         ...cachedEntry.usage,
         plan: normalizeCodexPlan(cachedEntry.subscriptionType),
         source: "cache",
-        stale: usageAgeMs === null || usageAgeMs > CODEX_USAGE_FRESH_MS,
+        stale: failedLatestAttempt || usageAgeMs === null || usageAgeMs > cacheLifetime,
         observedAtMs: Number.isFinite(usageObservedAtMs) ? usageObservedAtMs : null,
         ageMs: usageAgeMs,
       };

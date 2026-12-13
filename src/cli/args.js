@@ -405,6 +405,15 @@ export function parseArgs(argv) {
       opts.allAccounts = true;
       continue;
     }
+    if (arg === "--refresh-codex" && (argv[0] === "status" || (argv[0] === "cluster" && argv[1] === "status"))) {
+      const target = argv[i + 1];
+      if (opts.refreshCodex || !/^[a-z0-9][a-z0-9_.-]{0,127}(?:\/[a-z0-9][a-z0-9_.-]{0,127})?$/i.test(target ?? "")) {
+        throw new Error("--refresh-codex requires one account label, with a fleet host for cluster status.");
+      }
+      opts.refreshCodex = target;
+      i += 1;
+      continue;
+    }
     if (arg === "--accounts") {
       opts.accounts = true;
       continue;

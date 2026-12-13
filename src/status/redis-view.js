@@ -520,6 +520,7 @@ export async function buildRedisStatusView({
   readCodexEnvironmentImpl = readCodexEnvironment,
   readClaudeEnvironmentImpl,
   includeBlocked = false,
+  refreshCodexLabel,
   runAgyNativeImpl,
   readLocalAgyStatusImpl,
 } = {}) {
@@ -615,6 +616,7 @@ export async function buildRedisStatusView({
         homeDir,
         env,
         nowMs,
+        refreshLabel: refreshCodexLabel,
         probeUsageSnapshotsByProviderImpl,
       });
     } catch {

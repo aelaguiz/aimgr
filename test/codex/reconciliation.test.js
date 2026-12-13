@@ -188,6 +188,40 @@ test("Codex snapshot is cache-first, probes stale labels only, and binds cache t
   assert.equal(rejectedStale["openai-codex"].boss.source, "unavailable");
 });
 
+test("a fleet request refreshes one stale Codex label and honors the failure cooldown", async () => {
+  const homeDir = mkTempHome();
+  const nowMs = Date.now();
+  const state = stateFor(Object.fromEntries(["target", "other"].map(label => [
+    label, credential(`account_${label}`, nowMs + 3_600_000, label),
+  ])));
+  const calls = [];
+  const read = async (offset, refreshLabel, failed = false) => (await collectCodexUsageSnapshots({
+    state, homeDir, nowMs: nowMs + offset, refreshLabel,
+    probeUsageSnapshotsByProviderImpl: async (requested) => {
+      const labels = Object.keys(requested.credentials["openai-codex"]);
+      calls.push(labels);
+      if (failed) return {};
+      return { "openai-codex": Object.fromEntries(labels.map(label => [label, {
+        provider: "openai-codex", ok: true, windows: [{ label: "Week", usedPercent: 15 }],
+      }])) };
+    },
+  }))["openai-codex"];
+
+  await read(0);
+  assert.equal((await read(90_000, "target")).target.observedAtMs, nowMs);
+  const fresh = await read(90_001, "target");
+  assert.equal(fresh.target.observedAtMs, nowMs + 90_001);
+  assert.equal(fresh.other.observedAtMs, nowMs);
+
+  const failed = await read(180_002, "target", true);
+  assert.equal(failed.target.stale, true);
+  const afterFailure = await read(180_003, "target");
+  assert.equal(afterFailure.target.stale, true);
+  assert.equal(afterFailure.target.observedAtMs, fresh.target.observedAtMs);
+  assert.equal((await read(180_004)).target.stale, true);
+  assert.deepEqual(calls, [["target", "other"], ["target"], ["target"]]);
+});
+
 test("automatic Codex choice keeps a valid local target when telemetry and cache are unavailable", async () => {
   const home = mkTempHome();
   const boss = credential("acct_boss", Date.now() + 4 * 3_600_000, "boss");

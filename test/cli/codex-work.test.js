@@ -43,6 +43,38 @@ function claimFixture(root, nowMs) {
   return { client, keys: buildRedisKeys("work-fixture:") };
 }
 
+test("managed work refuses a project instruction override before spawning Codex", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-role-override-")));
+  const previous = process.cwd();
+  t.after(() => {
+    process.chdir(previous);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  process.chdir(root);
+  const file = path.join(root, randomUUID() + ".json");
+  const selected = { work: "ST-19", actor: "M-9", label: "alpha", model: "gpt-6.2-sol", effort: "xhigh" };
+  const store = claimFixture(root);
+  const core = "The reviewed project instructions.\n";
+  fs.writeFileSync(path.join(root, "AGENTS.md"), core);
+  await assert.rejects(() => runCodexWork({
+    positional: ["codex", "__work-run", selected.label, file, selected.model, selected.effort],
+    opts: {}, homeDir: root, setExitCode: assert.fail,
+    env: { PD_FOR: selected.work, PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "reviewer",
+      PD_OWNER_MEMBER: selected.actor, PD_LAUNCH_KIND: "pod_seat",
+      ...reservationEnv(file, { ...selected, core_sha256: createHash("sha256").update(core).digest("hex") }) },
+    connectRedisStoreImpl: async () => store,
+    runCodexInteractiveImpl: options => runCodexInteractive({
+      ...options,
+      prepareInvocation: async () => ({ command: "fixture", args: [], entries: [], cwd: root,
+        beforeSpawn() { fs.writeFileSync(path.join(root, "AGENTS.override.md"), "Unreviewed instructions.\n"); },
+        closeEnvironment() {}, close() {} }),
+      spawnImpl: () => assert.fail("the private work reached the native process"),
+    }),
+  }, { prepare: async (_, label) => ({ label, accountId: "opaque-account" }) }), /project instruction override/);
+  assert.equal(fs.readFileSync(path.join(root, "AGENTS.md"), "utf8"), core);
+  assert.equal(fs.existsSync(file), false);
+});
+
 test("managed launch rejects a missing allowance or unverified credits", () => {
   const ready = { ok: true, plan: "promax", allowed: true, creditsExplicitlyOff: true,
     managedWindowUsage: { short: 97, week: 39 } };

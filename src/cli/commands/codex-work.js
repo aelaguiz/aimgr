@@ -263,9 +263,13 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
     homeDir: context.homeDir, cwd, env, prepared, args,
     async beforeNativeSpawn() {
       claim = await withWorkLaunchStore(context, store => claimWorkLaunch(store, binding));
-      if (startCheck !== undefined) {
-        return requireCurrentHostStart(startCheck, binding, env, context.fetchWorkAuthorityImpl ?? fetch);
+      const assignment = startCheck === undefined ? undefined
+        : await requireCurrentHostStart(startCheck, binding, env, context.fetchWorkAuthorityImpl ?? fetch);
+      // Codex prefers a project override over the exact registered AGENTS.md.
+      if (fs.lstatSync(path.join(cwd, "AGENTS.override.md"), { throwIfNoEntry: false })) {
+        throw new Error("The Work role has an unreviewed project instruction override.");
       }
+      return assignment;
     },
     nativeSpawnDeadlineMs: binding.until_ms,
     async onNativeUnsubmitted() {

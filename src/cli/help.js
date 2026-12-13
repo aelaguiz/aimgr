@@ -13,7 +13,7 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "",
     "Usage:",
     "  aim status [--json] [--compact] [--accounts] [--all-accounts] [--assignments]  # this machine's logins and usage readings, paid Claude extra usage, and shared API key spend, budgets and provider console readings",
-    "  aim cluster status [--json]  # per-machine logins, the freshest usage, provider console readings and API key spend from every machine, paid Claude extra usage, and API key budgets",
+    "  aim cluster status [--json [--refresh-codex HOST/ACCOUNT]]  # per-machine logins, shared usage, paid usage and API budgets; optionally refresh one stale Codex reading",
     "  aim status --cluster [--json]  # alias for aim cluster status",
     "  aim note set <label> <text> [--provider <provider>] | aim note show|clear <label> [--provider <provider>]",
     "  aim redis configure --url <redis-url> [--key-prefix <prefix>] [--primary-host <host>] [--transport tls]",

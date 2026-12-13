@@ -101,6 +101,32 @@ test("status --cluster is the same cluster status command", async () => {
   }
 });
 
+test("targeted Codex refresh is requested on just the selected fleet host", async () => {
+  const home = homeFor("mini-3");
+  const attempts = new Map();
+  const deps = {
+    nowImpl: () => NOW,
+    clusterLocalStatusImpl: async (label) => {
+      attempts.set("local", label);
+      return machineStatus();
+    },
+    clusterRemoteStatusImpl: async (target, label) => {
+      attempts.set(target, label);
+      return remoteText(machineStatus());
+    },
+  };
+  const command = ["cluster", "status", "--home", home, "--json", "--refresh-codex"];
+  const target = AIM_FLEET.find(({ name }) => name === "mini-5").target;
+  await runCli([...command, "mini-5/test-seat"], deps);
+  assert.equal(attempts.size, AIM_FLEET.length);
+  assert.deepEqual([...attempts].filter(([, label]) => label !== undefined), [[target, "test-seat"]]);
+
+  attempts.clear();
+  await runCli([...command, "mini-3/local-seat"], deps);
+  assert.deepEqual([...attempts].filter(([, label]) => label !== undefined), [["local", "local-seat"]]);
+  await assert.rejects(runCli([...command, "unknown/test-seat"], deps), /HOST\/ACCOUNT/);
+});
+
 test("the fleet includes Minis 3 to 5", () => {
   for (const n of [3, 4, 5]) {
     assert.deepEqual(AIM_FLEET.find((machine) => machine.name === `mini-${n}`),

@@ -19,6 +19,9 @@ export async function handleStatus(context) {
     readLocalAgyStatusImpl,
     nowMs,
   } = context;
+  if (opts.refreshCodex && (!opts.json || opts.refreshCodex.includes("/"))) {
+    throw new Error("Usage: aim status --json --refresh-codex ACCOUNT");
+  }
   const redisStatus = await buildRedisStatusView({
     homeDir,
     env,
@@ -32,6 +35,7 @@ export async function handleStatus(context) {
     readLocalAgyStatusImpl,
     nowMs,
     includeBlocked: opts.allAccounts === true,
+    refreshCodexLabel: opts.refreshCodex,
   });
   const view = redisStatus.view;
   if (opts.json) {
