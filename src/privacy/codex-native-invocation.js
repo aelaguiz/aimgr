@@ -8,6 +8,7 @@ import { readLocalCodexCredential } from "../credentials/codex-local.js";
 import { OPENAI_API_PROVIDER } from "../core/constants.js";
 import { normalizeApiKey } from "../providers/api-budget.js";
 import { codexArguments } from "./codex-arguments.js";
+import { retiredSkillArgs } from "./codex-retired-skills.js";
 import { codexSettingsView, superviseCodexSettings } from "../io/codex-settings.js";
 import { codexCanonicalPath, resolveCodexLaunchInputs, codexPrivacyEnvironment } from "./codex-launch-inputs.js";
 import { inspectCodexManagedPolicy } from "./codex-managed-policy.js";
@@ -141,6 +142,21 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     if (!inspectionOnly && !modelOnly && !budget) {
       effectiveAccount = prepareCodexBuildHome({ account, homeDir, artifactSet: artifact.artifactSet });
       skillsSupervisor = superviseCodexBuildSkills({ account: effectiveAccount });
+    }
+    const retired = effectiveEnv.POD_RETIRED_SKILLS;
+    if (retired !== undefined) {
+      effectiveEnv = { ...effectiveEnv };
+      delete effectiveEnv.POD_RETIRED_SKILLS;
+      if (!inspectionOnly && !modelOnly) {
+        // Native CLI skill exclusions merge with user preferences. Build-home
+        // projection has finished, so selectors use the paths Codex sees.
+        const override = retiredSkillArgs(retired, {
+          home: effectiveEnv.HOME || homeDir,
+          codexHome: effectiveAccount.codexHome,
+        });
+        parsedArgs = codexArguments(["-c", 'mcp_oauth_credentials_store="file"', ...override, ...launchArgs],
+          { cwd: effectiveCwd, ownedAppServer });
+      }
     }
     const managed = inspectManagedPolicy({ artifact, credential: local.credential });
     const entries = (inspectionOnly || modelOnly || budget ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {

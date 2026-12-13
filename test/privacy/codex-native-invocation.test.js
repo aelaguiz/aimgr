@@ -149,11 +149,14 @@ test("mixed Codex artifact builds on one account use isolated build homes and ke
   };
   const art173 = makeArtifact("1".repeat(64), "0.173.0");
   const art177 = makeArtifact("2".repeat(64), "0.177.1");
+  const disabled = path.join(linkedSkillTarget, "SKILL.md");
+  fs.writeFileSync(disabled, "---\nname: linked-skill\n---\n");
   const launches = [];
   for (const artifact of [art173, art177]) {
     const invocation = await prepareCodexNativeInvocation({
       prepared, homeDir, cwd, args: [], environment,
-      env: { HOME: homeDir, PATH: "/usr/bin:/bin" },
+      env: { HOME: homeDir, PATH: "/usr/bin:/bin",
+        ...(artifact === art173 ? { POD_RETIRED_SKILLS: '["linked-skill"]' } : {}) },
       admitArtifact: () => artifact,
       inspectManagedPolicy: () => ({ files: [] }),
       nativeInputs: async ({ prepared: effective }) => ({
@@ -168,6 +171,9 @@ test("mixed Codex artifact builds on one account use isolated build homes and ke
   }
   try {
     const [first, second] = launches;
+    assert.ok(first.args.includes(`skills.config=[{path=${JSON.stringify(disabled)},enabled=false}]`));
+    assert.equal(first.environment.POD_RETIRED_SKILLS, undefined);
+    assert.equal(second.args.some(arg => arg.startsWith("skills.config=")), false);
     assert.notEqual(first.prepared.codexHome, second.prepared.codexHome);
     assert.notEqual(first.environment.CODEX_HOME, second.environment.CODEX_HOME);
     assert.equal(first.environment.CODEX_SQLITE_HOME, prepared.sharedHome);
