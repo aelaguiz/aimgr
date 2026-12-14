@@ -43,6 +43,7 @@ export async function runWithAgyPodSkills(request, launch) {
   runPodSkillsRenderer({ homeDir, cwd, seat, runtime: "agy" });
   if (seat === fs.realpathSync.native(cwd)) return launch(request);
 
+  const { onExit } = await import("signal-exit");
   const dir = path.join(cwd, ".agents");
   const source = path.join(seat, ".agents");
   const created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -55,12 +56,7 @@ export async function runWithAgyPodSkills(request, launch) {
   const identity = file => fs.lstatSync(file, { throwIfNoEntry: false })?.ino;
   const originalDir = identity(dir), originalSkills = identity(skills);
   let originalManifest;
-  try {
-    fs.cpSync(path.join(source, "skills"), skills, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
-    fs.copyFileSync(path.join(source, "skills.json"), manifest, fs.constants.COPYFILE_EXCL);
-    originalManifest = identity(manifest);
-    return await launch(request);
-  } finally {
+  function cleanup() {
     if (identity(dir) === originalDir) {
       if (originalManifest !== undefined && identity(manifest) === originalManifest) fs.rmSync(manifest, { force: true });
       if (identity(skills) === originalSkills) fs.rmSync(skills, { recursive: true, force: true });
@@ -69,5 +65,15 @@ export async function runWithAgyPodSkills(request, launch) {
         catch (error) { if (!["ENOENT", "ENOTEMPTY"].includes(error.code)) throw error; }
       }
     }
+  }
+  const unregister = onExit(cleanup);
+  try {
+    fs.cpSync(path.join(source, "skills"), skills, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
+    fs.copyFileSync(path.join(source, "skills.json"), manifest, fs.constants.COPYFILE_EXCL);
+    originalManifest = identity(manifest);
+    return await launch(request);
+  } finally {
+    unregister();
+    cleanup();
   }
 }

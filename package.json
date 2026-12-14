@@ -32,6 +32,7 @@
     "marked": "15.0.6",
     "proper-lockfile": "^4.1.2",
     "redis": "^6.0.0",
+    "signal-exit": "4.1.0",
     "socks": "2.8.10",
     "toml-eslint-parser": "1.0.3",
     "undici": "6.23.0",
