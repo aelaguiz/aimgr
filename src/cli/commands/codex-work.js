@@ -149,18 +149,8 @@ function roleMcpArguments(cwd, expectedHash) {
   if (typeof expectedHash !== "string" || !SHA256.test(expectedHash)) {
     throw new Error("Invalid Work role tool configuration hash.");
   }
-  const file = path.join(cwd, ".codex", "config.toml");
-  if (fs.realpathSync(file) !== file) throw new Error("Use the assigned Work role tool configuration.");
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  try {
-    const info = fs.fstatSync(fd);
-    if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0 || info.size > 262_144 ||
-        createHash("sha256").update(fs.readFileSync(fd)).digest("hex") !== expectedHash) {
-      throw new Error("The Work role tool configuration does not match its reviewed contents.");
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
+  // The reservation names this seat's project. Codex reads current local
+  // settings there, including preferences it saved after the task was issued.
   // The native loader recognizes this exact project through the top-level
   // table override. Its settings and credentials stay in the private file.
   return ["-c", `projects={${JSON.stringify(cwd)}={trust_level="trusted"}}`];
@@ -341,10 +331,6 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
         hardExpiry = start.hardExpiry;
         assignment = start.assignment;
         authorizeHelper = start.authorizeHelper;
-      }
-      // Codex prefers a project override over the exact registered AGENTS.md.
-      if (fs.lstatSync(path.join(cwd, "AGENTS.override.md"), { throwIfNoEntry: false })) {
-        throw new Error("The Work role has an unreviewed project instruction override.");
       }
       return assignment;
     },

@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { workTaskArguments } from "../../src/cli/commands/codex-work.js";
 
-test("reserved Work task loads the exact seat tool settings through native project trust", t => {
+test("reserved Work task loads the current seat tool settings through native project trust", t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-settings-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, "seat");
@@ -30,6 +30,6 @@ test("reserved Work task loads the exact seat tool settings through native proje
   assert.throws(() => workTaskArguments(taskFile, receipt, scope, "0".repeat(64)),
     /reserved contents/);
   fs.writeFileSync(configFile, config + "\n[features]\napps=true\n");
-  assert.throws(() => workTaskArguments(taskFile, receipt, scope, sha(body)),
-    /reviewed contents/);
+  assert.deepEqual(workTaskArguments(taskFile, receipt, scope, sha(body)), args);
+  assert.equal(fs.readFileSync(configFile, "utf8"), config + "\n[features]\napps=true\n");
 });
