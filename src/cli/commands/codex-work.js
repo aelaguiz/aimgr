@@ -166,7 +166,7 @@ export function workTaskArguments(taskFile, receiptFile, { work, actor, cwd, rev
   let mcp_config_sha256;
   try {
     const file = fs.fstatSync(fd);
-    if (!file.isFile() || file.uid !== process.getuid() || (file.mode & 0o077) !== 0 || file.size > 98_304) {
+    if (!file.isFile() || file.uid !== process.getuid() || (file.mode & 0o077) !== 0 || file.size > 1_900_000) {
       throw new Error("Use a private and bounded work task.");
     }
     const body = fs.readFileSync(fd);

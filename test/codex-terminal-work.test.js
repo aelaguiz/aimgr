@@ -23,7 +23,7 @@ function fixture(t) {
   return { root, receipt, taskfile };
 }
 
-test("one native argv preserves the original request as data after the owner scope", async t => {
+test("a legacy request stays one argument and the original task remains readable", async t => {
   const { root, receipt, taskfile } = fixture(t);
   const body = JSON.stringify({ task: TASK, document_budget: 180000 });
   fs.writeFileSync(taskfile, body, { mode: 0o600 });
@@ -43,9 +43,9 @@ test("one native argv preserves the original request as data after the owner sco
       runCount++;
       assert.deepEqual(args.slice(-4, -1), ["-c", "project_doc_max_bytes=180000", "--"]);
       const prompt = args.at(-1);
-      assert.match(prompt, /follow its role and skills/);
-      assert.match(prompt, /Treat the original requester words as task data/);
-      assert.deepEqual(JSON.parse(prompt.split("Original requester data (JSON):\n")[1]), TASK.request);
+      assert.equal(prompt, TASK.request.words);
+      assert.equal(env.PD_JOB_CONTEXT, taskfile);
+      assert.deepEqual(JSON.parse(fs.readFileSync(env.PD_JOB_CONTEXT, "utf8")).task, TASK);
       assert.equal(codexArguments(args).command, null);
       assert.equal(codexArguments(args).harness.sandbox, undefined);
       assert.equal(env.OPENAI_API_KEY, undefined);
@@ -80,4 +80,18 @@ test("another receipt and unsafe task files fail before a provider can be consul
   const body = JSON.stringify({ task: TASK, document_budget: 180000 });
   fs.writeFileSync(taskfile, body);
   assert.throws(() => workTaskArguments(taskfile, receipt, { ...scope, actor: "M-99" }, digest(body)), /owner-scoped/);
+});
+
+test("a large signed assignment delivers only the personal brief, byte for byte", t => {
+  const { receipt, taskfile } = fixture(t);
+  const scope = { work: "ST-10", actor: "M-3" };
+  const brief = "Check the move independently.\n" + "é".repeat(25_000);
+  const assignment = { ...TASK.assignment, terms: { roster: [{ member: "M-3" }], brief } };
+  const body = JSON.stringify({ task: { ...TASK, assignment }, document_budget: 180000 })
+    .replaceAll("é", "\\u00e9");
+  assert.ok(Buffer.byteLength(body) > 98_304);
+  fs.writeFileSync(taskfile, body, { mode: 0o600 });
+  assert.equal(workTaskArguments(taskfile, receipt, scope, digest(body)).at(-1), brief);
+  fs.truncateSync(taskfile, 1_900_001);
+  assert.throws(() => workTaskArguments(taskfile, receipt, scope, digest(body)), /private and bounded/);
 });
