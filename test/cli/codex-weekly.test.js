@@ -47,3 +47,16 @@ test("unknown or exhausted limits, unverified credits and incomplete measurement
     await reject({}, other);
   }
 });
+
+test("Business Pro Lite can use its weekly allowance with credits explicitly off", async () => {
+  const plan = { plan_type: "self_serve_business_prolite" };
+  requireSubscriptionAllowance(await measure({}, plan));
+  for (const other of [
+    { ...plan, credits: { has_credits: true, unlimited: false } },
+    { ...plan, credits: undefined },
+    { plan_type: "self_serve_business_usage_based" },
+  ]) {
+    const usage = await measure({}, other);
+    assert.throws(() => requireSubscriptionAllowance(usage), /subscription allowance/);
+  }
+});

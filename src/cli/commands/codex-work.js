@@ -16,7 +16,7 @@ import { fetchCodexUsageSnapshot } from "../../pool/usage.js";
 
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 const RECEIPT = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/;
-const PLANS = new Set(["promax", "pro", "team"]);
+const PLANS = new Set(["promax", "pro", "team", "self_serve_business_prolite"]);
 const EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
 const SHA256 = /^[0-9a-f]{64}$/;
 
