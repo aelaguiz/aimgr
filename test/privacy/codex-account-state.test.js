@@ -417,3 +417,45 @@ test("promoting new relative and absolute user skill links preserves their targe
     assert.equal(fs.readFileSync(path.join(entry, "SKILL.md"), "utf8"), "---\nname: linked-abs\n---\n");
   }
 });
+
+test("one account pruning its remote plugin cache cannot change another account's MCP plugins", t => {
+  const options = fixture(t);
+  const account = prepareCodexAccountState(options);
+  const shared = path.join(account.sharedHome, "plugins");
+  const markets = ["openai-curated-remote", "created-by-me-remote", "workspace-directory",
+    "workspace-shared-with-me", "workspace-shared-with-me-private", "workspace-shared-with-me-unlisted"];
+  for (const market of [...markets, "user-market"]) {
+    fs.mkdirSync(path.join(shared, "cache", market), { recursive: true });
+    fs.writeFileSync(path.join(shared, "cache", market, "installed"), "original");
+  }
+  fs.writeFileSync(path.join(shared, "cache", "registry.json"), "{}");
+  fs.mkdirSync(path.join(account.sharedHome, "marketplaces", "new-local"));
+  const build = account => prepareCodexBuildHome({ account, homeDir: options.homeDir, artifactSet: "b".repeat(64) });
+  const first = build(account);
+  const plugins = path.join(first.codexHome, "plugins");
+  fs.unlinkSync(plugins);
+  fs.symlinkSync(shared, plugins); // earlier releases pointed the whole tree here
+  build(account);
+  const second = build(prepareCodexAccountState({ ...options, accountId: "second" }));
+  const other = path.join(second.codexHome, "plugins");
+  for (const market of markets) {
+    const local = path.join(plugins, "cache", market);
+    const remote = path.join(other, "cache", market);
+    assert.equal(fs.existsSync(local), false);
+    fs.mkdirSync(local);
+    fs.mkdirSync(remote);
+    fs.writeFileSync(path.join(local, "installed"), "one");
+    fs.writeFileSync(path.join(remote, "installed"), "two");
+    fs.rmSync(remote, { recursive: true });
+    build(account);
+    assert.equal(fs.readFileSync(path.join(local, "installed"), "utf8"), "one");
+    assert.equal(fs.readFileSync(path.join(shared, "cache", market, "installed"), "utf8"), "original");
+  }
+  for (const dir of ["cache/user-market", "cache/openai-bundled", "cache/new-local", "data"]) {
+    assert.equal(fs.realpathSync(path.join(plugins, dir)), fs.realpathSync(path.join(other, dir)));
+  }
+  fs.unlinkSync(plugins);
+  fs.symlinkSync("unexpected", plugins);
+  assert.throws(() => build(account), /different owner/);
+  assert.equal(fs.readlinkSync(plugins), "unexpected");
+});

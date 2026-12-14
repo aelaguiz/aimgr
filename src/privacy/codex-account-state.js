@@ -12,7 +12,7 @@ export const CODEX_SHARED_INSTRUCTION_NAMES = Object.freeze(["AGENTS.md", "AGENT
 const SHARED_DIRECTORIES = ["skills", "agents", "rules", "memories", "memory", "sessions", "archived_sessions", "plugins", "marketplaces", "prompts", "thread-writer-locks"];
 export const CODEX_SHARED_STATE_NAMES = Object.freeze([...SHARED_DIRECTORIES, ...CODEX_SHARED_INSTRUCTION_NAMES, "history.jsonl", "session_index.jsonl"]);
 const SHARED = new Set(CODEX_SHARED_STATE_NAMES);
-const BUILD_SHARED_STATE_NAMES = Object.freeze(CODEX_SHARED_STATE_NAMES.filter(name => name !== "skills"));
+const BUILD_SHARED_STATE_NAMES = Object.freeze(CODEX_SHARED_STATE_NAMES.filter(name => name !== "skills" && name !== "plugins"));
 
 // MCP OAuth tokens are OS-user scoped, independent of account or settings
 // origin. Reuse native's ordinary default-home lock inodes so those sessions
@@ -498,6 +498,53 @@ export function superviseCodexBuildSkills({ account, debounceMs = 150 } = {}) {
   };
 }
 
+// Codex removes every unlisted plugin in these marketplaces during account
+// sync (core-plugins/remote/remote_installed_plugin_sync.rs). Sharing their
+// directories makes other accounts reinstall the bundles and restart MCP.
+const REMOTE_MARKETPLACES = new Set([
+  "openai-curated-remote", "created-by-me-remote", "workspace-directory",
+  "workspace-shared-with-me", "workspace-shared-with-me-private", "workspace-shared-with-me-unlisted",
+]);
+
+export function prepareCodexBuildPlugins({ codexHome, sharedHome }) {
+  const shared = path.join(sharedHome, "plugins");
+  const plugins = path.join(codexHome, "plugins");
+  const local = path.join(codexHome, ".aim-plugins");
+  const cache = path.join(local, "cache");
+  const sharedCache = path.join(shared, "cache");
+  for (const dir of [local, cache]) {
+    try { fs.mkdirSync(dir, { mode: 0o700 }); }
+    catch (error) { if (error.code !== "EEXIST") throw error; }
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.uid !== process.getuid()) throw new Error("Invalid private Codex plugin directory.");
+  }
+  // Local installations and plugin data stay shared. Keep remote staging and
+  // all six account-managed catalogs private, even on first use.
+  for (const name of ["data", ".plugin-appserver"]) {
+    const target = path.join(shared, name);
+    if (name === "data") fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+    if (lstatOrNull(target)) codexStateLink(path.join(local, name), target);
+  }
+  const marketplaces = new Set(["openai-bundled", "openai-curated", "openai-primary-runtime",
+    ...readDirNamesOrEmpty(sharedCache)]);
+  const sources = path.join(sharedHome, "marketplaces");
+  for (const name of readDirNamesOrEmpty(sources)) {
+    if (isAccessibleDirectory(path.join(sources, name))) marketplaces.add(name);
+  }
+  for (const name of marketplaces) {
+    if (name.startsWith(".") || REMOTE_MARKETPLACES.has(name.toLowerCase())) continue;
+    const entry = path.join(cache, name);
+    if (lstatOrNull(entry)?.isDirectory()) continue; // Preserve locally installed marketplaces.
+    const target = path.join(sharedCache, name);
+    if (lstatOrNull(target) && !isAccessibleDirectory(target)) continue;
+    fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+    codexStateLink(entry, target);
+  }
+  // Publish the completed tree without a missing-link window for live sessions.
+  if (linkTargetOrNull(plugins) === shared) replaceWithSymlink(plugins, local);
+  codexStateLink(plugins, local);
+}
+
 export function prepareCodexBuildHome({ account, homeDir, artifactSet }) {
   if (!account?.accountRoot || !account?.sharedHome || !account?.accountId || !account?.environmentId) {
     throw new Error("Codex build home requires prepared account state.");
@@ -532,6 +579,7 @@ export function prepareCodexBuildHome({ account, homeDir, artifactSet }) {
   for (const name of BUILD_SHARED_STATE_NAMES) {
     codexStateLink(path.join(codexHome, name), path.join(account.sharedHome, name));
   }
+  prepareCodexBuildPlugins({ codexHome, sharedHome: account.sharedHome });
   const buildAccount = Object.freeze({ ...account, codexHome, artifactSet });
   // Keep $CODEX_HOME/skills/.system isolated per Codex artifact build so mixed
   // builds on the same Mac never overwrite each other's bundled skills or

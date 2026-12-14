@@ -228,6 +228,8 @@ test("mixed Codex artifact builds on one account use isolated build homes and ke
       assert.equal(fs.readlinkSync(path.join(skillsDir, "linked-skill")), path.join(sharedSkills, "linked-skill"));
       assert.equal(fs.existsSync(path.join(skillsDir, "shared")), false);
       assert.equal(fs.readFileSync(path.join(inv.prepared.codexHome, "AGENTS.md"), "utf8"), "standing rules\n");
+      assert.ok(inv.inputs.writes.includes(path.join(homeDir, ".codex", "plugins")));
+      assert.ok(inv.inputs.writes.includes(path.join(inv.prepared.codexHome, ".aim-plugins")));
       assert.ok(inv.inputs.writes.includes(sharedSkills), "shared user skills root remains writable");
       assert.ok(inv.inputs.writes.includes(linkedSkillTarget), "symlinked user skills remain writable");
       assert.equal(inv.args[2], fs.realpathSync(inv.prepared.codexHome));

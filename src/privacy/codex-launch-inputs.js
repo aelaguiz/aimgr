@@ -189,6 +189,9 @@ export function resolveCodexLaunchInputs({ prepared, parsedArgs, homeDir, env, m
       } catch (error) { if (error.code !== "ENOENT") throw error; }
     }
   }
+  // The build-local plugin tree links local marketplaces and user data
+  // back into the same shared plugins directory granted before isolation.
+  if (prepared.artifactSet) add(writes, path.join(prepared.sharedHome, "plugins"));
   // Instructions can first appear after launch. Grant only these known targets,
   // without resolving their deliberately dangling private-home links or exposing
   // the shared home (which can still contain legacy primary credentials).
