@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import lockfile from "proper-lockfile";
 import { resolveCodexWatchThresholdPct } from "../../core/watch-options.js";
 import { resolveCodexWatchIntervalSeconds } from "../../core/watch-options.js";
@@ -110,6 +110,31 @@ export function withCodexServiceTier(args) {
   return setsTier ? args : [...STANDARD_TIER, ...args];
 }
 
+// A watcher can resume a pod directly, without the pod command that supplied
+// the original skill flags. Codex ignores project-level skill selectors.
+// Use the installed Pod Base renderer, never code from the session directory.
+function podResumeArgs(args, homeDir) {
+  const parsed = codexArguments(args);
+  if (parsed.inspection || !["resume", "fork"].includes(parsed.execSubcommand ?? parsed.command)
+      || !fs.existsSync(path.join(parsed.cwd, ".pod-skills.json"))) return args;
+
+  const renderer = path.join(homeDir, ".devcluster", "pod-dashboard", "fleet", "pod_codex_skills.py");
+  const flags = execFileSync("python3", ["-I", "-B", "-c",
+    'import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])["launch_args"](sys.argv[2])))',
+    renderer, parsed.cwd], { encoding: "utf8" });
+  // A watcher may also have copied the old seat's flags. Replace only the
+  // settings Pod Base supplies, leaving the model, prompt and other flags alone.
+  const fresh = JSON.parse(flags);
+  const keys = new Set(fresh.filter((_, i) => i % 2).map(value => value.split("=", 1)[0]));
+  const kept = [...args];
+  const options = parsed.optionSpans.filter(option => option.kind === "config");
+  for (let i = options.length - 1; i >= 0; i--) {
+    const { start, end } = options[i];
+    if (keys.has(parsed.config[i].split("=", 1)[0].trim())) kept.splice(start, end - start);
+  }
+  return [...fresh, ...kept];
+}
+
 function codexRunArgs({ positional, afterDoubleDash, homeDir, budget = false }) {
   const passthrough = resolveCodexModelArgs(Array.isArray(afterDoubleDash) ? afterDoubleDash : [], { homeDir });
   const subcmd = String(positional[1] ?? "").trim().toLowerCase();
@@ -120,9 +145,9 @@ function codexRunArgs({ positional, afterDoubleDash, homeDir, budget = false }) 
   const defaults = budget ? ["--yolo"] : ["-p", "yolo"];
   if (requestedResume) {
     const sessionId = subcmd === "resume" ? positional[2] : positional[3];
-    return withCodexServiceTier([...defaults, "resume", ...(sessionId ? [String(sessionId)] : []), ...passthrough]);
+    return withCodexServiceTier(podResumeArgs([...defaults, "resume", ...(sessionId ? [String(sessionId)] : []), ...passthrough], homeDir));
   }
-  return withCodexServiceTier(passthrough.length > 0 ? passthrough : defaults);
+  return withCodexServiceTier(podResumeArgs(passthrough.length > 0 ? passthrough : defaults, homeDir));
 }
 
 // Keep the selected account's prepared home through launch and handoff.
@@ -482,6 +507,8 @@ async function handleRedisCodexResumeFresh(context) {
     return;
   }
 
+  const args = withCodexServiceTier(podResumeArgs(["-p", profileName, "resume", plan.newId, ...passthrough], homeDir));
+
   // 2. Rotate: a blocked pool must not leave a stray thread behind.
   const activation = await activateCodexForContext(context);
   if (activation.activated.status === "blocked") {
@@ -536,7 +563,6 @@ async function handleRedisCodexResumeFresh(context) {
       });
 
   // 6. Launch the new thread on the rotated account.
-  const args = withCodexServiceTier(["-p", profileName, "resume", plan.newId, ...passthrough]);
   const { label, previousLabel } = activation.activated.receipt;
   const noteOutput = args.includes("--json") ? context.stderr : stdout;
   if (activation.accountNote) noteOutput.write(`[aim] ${formatAccountNote({ provider: OPENAI_CODEX_PROVIDER, label, note: activation.accountNote })}\n`);

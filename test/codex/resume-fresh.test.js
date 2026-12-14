@@ -493,3 +493,35 @@ test("resume-fresh refuses bad ids but copies threads that spawned subagents", a
     assert.match(out, /1 child thread id\(s\) retired/);
   });
 });
+
+test("direct Codex resumes in a pod use its installed skill selection once", async () => {
+  const { home, connectRedisStoreImpl, probeUsageSnapshotsByProviderImpl } = await setup();
+  const seat = path.join(home, "seat");
+  const fleet = path.join(home, ".devcluster", "pod-dashboard", "fleet");
+  fs.mkdirSync(seat);
+  fs.mkdirSync(fleet, { recursive: true });
+  fs.writeFileSync(path.join(seat, ".pod-skills.json"), JSON.stringify({ names: ["example"] }));
+  fs.writeFileSync(path.join(fleet, "pod_codex_skills.py"), `
+import json, pathlib
+def launch_args(home):
+    assert json.loads((pathlib.Path(home)/".pod-skills.json").read_text())["names"] == ["example"]
+    return ["-c", "skills.config=[{name='outside',enabled=false}]"]
+`);
+  async function launch(action, ...args) {
+    let flags;
+    await runCli(["codex", action, SOURCE_THREAD, "--home", home, "--", "-C", seat, ...args], {
+      connectRedisStoreImpl, probeUsageSnapshotsByProviderImpl,
+      spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "" }),
+      runCodexInteractiveImpl: async request => {
+        flags = request.args;
+        return { code: 0, signal: null };
+      },
+    });
+    assert.ok(flags.includes("resume"));
+    return flags.filter(arg => arg.startsWith("skills.config="));
+  }
+  const expected = ["skills.config=[{name='outside',enabled=false}]"];
+  assert.deepEqual(await launch("resume-fresh"), expected);
+  assert.deepEqual(await launch("resume"), expected);
+  assert.deepEqual(await launch("resume", "-c", "skills.config=[]"), expected);
+});
