@@ -233,8 +233,10 @@ class ReleaseTests(unittest.TestCase):
         scripts = self.release / 'scripts'
         scripts.mkdir(parents=True)
         (self.release / '.aimgr-release').touch()
-        (self.release / 'skills/aimgr').mkdir(parents=True)
-        (self.release / 'skills/aimgr/SKILL.md').write_text('fixture skill')
+        for name in ('aimgr', 'agent-upgrade-test', 'another-package'):
+            skill = self.release / 'skills' / name
+            skill.mkdir(parents=True)
+            (skill / 'SKILL.md').write_text(f'{name} fixture skill')
         self.env = dict(os.environ, HOME=str(self.home), AIMGR_DATA_HOME=str(self.data),
                         XDG_BIN_HOME=str(self.home / 'wrappers'), AIMGR_NODE_BIN=str(self.bin / 'node'),
                         PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
@@ -296,6 +298,44 @@ done
     def run_check(self):
         return subprocess.run(['bash', str(self.checkout / 'scripts/check-install.sh')],
                               env=self.env, capture_output=True, text=True)
+
+    def test_install_and_check_only_use_aimgr_on_repeat(self):
+        global_skills = self.home / '.agents/skills'
+        claude_skills = self.home / '.claude/skills'
+        for _ in range(2):
+            result = self.run_install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(path.name for path in global_skills.iterdir()), ['aimgr'])
+            self.assertEqual(sorted(path.name for path in claude_skills.iterdir()), ['aimgr'])
+            self.assertEqual((claude_skills / 'aimgr').resolve(), global_skills / 'aimgr')
+            result = self.run_check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_install_repairs_aimgr_and_leaves_other_skills_alone(self):
+        previous = self.home / '.agents/skills/agent-upgrade-test/SKILL.md'
+        previous.parent.mkdir(parents=True)
+        previous.write_text('previous installation')
+        claude_skills = self.home / '.claude/skills'
+        claude_skills.mkdir(parents=True)
+        (claude_skills / 'agent-upgrade-test').symlink_to('../../.agents/skills/agent-upgrade-test')
+        old_link = claude_skills / 'another-package'
+        old_link.symlink_to('missing-package')
+        (claude_skills / 'aimgr').symlink_to('missing-aimgr')
+
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(previous.read_text(), 'previous installation')
+        self.assertEqual((claude_skills / 'agent-upgrade-test' / 'SKILL.md').resolve(), previous)
+        self.assertEqual(old_link.readlink(), Path('missing-package'))
+        installed = claude_skills / 'aimgr' / 'SKILL.md'
+        self.assertEqual(installed.read_bytes(), (self.release / 'skills/aimgr/SKILL.md').read_bytes())
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        installed.write_text('outdated aimgr')
+        result = self.run_check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('.agents/skills/aimgr differs from the release', result.stderr)
 
     def test_fresh_install_activates_runtimes_before_wrappers_and_repeat_keeps_identity(self):
         first = self.run_install()

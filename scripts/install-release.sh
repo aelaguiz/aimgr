@@ -13,7 +13,7 @@
 #      Linux refuses while any Claude session runs, and nothing here stops one.
 #      Provision a missing Claude environment identity even when activation is unnecessary.
 #   3. Point `aim` and `aimgr` at the release (scripts/install-local-bin.sh).
-#   4. Install the release's skills into ~/.agents/skills, linked from ~/.claude/skills.
+#   4. Install the aimgr skill into ~/.agents/skills, linked from ~/.claude/skills.
 #   5. Run AI Manager's launchd services through `aim` and restart the long-running ones, and
 #      point the plain `claude` command at the active reviewed Claude.
 #
@@ -81,27 +81,24 @@ sudo -n /usr/bin/python3 -I "$release/scripts/install-claude-runtime.py" --ensur
 # 3. aim and aimgr, and the Codex shortcuts.
 AIMGR_NODE_BIN="$node_bin" bash "$release/scripts/install-local-bin.sh" >/dev/null
 
-# 4. The skills.
+# 4. The aimgr skill.
 mkdir -p "$HOME/.agents/skills" "$HOME/.claude/skills"
-for skill in "$release"/skills/*/; do
-  name="$(basename -- "$skill")"
-  dest="$HOME/.agents/skills/$name"
-  staged="$(mktemp -d "$HOME/.agents/skills/.$name.XXXXXX")"
-  cp -R "$skill." "$staged/"
-  chmod 755 "$staged"
-  if [[ -e $dest || -L $dest ]]; then
-    old="$HOME/.agents/skills/.$name.old-$$"
-    mv -- "$dest" "$old"
-    mv -- "$staged" "$dest"
-    rm -rf -- "$old"
-  else
-    mv -- "$staged" "$dest"
-  fi
-  link="$HOME/.claude/skills/$name"
-  if [[ -L $link || ! -e $link ]]; then
-    ln -sfn "../../.agents/skills/$name" "$link"
-  fi
-done
+dest="$HOME/.agents/skills/aimgr"
+staged="$(mktemp -d "$HOME/.agents/skills/.aimgr.XXXXXX")"
+cp -R "$release/skills/aimgr/." "$staged/"
+chmod 755 "$staged"
+if [[ -e $dest || -L $dest ]]; then
+  old="$HOME/.agents/skills/.aimgr.old-$$"
+  mv -- "$dest" "$old"
+  mv -- "$staged" "$dest"
+  rm -rf -- "$old"
+else
+  mv -- "$staged" "$dest"
+fi
+link="$HOME/.claude/skills/aimgr"
+if [[ -L $link || ! -e $link ]]; then
+  ln -sfn "../../.agents/skills/aimgr" "$link"
+fi
 
 # 5. Services and the plain claude command.
 /usr/bin/python3 -I "$release/scripts/follow-release.py" "$bin_dir" "$runtime_root"

@@ -32,11 +32,9 @@ agy_bundle="$("$bin_dir/aim" agy privacy status --json 2>/dev/null |
   /usr/bin/python3 -I "$release/scripts/choose-runtime.py" agy "$data/runtime-bundles" /opt/aimgr-agy-runtime)"
 [[ -z $agy_bundle ]] || fail "the reviewed Antigravity runtime in $agy_bundle is not active"
 
-for skill in "$release"/skills/*/; do
-  name="$(basename -- "$skill")"
-  diff -rq "$skill" "$HOME/.agents/skills/$name" >/dev/null 2>&1 || fail "$HOME/.agents/skills/$name differs from the release"
-  [[ -e $HOME/.claude/skills/$name ]] || fail "$HOME/.claude/skills/$name is missing"
-done
+skill="$HOME/.agents/skills/aimgr"
+diff -rq "$release/skills/aimgr" "$skill" >/dev/null 2>&1 || fail "$skill differs from the release"
+[[ -e $HOME/.claude/skills/aimgr ]] || fail "$HOME/.claude/skills/aimgr is missing"
 
 # Every long-running AI Manager service runs through aim and is up.
 if [[ $(uname) == Darwin ]]; then

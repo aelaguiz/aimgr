@@ -35,7 +35,7 @@ last commit that passed if either fails. The installer:
    when its bundle does not need activation. A Mac keeps its running sessions. Linux Claude
    activation refuses while any Claude session runs; the installer never stops one.
 3. Points `aim` and `aimgr` at the release with `scripts/install-local-bin.sh`.
-4. Copies the release's skills into `~/.agents/skills`, linked from `~/.claude/skills`.
+4. Copies only the `aimgr` skill into `~/.agents/skills/aimgr`, linked from `~/.claude/skills`.
 5. Runs AI Manager's launchd services through `aim`, restarts the long-running ones, and links
    the plain `claude` command to the active reviewed Claude.
 
@@ -45,8 +45,8 @@ A newly approved runtime reaches a machine when its bundle is copied into
 Before installing or updating the Claude launcher by hand, follow
 [Installing a reviewed Claude runtime](#installing-a-reviewed-claude-runtime-without-interrupting-coding).
 
-For a new Claude release, invoke **`$agent-upgrade-test`**: “Sandbox-test Claude
-version X before we approve it.” The [skill](skills/agent-upgrade-test/SKILL.md)
+For a new Claude release, point your agent at [`skills/agent-upgrade-test/SKILL.md`](skills/agent-upgrade-test/SKILL.md)
+and ask it to sandbox-test Claude version X before approval. The skill
 teaches the agent to investigate how information reaches Anthropic, pursue
 unexpected behavior and distinguish new exposure from accepted risks. Existing
 offsite tests preserve known privacy and workflow guarantees; they do not limit
@@ -56,12 +56,9 @@ It currently supports Claude only; testing and review do not grant normal-use
 approval. Its [plan and accepted-risk audit](docs/aelaguiz/AGENT_UPGRADE_TEST_SKILL_PLAN_2026-11-02.md)
 record the scope and validation.
 
-Install the `skills/agent-upgrade-test` directory into the established local skill
-store (`~/.agents/skills/agent-upgrade-test`) and expose it to the desired runtime's
-skill directory. Keep `skill-authoring` (including its shared orchestration policy)
-and `model-routing` installed alongside the existing skill collection. The package
-locates a separate aimgr checkout and does not depend on its own installed path
-being inside this repository. It does not install or launch Claude.
+The review also uses `skill-authoring` (including its shared orchestration policy)
+and `model-routing`. The package locates a separate aimgr checkout and can be
+loaded from a path outside this repository.
 
 Configure every machine with the same authenticated TLS URL and key prefix. Obtain the password from the Redis Cloud console or copy the private Redis configuration from an already attached host. Replace the example hostname, port and password below with the private connection details; never commit the real URL.
 
@@ -1103,16 +1100,16 @@ launch a session, see which accounts are available, and choose an available one 
 are busy or rate-limited. It deliberately omits the credential, enrollment, Redis-admin, and
 routine surfaces, and it tells agents never to run them.
 
-Install it globally on a machine with [`npx skills`](https://github.com/vercel-labs/skills):
+For a standalone global install, select the `aimgr` package with
+[`npx skills`](https://github.com/vercel-labs/skills).
 
 ```bash
-npx skills add aelaguiz/aimgr -g -a '*'
+npx skills add aelaguiz/aimgr --skill aimgr -g -a '*'
 ```
 
-That materializes the skill in the canonical store at `~/.agents/skills/aimgr/` and symlinks it
-into every installed agent's directory (`~/.claude/skills/`, `~/.codex/skills/`, and so on), so
-one update refreshes all of them. Limit the fan-out with `-a claude-code -a codex` instead of
-`-a '*'`.
+Codex reads the package from `~/.agents/skills/aimgr/`. The installer links it into
+`~/.claude/skills/aimgr` for Claude Code. To select just those agents, replace `-a '*'`
+with `-a claude-code -a codex`.
 
 Refresh after a change lands:
 
@@ -1126,7 +1123,7 @@ Installs read the **pushed** GitHub state, so a local edit is not live until it 
 pushed. To test an unpushed change, install from the working copy:
 
 ```bash
-npx skills add /path/to/aimgr -s aimgr -g -a '*' -y
+npx skills add /path/to/aimgr --skill aimgr -g -a '*' -y
 ```
 
 ### Known issue: the Claude Code symlink on machines with managed Claude homes
