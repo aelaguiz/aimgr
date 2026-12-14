@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { durableCodexWrite, durableCodexMkdir } from "../io/codex-state-io.js";
+import { codexStateIO, durableCodexWrite, durableCodexMkdir } from "../io/codex-state-io.js";
 import { writeJsonFileIfChanged } from "../io/json-store.js";
 import { readCodexInstallationId } from "../targets/codex-installation-id.js";
 import { normalizeLabel } from "../core/normalize.js";
@@ -178,16 +178,31 @@ export function prepareCodexBudgetAccountState({ homeDir, label, createdAt, envi
   return Object.freeze({ ...prepared, installationId: readCodexInstallationId({ codexHome }) });
 }
 
-export function codexStateLink(file, target) {
-  try {
-    const stat = fs.lstatSync(file);
+export function codexStateLink(file, target, { settings = false, helperPath } = {}) {
+  const stat = lstatOrNull(file);
+  if (stat) {
+    // A save by rename can replace the build's settings link. Swap it back
+    // atomically, keeping the displaced inode (including any outstanding writes).
+    // Never publish an older snapshot over shared settings or grant project trust.
+    if (settings && /^(?:[A-Za-z0-9_-]+\.)?config\.toml$/.test(path.basename(file))
+        && stat.isFile() && stat.uid === process.getuid() && stat.nlink === 1) {
+      const backup = path.join(path.dirname(file), `.recovered-${randomUUID()}-${path.basename(file)}`);
+      fs.symlinkSync(target, backup);
+      try {
+        codexStateIO({ operation: "exchange", target: file, staged: backup }, { helperPath });
+      } finally {
+        // A failed exchange or another launch repairing first leaves a link.
+        if (lstatOrNull(backup)?.isSymbolicLink() && fs.readlinkSync(backup) === target) fs.unlinkSync(backup);
+      }
+      return;
+    }
     if (!stat.isSymbolicLink() || path.resolve(path.dirname(file), fs.readlinkSync(file)) !== target) {
       throw new Error(`Codex state entry has a different owner: ${file}`);
     }
     return;
-  } catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
   try { fs.symlinkSync(target, file); }
-  catch (error) { if (error.code !== "EEXIST") throw error; codexStateLink(file, target); }
+  catch (error) { if (error.code !== "EEXIST") throw error; codexStateLink(file, target, { settings, helperPath }); }
 }
 
 export function prepareCodexAccountState({ homeDir, env = {}, accountId, label, environment, memberBinding, legacyMember }) {

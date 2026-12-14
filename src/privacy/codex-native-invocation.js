@@ -163,7 +163,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     const managed = inspectManagedPolicy({ artifact, credential: local.credential });
     const entries = (inspectionOnly || modelOnly || budget ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {
       const entry = codexSettingsView({ base: account.base, source: path.join(account.sharedHome, name), home: homeDir });
-      codexStateLink(path.join(effectiveAccount.codexHome, name), entry.view);
+      codexStateLink(path.join(effectiveAccount.codexHome, name), entry.view, { settings: true, helperPath: artifact.stateIO });
       return entry;
     });
     if (entries.length) supervisor = await superviseCodexSettings(entries, { onWarning, onError,

@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Recover Codex launches when a file replaces the settings link](test/privacy/codex-native-invocation.test.js).** The launcher preserves the original file and restores shared settings for the default configuration and named profiles.
+
 - **[Choose which installed skills a Codex launch can use](https://github.com/aelaguiz/aimgr/issues/99).** A workspace can hide retired skills for one invocation while the account keeps its usual choices elsewhere.
 
 - **[Codex sessions print "settings reload failed: Lock file is already being held" when many run on one machine — #71](https://github.com/aelaguiz/aimgr/issues/71).** Every session reloads on any file change in `~/.codex`; ignoring unrelated files ends the noise.

@@ -7,10 +7,52 @@ import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { prepareCodexNativeInvocation as prepareInvocation } from "../../src/privacy/codex-native-invocation.js";
 import { resolveCodexLaunchInputs } from "../../src/privacy/codex-launch-inputs.js";
-import { prepareCodexAccountState } from "../../src/privacy/codex-account-state.js";
+import { prepareCodexAccountState, prepareCodexBuildHome } from "../../src/privacy/codex-account-state.js";
 
 const prepareCodexNativeInvocation = options => prepareInvocation({
   resolveInputs: inputs => resolveCodexLaunchInputs({ ...inputs, workingDirectories: [] }), ...options,
+});
+
+test("launch recovers replaced settings links without overwriting shared settings or relaxing auth checks", async t => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codex-recover-")));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const environment = { binding: "a".repeat(64) };
+  const prepared = { ...prepareCodexAccountState({ homeDir, accountId: "api-provider:deepseek", label: "fixture", environment }), keyBacked: true };
+  const policy = path.join(homeDir, "policy.json");
+  fs.writeFileSync(policy, JSON.stringify({ schema: 1, version: "test", platform: process.platform, arch: process.arch,
+    settingsManifest: 1, sourceCommit: "b".repeat(40) }));
+  const artifact = { command: "/synthetic/codex", launcher: "/synthetic/launcher", artifactSet: "c".repeat(64),
+    version: "test", policy, readPaths: [], stateIO: fileURLToPath(new URL("../../native/codex/state_io.py", import.meta.url)) };
+  const { codexHome } = prepareCodexBuildHome({ account: prepared, homeDir, artifactSet: artifact.artifactSet });
+  const launch = () => prepareCodexNativeInvocation({ prepared, homeDir, cwd: homeDir, args: ["-p", "sample"], environment,
+    env: { HOME: homeDir, PATH: "/usr/bin:/bin" }, admitArtifact: () => artifact,
+    inspectManagedPolicy: () => ({ files: [] }),
+    nativeInputs: async () => ({ cwd: homeDir, reads: [], writes: [], database_roots: [prepared.sharedHome], mcp_store: "file" }),
+  });
+  const names = ["config.toml", "sample.config.toml"];
+  for (const name of names) {
+    fs.writeFileSync(path.join(prepared.sharedHome, name), 'model = "shared"\n');
+    fs.writeFileSync(path.join(codexHome, name), 'model = "local"\n', { mode: 0o600 });
+  }
+  await (await launch()).close();
+  await (await launch()).close();
+  const copies = fs.readdirSync(codexHome).filter(name => name.startsWith(".recovered-"));
+  assert.equal(copies.length, 2);
+  for (const name of names) {
+    assert.equal(fs.lstatSync(path.join(codexHome, name)).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(path.join(prepared.sharedHome, name), "utf8"), 'model = "shared"\n');
+    assert.equal(fs.readFileSync(path.join(codexHome, copies.find(copy => copy.endsWith("-" + name))), "utf8"), 'model = "local"\n');
+  }
+  const config = path.join(codexHome, "config.toml");
+  fs.unlinkSync(config);
+  fs.symlinkSync("unexpected", config);
+  await assert.rejects(launch(), /different owner.*config.toml/);
+  assert.equal(fs.readlinkSync(config), "unexpected");
+  const auth = path.join(codexHome, "auth.json");
+  fs.unlinkSync(auth);
+  fs.writeFileSync(auth, "{}");
+  await assert.rejects(launch(), /different owner.*auth.json/);
+  assert.equal(fs.readFileSync(auth, "utf8"), "{}");
 });
 
 test("relative --cd is projected once while native retains its original process cwd and arguments", async t => {
