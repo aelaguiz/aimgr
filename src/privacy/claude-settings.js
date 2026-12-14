@@ -142,7 +142,7 @@ export function inspectClaudeArguments(args) {
     }
     index = eagerValueEnd(args, index);
   }
-  const options = [], settings = [], optionValues = {};
+  const options = [], settings = [], optionValues = {}, projectSettingOptions = [];
   let selectedCommand = null, commandAfterDelimiter = false;
   const registration = !eagerPrint || eagerUri;
   function scan(items, agents = false) {
@@ -154,6 +154,9 @@ export function inspectClaudeArguments(args) {
       options.push(flag);
       const value = offset !== undefined ? args[item.index].slice(offset) : valueItem?.text;
       if (value !== undefined) (optionValues[flag] ??= []).push(value);
+      if (flag === "--project-config-root" || flag === "--setting-sources") {
+        projectSettingOptions.push({ flag, start: item.index, end: (valueItem?.index ?? item.index) + 1 });
+      }
       if (flag === "--settings") {
         settings.push(offset === undefined
           ? { index: item.index, valueIndex: valueItem.index, value: valueItem.text }
@@ -219,7 +222,7 @@ export function inspectClaudeArguments(args) {
   if (eager.some(span => !actual.has(spanKey(span)))) {
     fail("the arguments give --settings conflicting native meanings; use unambiguous full options");
   }
-  return { settings, selectedSettings: eager.at(-1)?.value, options, optionValues, selectedCommand,
+  return { settings, selectedSettings: eager.at(-1)?.value, options, optionValues, projectSettingOptions, selectedCommand,
     commandAfterDelimiter, eagerPrint, eagerUri, eagerManagedSettings, eagerRestricted, eagerBackground,
     eagerDetachedVerb: eagerDetachedVerb(args) };
 }

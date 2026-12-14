@@ -8,6 +8,7 @@ import {
   withAgyConnection,
 } from "../../credentials/agy-local.js";
 import { resumeFreshAgy } from "./agy-resume-fresh.js";
+import { runWithAgyPodSkills } from "./pod-skills.js";
 import { inspectAgyRuntime } from "../../privacy/agy-artifacts.js";
 import { runAgyNative } from "../../privacy/agy-native-invocation.js";
 import { readAimgrConfig } from "../../config/aimgr-config.js";
@@ -107,10 +108,15 @@ export async function handleAgy(context) {
 
   const launch = context.runAgyNativeImpl ?? runAgyNative;
   const runNative = async (request) => {
-    if (!keyFor(request.label)) return launch(request);
-    const record = await withStore(store => readApiCredentialRecord(store, { provider: GEMINI_API_PROVIDER, label: request.label }));
-    if (!record?.credential?.apiKey) throw new Error("Gemini API key is no longer enrolled.");
-    return launch({ ...request, geminiApiKey: record.credential.apiKey });
+    if (keyFor(request.label)) {
+      const record = await withStore(store => readApiCredentialRecord(store, { provider: GEMINI_API_PROVIDER, label: request.label }));
+      if (!record?.credential?.apiKey) throw new Error("Gemini API key is no longer enrolled.");
+      request = { ...request, geminiApiKey: record.credential.apiKey };
+    }
+    if (!request.modelOnly && ["run", "resume"].includes(request.operation)) {
+      return runWithAgyPodSkills(request, launch);
+    }
+    return launch(request);
   };
   const invocation = { operation, cwd, homeDir, config, env, stdout, stderr };
   if (fresh) {

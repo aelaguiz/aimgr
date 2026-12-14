@@ -494,8 +494,9 @@ test("resume-fresh refuses bad ids but copies threads that spawned subagents", a
   });
 });
 
-test("direct Codex resumes in a pod use its installed skill selection once", async () => {
+test("direct Codex sessions in a pod use its installed skill selection once", async (t) => {
   const { home, connectRedisStoreImpl, probeUsageSnapshotsByProviderImpl } = await setup();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const seat = path.join(home, "seat");
   const fleet = path.join(home, ".devcluster", "pod-dashboard", "fleet");
   fs.mkdirSync(seat);
@@ -507,23 +508,74 @@ def launch_args(home):
     assert json.loads((pathlib.Path(home)/".pod-skills.json").read_text())["names"] == ["example"]
     return ["-c", "skills.config=[{name='outside',enabled=false}]"]
 `);
-  async function launch(action, ...args) {
+  async function launch(action, args) {
     let flags;
-    await runCli(["codex", action, SOURCE_THREAD, "--home", home, "--", "-C", seat, ...args], {
+    await runCli(["codex", ...action, "--home", home, "--", ...args], {
       connectRedisStoreImpl, probeUsageSnapshotsByProviderImpl,
+      env: {},
       spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "" }),
       runCodexInteractiveImpl: async request => {
         flags = request.args;
         return { code: 0, signal: null };
       },
     });
-    assert.ok(flags.includes("resume"));
-    return flags.filter(arg => arg.startsWith("skills.config="));
+    assert.ok(flags);
+    return flags;
   }
-  const expected = ["skills.config=[{name='outside',enabled=false}]"];
-  assert.deepEqual(await launch("resume-fresh"), expected);
-  assert.deepEqual(await launch("resume"), expected);
-  assert.deepEqual(await launch("resume", "-c", "skills.config=[]"), expected);
+  const standardTier = ["-c", 'service_tier="default"'];
+  const selection = "skills.config=[{name='outside',enabled=false}]";
+  const podFlags = [...standardTier, "-c", selection];
+
+  await t.test("resumes replace stale selection", async () => {
+    for (const action of ["resume-fresh", "resume"]) {
+      const flags = await launch([action, SOURCE_THREAD], ["-C", seat, "-c", "skills.config=[]"]);
+      assert.ok(flags.includes("resume"));
+      assert.deepEqual(flags.filter(arg => arg.startsWith("skills.config=")), [selection]);
+    }
+  });
+
+  await t.test("fresh exec finds the pod marker in its current directory", async () => {
+    const previousCwd = process.cwd();
+    process.chdir(seat);
+    try {
+      const args = ["exec", "--skip-git-repo-check", "prompt with spaces\nand a newline"];
+      assert.deepEqual(await launch(["run"], args), [...podFlags, ...args]);
+      const ordinary = ["-C", home, "--config=skills.config=[]", ...args];
+      assert.deepEqual(await launch(["run"], ordinary), [...standardTier, ...ordinary]);
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  await t.test("a scratch helper uses the containing seat and keeps its own working directory", async () => {
+    const scratch = path.join(seat, "scratch", "job");
+    fs.mkdirSync(scratch, { recursive: true });
+    const args = ["exec", "--skip-git-repo-check", "-C", scratch, "read brief.md"];
+    assert.deepEqual(await launch(["run"], args),
+      [...podFlags, "-c", 'project_root_markers=[".git",".pod-skills.json"]', ...args]);
+    const elsewhere = path.join(seat, "other");
+    fs.symlinkSync(home, elsewhere, "dir");
+    const outside = ["-C", elsewhere, "exec", "ordinary"];
+    assert.deepEqual(await launch(["run"], outside), [...standardTier, ...outside]);
+    fs.mkdirSync(path.join(scratch, ".git"));
+    assert.deepEqual(await launch(["run"], args), [...standardTier, ...args]);
+  });
+
+  await t.test("fresh interactive and review use the effective directory and replace stale flags", async () => {
+    for (const args of [["-m", "gpt-6.3-astra", "prompt"], ["review", "--uncommitted"], ["e", "review", "--uncommitted"]]) {
+      const effective = [`--cd=${seat}`, ...args];
+      assert.deepEqual(await launch(["run"], ["--config=skills.config=[]", ...effective]), [...podFlags, ...effective]);
+    }
+  });
+
+  await t.test("inspection, non-session and model-only requests preserve their arguments", async () => {
+    for (const args of [["exec", "--help"], ["features", "list"]]) {
+      const effective = ["-C", seat, ...args];
+      assert.deepEqual(await launch(["run"], effective), [...standardTier, ...effective]);
+    }
+    const args = ["-C", seat, "exec", "prompt"];
+    assert.deepEqual(await launch(["run", "--model-only"], args), [...standardTier, ...args]);
+  });
 });
 
 test("resume-fresh carries a dated Pod Base assignment locally before the new thread runs", async () => {

@@ -27,6 +27,22 @@ function fixture(t) {
   };
 }
 
+function markAgyProject(homeDir, cwd) {
+  fs.writeFileSync(path.join(cwd, ".pod-skills.json"), '{}');
+  const renderer = path.join(homeDir, ".devcluster/pod-dashboard/fleet/pod_agy_skills.py");
+  fs.mkdirSync(path.dirname(renderer), { recursive: true });
+  fs.writeFileSync(renderer, `from pathlib import Path
+
+def prepare(cwd):
+    assert Path.home() == Path(${JSON.stringify(homeDir)})
+    manifest = Path(cwd) / '.agents' / 'skills.json'
+    manifest.parent.mkdir(exist_ok=True)
+    manifest.write_text('{"exclude":["test-global-skill"]}')
+    return True
+`);
+  return path.join(cwd, ".agents", "skills.json");
+}
+
 function writeFakeGrant(accountHome, token = "synthetic private native grant") {
   const grant = grantPath(accountHome);
   fs.mkdirSync(path.dirname(grant), { recursive: true, mode: 0o700 });
@@ -174,6 +190,56 @@ test("Antigravity launches each connection in its own private home with the orig
     { label: "first", status: "ready" },
     { label: "second", status: "ready" },
   ]);
+});
+
+test("Antigravity prepares skills only for marked project sessions", async t => {
+  const deps = fixture(t);
+  const homeDir = deps.env.HOME;
+  const cwd = fs.mkdtempSync(path.join(homeDir, "pod project-"));
+  const manifest = markAgyProject(homeDir, cwd);
+  await runCli(["agy", "login", "work"], { ...deps, cwd, runAgyNativeImpl: enroll });
+  assert.equal(fs.existsSync(manifest), false);
+  const sessionId = "53395568-650d-41c5-88d2-4c1d6b079c9a";
+  const nativeArgs = ["--model", "gemini-4-carbon", "--print=hello"];
+  for (const command of [["run", "work"], ["resume", "work", sessionId]]) {
+    await runCli(["agy", ...command, "--", ...nativeArgs], { ...deps, cwd, runAgyNativeImpl(request) {
+      assert.equal(request.cwd, cwd);
+      assert.deepEqual(request.args, nativeArgs);
+      assert.deepEqual(JSON.parse(fs.readFileSync(manifest, "utf8")), { exclude: ["test-global-skill"] });
+      fs.unlinkSync(manifest);
+      return { exitCode: 0 };
+    } });
+  }
+  const helper = path.join(cwd, "scratch");
+  const files = path.join(cwd, ".agents/skills/selected");
+  fs.mkdirSync(files, { recursive: true });
+  fs.writeFileSync(path.join(files, "SKILL.md"), "from this seat");
+  fs.mkdirSync(helper);
+  const local = path.join(helper, ".agents");
+  await runCli(["agy", "run", "work", "--", ...nativeArgs], { ...deps, cwd: helper, runAgyNativeImpl(request) {
+    assert.equal(request.cwd, helper);
+    assert.equal(fs.readFileSync(path.join(local, "skills/selected/SKILL.md"), "utf8"), "from this seat");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(local, "skills.json"))), { exclude: ["test-global-skill"] });
+    return { exitCode: 0 };
+  } });
+  assert.equal(fs.existsSync(local), false);
+  await runCli(["agy", "run", "work", "--", ...nativeArgs], { ...deps, cwd: helper, runAgyNativeImpl() {
+    fs.renameSync(local, path.join(helper, "saved"));
+    fs.mkdirSync(path.join(local, "skills"), { recursive: true });
+    fs.writeFileSync(path.join(local, "skills/mine"), "keep this");
+    return { exitCode: 0 };
+  } });
+  assert.equal(fs.readFileSync(path.join(local, "skills/mine"), "utf8"), "keep this");
+  fs.unlinkSync(manifest);
+  for (const [directory, options] of [[cwd, ["--model-only"]], [homeDir, []]]) {
+    await runCli(["agy", "run", "work", ...options, "--", ...nativeArgs], { ...deps, cwd: directory,
+      runAgyNativeImpl(request) {
+        assert.equal(request.modelOnly, options.length > 0);
+        assert.equal(fs.existsSync(manifest), false);
+        return { exitCode: 0 };
+      },
+    });
+  }
 });
 
 test("Antigravity enrollment requires a successful, verified native login and is idempotent without Redis", async (t) => {
@@ -724,11 +790,17 @@ test("resume-fresh transfers a conversation between a Gemini key and a distinct 
   });
   const source = "53395568-650d-41c5-88d2-4c1d6b079c9a";
   const destination = "0947b33d-987c-42b2-84de-0698b7b4f4ee";
+  const project = fs.mkdtempSync(path.join(homeDir, "pod project-"));
+  const linked = path.join(homeDir, "linked-project");
+  fs.symlinkSync(project, linked);
+  const manifest = markAgyProject(homeDir, project);
   const seen = [];
   const runner = {
-    ...deps, cwd: homeDir, isInteractive: true,
-    runAgyNativeImpl({ label, operation, geminiApiKey, history, onCreated, sessionId }) {
+    ...deps, cwd: linked, isInteractive: true,
+    runAgyNativeImpl({ label, operation, geminiApiKey, history, onCreated, sessionId, cwd }) {
       seen.push([label, operation]);
+      assert.equal(cwd, fs.realpathSync(project));
+      assert.equal(fs.existsSync(manifest), operation === "resume");
       assert.equal(geminiApiKey, label === "key" ? apiKey : undefined);
       if (operation === "export") return { exitCode: 0, history: [{ type: "text", text: "Continue the fixture." }] };
       if (operation === "import") {
@@ -737,6 +809,7 @@ test("resume-fresh transfers a conversation between a Gemini key and a distinct 
         return { exitCode: 0, sessionId: destination };
       }
       assert.equal(sessionId, destination);
+      fs.unlinkSync(manifest);
       return { exitCode: 0 };
     },
   };

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import lockfile from "proper-lockfile";
 import { resolveCodexWatchThresholdPct } from "../../core/watch-options.js";
 import { resolveCodexWatchIntervalSeconds } from "../../core/watch-options.js";
@@ -43,6 +43,7 @@ import {
 } from "../../targets/codex-thread-copy.js";
 import { findRolloutPathById, isCodexSessionId, listSpawnedSubagentIds, readMostRecentThreadIdForCwd } from "../../targets/codex-rollout.js";
 import { admitBudgetLaunch } from "../budget-admission.js";
+import { runPodSkillsRenderer } from "./pod-skills.js";
 import { runCodexWork } from "./codex-work.js";
 
 function explicitCodexLabel(positional) {
@@ -110,21 +111,18 @@ export function withCodexServiceTier(args) {
   return setsTier ? args : [...STANDARD_TIER, ...args];
 }
 
-// A watcher can resume a pod directly, without the pod command that supplied
-// the original skill flags. Codex ignores project-level skill selectors.
-// Use the installed Pod Base renderer, never code from the session directory.
-function podResumeArgs(args, homeDir) {
+// Direct launches can bypass the Pod Base command that supplies a seat's
+// skill flags. Use the installed Pod Base renderer because Codex ignores
+// project-level skill selectors.
+function podSessionArgs(args, homeDir, { modelOnly = false } = {}) {
   const parsed = codexArguments(args);
-  if (parsed.inspection || !["resume", "fork"].includes(parsed.execSubcommand ?? parsed.command)
-      || !fs.existsSync(path.join(parsed.cwd, ".pod-skills.json"))) return args;
-
-  const renderer = path.join(homeDir, ".devcluster", "pod-dashboard", "fleet", "pod_codex_skills.py");
-  const flags = execFileSync("python3", ["-I", "-B", "-c",
-    'import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])["launch_args"](sys.argv[2])))',
-    renderer, parsed.cwd], { encoding: "utf8" });
-  // A watcher may also have copied the old seat's flags. Replace only the
-  // settings Pod Base supplies, leaving the model, prompt and other flags alone.
-  const fresh = JSON.parse(flags);
+  const action = parsed.execSubcommand ?? parsed.command;
+  const continuing = ["resume", "fork"].includes(action);
+  const starting = !modelOnly && [null, "exec", "e", "review"].includes(action);
+  if (parsed.inspection || !(continuing || starting)) return args;
+  const fresh = runPodSkillsRenderer({ homeDir, cwd: parsed.cwd, runtime: "codex" });
+  if (!fresh) return args;
+  // Replace the old skill flags before adding the settings Pod Base rendered.
   const keys = new Set(fresh.filter((_, i) => i % 2).map(value => value.split("=", 1)[0]));
   const kept = [...args];
   const options = parsed.optionSpans.filter(option => option.kind === "config");
@@ -135,7 +133,7 @@ function podResumeArgs(args, homeDir) {
   return [...fresh, ...kept];
 }
 
-function codexRunArgs({ positional, afterDoubleDash, homeDir, budget = false }) {
+function codexRunArgs({ positional, afterDoubleDash, homeDir, budget = false, modelOnly = false }) {
   const passthrough = resolveCodexModelArgs(Array.isArray(afterDoubleDash) ? afterDoubleDash : [], { homeDir });
   const subcmd = String(positional[1] ?? "").trim().toLowerCase();
   const requestedResume = subcmd === "resume" || String(positional[2] ?? "").trim().toLowerCase() === "resume";
@@ -145,9 +143,9 @@ function codexRunArgs({ positional, afterDoubleDash, homeDir, budget = false }) 
   const defaults = budget ? ["--yolo"] : ["-p", "yolo"];
   if (requestedResume) {
     const sessionId = subcmd === "resume" ? positional[2] : positional[3];
-    return withCodexServiceTier(podResumeArgs([...defaults, "resume", ...(sessionId ? [String(sessionId)] : []), ...passthrough], homeDir));
+    return withCodexServiceTier(podSessionArgs([...defaults, "resume", ...(sessionId ? [String(sessionId)] : []), ...passthrough], homeDir));
   }
-  return withCodexServiceTier(podResumeArgs(passthrough.length > 0 ? passthrough : defaults, homeDir));
+  return withCodexServiceTier(podSessionArgs(passthrough.length > 0 ? passthrough : defaults, homeDir, { modelOnly }));
 }
 
 // Keep the selected account's prepared home through launch and handoff.
@@ -196,7 +194,8 @@ async function prepareBudgetCodexLaunch(context, { label, continuing, selector, 
     };
     for (const name of ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_THREAD_ID", "OPENAI_BASE_URL"]) delete launchEnv[name];
     return { prepared, env: launchEnv,
-      args: codexRunArgs({ positional: context.positional, afterDoubleDash: opts.afterDoubleDash, homeDir, budget: true }) };
+      args: codexRunArgs({ positional: context.positional, afterDoubleDash: opts.afterDoubleDash, homeDir,
+        budget: true, modelOnly: opts.modelOnly }) };
   } finally {
     await closeRedisStore(store);
   }
@@ -206,8 +205,9 @@ async function handleRedisCodexRun(context) {
   const { homeDir, env, opts, stdout, setExitCode, runCodexInteractiveImpl } = context;
   const args = codexRunArgs({
     positional: context.positional,
-    afterDoubleDash: context.opts.afterDoubleDash,
-    homeDir: context.homeDir,
+    afterDoubleDash: opts.afterDoubleDash,
+    homeDir,
+    modelOnly: opts.modelOnly,
   });
   const parsed = codexArguments(args);
   const threadAction = parsed.execSubcommand ?? parsed.command;
@@ -525,7 +525,7 @@ async function handleRedisCodexResumeFresh(context) {
     return;
   }
 
-  const args = withCodexServiceTier(podResumeArgs(["-p", profileName, "resume", plan.newId, ...passthrough], homeDir));
+  const args = withCodexServiceTier(podSessionArgs(["-p", profileName, "resume", plan.newId, ...passthrough], homeDir));
 
   // 2. Rotate: a blocked pool must not leave a stray thread behind.
   const activation = await activateCodexForContext(context);

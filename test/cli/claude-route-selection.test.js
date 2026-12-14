@@ -62,6 +62,72 @@ function recordSession(homeDir) {
   return { thread, cwd, file, contents };
 }
 
+test('Claude CLI projects skills for marked sessions and preserves existing projections and inspection', async t => {
+  const lane = await fixture(t, [record('source')]);
+  const { cwd, thread } = recordSession(lane.homeDir);
+  fs.writeFileSync(path.join(cwd, '.pod-skills.json'), '{}');
+  const renderer = path.join(lane.homeDir, '.devcluster/pod-dashboard/fleet/pod_claude_skills.py');
+  fs.mkdirSync(path.dirname(renderer), { recursive: true });
+  fs.writeFileSync(renderer, `from pathlib import Path
+
+def launch_args(cwd):
+    assert Path.home() == Path(${JSON.stringify(lane.homeDir)})
+    return ['--setting-sources', 'project,local', '--project-config-root', str(Path(cwd) / 'projection')]
+`);
+  const resolve = () => process.execPath;
+  resolve.prepareClaudeCliLaunchImpl = async input => input;
+  const calls = [];
+  const launch = (args, directory = cwd) => runCli(['claude', ...args], {
+    cwd: directory,
+    env: { HOME: lane.homeDir },
+    connectRedisStoreImpl: lane.connect,
+    readClaudeEnvironmentImpl: readClaudeTestEnvironment,
+    resolveExecutableOnPathImpl: resolve,
+    keepHerdrPaneNameImpl: () => ({ stop() {} }),
+    runClaudeCliImpl: ({ args, cwd, modelOnly }) => { calls.push({ args, cwd, modelOnly }); return { status: 0 }; },
+  });
+  const projection = ['--setting-sources', 'project,local', '--project-config-root', path.join(fs.realpathSync(cwd), 'projection')];
+  const lint = ['-p', '--model', 'sonnet', '--tools', 'Read', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+    '--output-format', 'json', '--', '--project-config-root'];
+  const run = ['run', 'source'];
+  const native = args => [...run, '--', ...args];
+  await launch(native(lint));
+  assert.deepEqual(calls.at(-1), { args: [...projection, ...lint], cwd, modelOnly: false });
+  await launch(native(['--setting-sources=user,project,local', '--project-config-root', path.join(cwd, 'other'),
+    '--name', '--setting-sources', ...lint]));
+  assert.deepEqual(calls.at(-1).args, [...projection, '--name', '--setting-sources', ...lint]);
+  await launch(native(['--setting-sources', 'project', ...lint]));
+  assert.deepEqual(calls.at(-1).args, [...projection, ...lint]);
+  await launch(native(['--setting-sources', 'local', ...lint]));
+  assert.deepEqual(calls.at(-1).args, [...projection.slice(2), '--setting-sources', 'local', ...lint]);
+
+  const scratch = path.join(cwd, 'scratch');
+  fs.mkdirSync(scratch);
+  await launch(native(lint), scratch);
+  assert.deepEqual(calls.at(-1), { args: [...projection, ...lint], cwd: scratch, modelOnly: false });
+  const unmarked = path.join(lane.homeDir, 'unmarked');
+  fs.mkdirSync(unmarked);
+  await launch(['resume', thread], unmarked);
+  assert.equal(calls.at(-1).cwd, cwd);
+  assert.deepEqual(calls.at(-1).args.slice(0, projection.length), projection);
+
+  fs.unlinkSync(renderer);
+  const existingRoot = path.join(fs.realpathSync(cwd), '.claude/pod-skill-projects', 'a'.repeat(64));
+  fs.mkdirSync(existingRoot, { recursive: true });
+  const existing = ['--setting-sources=project,local', `--project-config-root=${existingRoot}`];
+  for (const args of [existing, ['--help'], ['mcp', 'list'], ['--version']]) {
+    await launch(native(args));
+    assert.deepEqual(calls.at(-1).args, args);
+  }
+  await launch(native(['--setting-sources', 'user,local', existing[1]]));
+  assert.deepEqual(calls.at(-1).args, [...projection.slice(0, 2), existing[1]]);
+  await assert.rejects(launch(run), /Could not prepare Pod Base skills for claude/);
+  await launch([...run, '--model-only']);
+  assert.deepEqual(calls.at(-1), { args: [], cwd, modelOnly: true });
+  await launch(run, unmarked);
+  assert.deepEqual(calls.at(-1), { args: [], cwd: unmarked, modelOnly: false });
+});
+
 for (const scenario of ['fresh resume', 'excluded source']) {
   test(`automatic ${scenario} cannot filter away a configured proxy failure`, async t => {
     const sourcePolicy = scenario === 'fresh resume'

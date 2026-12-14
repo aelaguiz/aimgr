@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { handleLocalClaudeAuth } from "./claude-local-auth.js";
+import { podSkillHome, runPodSkillsRenderer } from "./pod-skills.js";
 import { loadClaudeRuntime } from "../../coordination/claude-runtime.js";
 import { updateClaudeEgressMetadata, readClaudeAccountMetadata } from "../../coordination/claude-metadata.js";
 import { closeRedisRuntime, isRedisConfigured, writeRedisLocalStateFromView } from "../../coordination/runtime.js";
@@ -12,7 +13,7 @@ import { claudeOwnerBinding } from "../../privacy/claude-environment.js";
 import { acquireClaudeStateGuard } from "../../privacy/claude-state-migration.js";
 import { acquireClaudeAssignmentLock, invalidateClaudeOfflineBinding, readClaudeOfflineBinding, writeClaudeOfflineBinding } from "../../network/claude-offline-binding.js";
 import { resolveNativeAccountProfile, assertLocalClaudeProfileStopped } from "../../network/claude-native-route.js";
-import { assertClaudeLocalInvocation } from "../../privacy/claude-settings.js";
+import { assertClaudeLocalInvocation, inspectClaudeArguments } from "../../privacy/claude-settings.js";
 import { inspectClaudePrivacyStatus, formatClaudePrivacyStatus } from "../../privacy/claude-status.js";
 import { readAimgrConfig } from "../../config/aimgr-config.js";
 import { normalizeEgressPolicy, resolveClaudeEgressProfile } from "../../network/claude-egress-policy.js";
@@ -306,7 +307,7 @@ async function selectClaudeSwitchAccount(context, { preset, sourceLabel }) {
   throw new Error(`No other Claude account is eligible for ${preset}.`);
 }
 
-async function runBoundClaudeBudgetAccount(context, runtime, record, { launchCwd, sessionFork, herdrName }) {
+async function runBoundClaudeBudgetAccount(context, runtime, record, { launchCwd, args, sessionFork, herdrName }) {
   const { homeDir, opts, env, setExitCode, resolveExecutableOnPathImpl } = context;
   const { label } = record;
   const budgetApiKey = await admitBudgetLaunch({ homeDir, store: runtime.store, record, member: opts.claudeMember,
@@ -323,7 +324,7 @@ async function runBoundClaudeBudgetAccount(context, runtime, record, { launchCwd
     const discovered = resolveExecutableOnPathImpl?.("claude");
     const prepare = resolveExecutableOnPathImpl?.prepareClaudeCliLaunchImpl ?? prepareClaudeCliLaunch;
     const prepared = await prepare({ command: discovered, userHomeDir: homeDir, homeDir: claudeHome, configDir });
-    const plan = planCrossAccountClaudeResume({ homeDir, label, configDir, cwd: launchCwd, args: opts.afterDoubleDash, sessionFork });
+    const plan = planCrossAccountClaudeResume({ homeDir, label, configDir, cwd: launchCwd, args, sessionFork });
     if (plan.sessionFork) stagedSessionFork = stageManagedClaudeSessionFork({ session: plan.sessionFork, targetConfigDir: configDir, homeDir });
     leaveSessions = await joinLocalClaudeSessions({ homeDir, label });
     if (herdrName) {
@@ -355,11 +356,39 @@ async function runBoundClaudeBudgetAccount(context, runtime, record, { launchCwd
   }
 }
 
+function podClaudeArgs(args, { homeDir, cwd, modelOnly }) {
+  const seat = !modelOnly && podSkillHome(cwd);
+  if (!seat) return args;
+  assertClaudeLocalInvocation(args);
+  const { selectedCommand, options, optionValues, projectSettingOptions } = inspectClaudeArguments(args);
+  if (selectedCommand || options.some(flag => ["--help", "-h", "--version", "-v", "--init-only", "--maintenance"].includes(flag))) {
+    return args;
+  }
+  // The seat's local settings disable the unselected built-ins and personal plugins.
+  const sources = optionValues["--setting-sources"]?.at(-1).split(",").map(value => value.trim());
+  const preserveSources = sources?.includes("local") && !sources.includes("user");
+  const root = optionValues["--project-config-root"]?.at(-1);
+  const projectionCache = path.join(seat, ".claude", "pod-skill-projects");
+  const existingRoot = root && path.resolve(cwd, root);
+  // Pod Base's existing projection can carry work access and accumulated local settings.
+  const preserveRoot = existingRoot && /^[0-9a-f]{64}$/.test(path.relative(projectionCache, existingRoot))
+    && fs.statSync(existingRoot, { throwIfNoEntry: false })?.isDirectory();
+  if (preserveRoot && preserveSources) return args;
+
+  const projected = preserveRoot ? ["--setting-sources", "project,local"]
+    : runPodSkillsRenderer({ homeDir, cwd, seat, runtime: "claude" });
+  if (!projected) return args;
+  const replaced = projectSettingOptions.filter(({ flag }) => flag === "--setting-sources" ? !preserveSources : !preserveRoot);
+  const kept = args.filter((_, index) => !replaced.some(({ start, end }) => start <= index && index < end));
+  return [...(preserveSources ? projected.slice(2) : projected), ...kept];
+}
+
 // herdrName: "keep" notes the Herdr name of this pane's agent while Claude runs; "give back"
 // also puts the name the pane last carried on a resumed session (targets/herdr-pane-name.js).
-async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessionFork = null, allowOffline = true, herdrName = null } = {}) {
+async function handleRedisClaudeRun(context, { launchCwd = context.cwd ?? process.cwd(), sessionFork = null, allowOffline = true, herdrName = null } = {}) {
   const { homeDir, opts, env, positional, setExitCode, resolveExecutableOnPathImpl } = context;
   const label = normalizeLabel(positional[2]);
+  const args = podClaudeArgs(opts.afterDoubleDash ?? [], { homeDir, cwd: launchCwd, modelOnly: opts.modelOnly });
   const runtime = await loadClaudeRuntime({ homeDir, connectRedisStoreImpl: context.connectRedisStoreImpl,
     readClaudeEnvironmentImpl: context.readClaudeEnvironmentImpl, allowOffline });
   let assignmentLock, stagedSessionFork, leaveSessions, paneName, launchScratchDir = null;
@@ -367,7 +396,7 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
     let metadata = runtime.snapshot.credentials.find(item => item.label === label);
     if (!metadata && runtime.store) {
       const budgetAccount = await readApiCredentialRecord(runtime.store, { provider: ANTHROPIC_API_PROVIDER, label });
-      if (budgetAccount) return await runBoundClaudeBudgetAccount(context, runtime, budgetAccount, { launchCwd, sessionFork, herdrName });
+      if (budgetAccount) return await runBoundClaudeBudgetAccount(context, runtime, budgetAccount, { launchCwd, args, sessionFork, herdrName });
     }
     if (!metadata) throw new Error(`Unknown Claude account ${label}; use \`aim claude login ${label}\`.`);
     const localOptions = { homeDir, label, metadata, environment: runtime.environment };
@@ -399,7 +428,7 @@ async function handleRedisClaudeRun(context, { launchCwd = process.cwd(), sessio
           environmentBinding: claudeOwnerBinding(runtime.environment, metadata.identity), profileRef: profile?.profileRef,
           credential: local.credential, expectedEmail: local.descriptor.expectedEmail };
       } });
-    const plan = planCrossAccountClaudeResume({ homeDir, label, configDir, cwd: launchCwd, args: opts.afterDoubleDash, sessionFork });
+    const plan = planCrossAccountClaudeResume({ homeDir, label, configDir, cwd: launchCwd, args, sessionFork });
     if (plan.sessionFork) stagedSessionFork = stageManagedClaudeSessionFork({ session: plan.sessionFork, targetConfigDir: configDir, homeDir });
     if (!opts.modelOnly) inheritClaudeProjectConsent({ userHomeDir: homeDir, configDir, cwd: launchCwd });
     const target = runtime.state.targets.claudeCli;
