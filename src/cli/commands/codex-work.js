@@ -13,6 +13,7 @@ import { prepareCodexAccountState } from "../../privacy/codex-account-state.js";
 import { startWorkHelperHook, workHelperArgs } from "../../coordination/work-helper-hook.mjs";
 import { readCodexEnvironment } from "../../privacy/codex-environment.js";
 import { fetchCodexUsageSnapshot } from "../../pool/usage.js";
+import { runPodSkillsRenderer } from "./pod-skills.js";
 
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 const RECEIPT = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/;
@@ -291,7 +292,13 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
     }
   };
   let prepared;
+  let skills;
   try {
+    // Show the seat's Pod Base skills, as an ordinary seat launch does. None of
+    // the work-run's own settings use the keys the renderer returns. They
+    // replace the older list of retired names, which set the same Codex key.
+    skills = runPodSkillsRenderer({ homeDir: context.homeDir, cwd, runtime: "codex" }) ?? [];
+    if (skills.length) delete env.POD_RETIRED_SKILLS;
     prepared = await prepare(context, label, env);
     if (prepared.label !== label || typeof prepared.accountId !== "string" || !prepared.accountId.trim() ||
         prepared.accountId.startsWith("api-provider:") || prepared.keyBacked || prepared.budgetCreatedAt !== undefined) {
@@ -304,7 +311,7 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
     recordUnsubmitted();
     throw error;
   }
-  const args = ["-m", model, "-c", `model_reasoning_effort="${effort}"`,
+  const args = [...skills, "-m", model, "-c", `model_reasoning_effort="${effort}"`,
     "-c", 'service_tier="default"', "-c", 'model_provider="openai"',
     "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
     "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"', ...taskArgs];

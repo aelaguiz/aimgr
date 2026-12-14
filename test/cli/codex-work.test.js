@@ -161,6 +161,35 @@ test("managed work uses the current project override in its own seat", async t =
   assert.equal(JSON.parse(fs.readFileSync(file)).actor, selected.actor);
 });
 
+test("managed work shows the seat its Pod Base skills", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-skills-")));
+  const previous = process.cwd();
+  t.after(() => {
+    process.chdir(previous);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  process.chdir(root);
+  fs.writeFileSync(path.join(root, ".pod-skills.json"), '{"names":[]}');
+  const fleet = path.join(root, ".devcluster", "pod-dashboard", "fleet");
+  fs.mkdirSync(fleet, { recursive: true });
+  fs.writeFileSync(path.join(fleet, "pod_codex_skills.py"),
+    "def launch_args(home):\n    return ['-c', 'skills.config=[]']\n");
+  const file = path.join(root, randomUUID() + ".json");
+  const selected = { work: "ST-19", actor: "M-9", label: "alpha", model: "gpt-6.2-sol", effort: "xhigh" };
+  let launched;
+  await runCodexWork({
+    positional: ["codex", "__work-run", selected.label, file, selected.model, selected.effort],
+    opts: {}, homeDir: root, setExitCode: assert.fail,
+    env: { PD_FOR: selected.work, PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "reviewer",
+      PD_OWNER_MEMBER: selected.actor, PD_LAUNCH_KIND: "pod_seat", POD_RETIRED_SKILLS: '["old"]',
+      ...reservationEnv(file, selected) },
+    connectRedisStoreImpl: async () => claimFixture(root),
+    async runCodexInteractiveImpl({ args, env }) { launched = { args, env }; return { code: 0 }; },
+  }, { prepare: async (_, label) => ({ label, accountId: "opaque-account" }) });
+  assert.deepEqual(launched.args.slice(0, 4), ["-c", "skills.config=[]", "-m", selected.model]);
+  assert.equal("POD_RETIRED_SKILLS" in launched.env, false);
+});
+
 test("managed launch rejects a missing allowance or unverified credits", () => {
   const ready = { ok: true, plan: "promax", allowed: true, creditsExplicitlyOff: true,
     managedWindowUsage: { short: 97, week: 39 } };
