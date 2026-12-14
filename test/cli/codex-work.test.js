@@ -12,6 +12,10 @@ import { ensureCodexAccountMetadata } from "../../src/coordination/codex-metadat
 import { claimWorkLaunch, releaseUnsubmittedWorkLaunch } from "../../src/coordination/work-launch.js";
 import { buildRedisKeys, createApiCredential } from "../../src/coordination/redis-store.js";
 import { requireSubscriptionAllowance, runCodexWork, workSubscription } from "../../src/cli/commands/codex-work.js";
+import { codexMemberDigest } from "../../src/credentials/jwt.js";
+import { logoutLocalCodexCredential, saveLocalCodexLogin } from "../../src/credentials/codex-local.js";
+import { codexAccountPaths } from "../../src/privacy/codex-account-state.js";
+import { prepareCodexNativeInvocation } from "../../src/privacy/codex-native-invocation.js";
 import { runCodexInteractive } from "../../src/targets/codex-runner.js";
 import { runWorkHelperHook } from "../../src/coordination/work-helper-hook.mjs";
 import { Readable } from "node:stream";
@@ -367,6 +371,63 @@ test("the managed CLI never falls back to a usable paid label or another healthy
   await runCli(argv, deps);
   assert.equal(launchCount, 1);
   assert.deepEqual(read, [accountId, accountId]);
+});
+
+test("assigned Work keeps the verified workspace home through native login preflight and respects logout", async t => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-member-")));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const environment = readCodexTestEnvironment();
+  const accountId = "workspace", memberBinding = codexMemberDigest(accountId, "reserved");
+  const member = { homeDir, environment, accountId, memberBinding };
+  const token = makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 3600,
+    "https://api.openai.com/auth": { chatgpt_account_id: accountId, chatgpt_user_id: "reserved" } });
+  const grant = { accountId, access: token, idToken: token, refresh: "fixture" };
+  const original = localCodexFixture(homeDir, accountId, grant);
+  const selected = { work: "ST-19", actor: "M-9", label: "reserved", model: "gpt-6.3", effort: "high" };
+  const store = claimFixture(homeDir);
+  let identity = codexMemberDigest(accountId, "other");
+  store.client.eval = async script => {
+    assert.match(script, /AIMGR_CODEX_METADATA_READ_V1/);
+    return JSON.stringify([{ label: selected.label, accountId, memberBinding: identity }]);
+  };
+  let starts = 0;
+  const launch = () => {
+    const file = path.join(homeDir, randomUUID() + ".json");
+    return runCodexWork({
+      positional: ["codex", "__work-run", selected.label, file, selected.model, selected.effort],
+      opts: {}, homeDir, setExitCode: assert.fail,
+      env: { HOME: homeDir, PD_FOR: selected.work, PD_OWNER_MEMBER: selected.actor, PD_OWNER_POD: "POD-7",
+        PD_OWNER_SEAT: "maker", PD_LAUNCH_KIND: "pod_seat", ...reservationEnv(file, selected) },
+      connectRedisStoreImpl: async () => store, readCodexEnvironmentImpl: readCodexTestEnvironment,
+      fetchJsonWithTimeoutImpl: async () => ({ ok: true, json: async () => ({
+        plan_type: "team", credits: { has_credits: false, unlimited: false },
+        rate_limit: { allowed: true, limit_reached: false,
+          primary_window: { limit_window_seconds: 18_000, used_percent: 2 },
+          secondary_window: { limit_window_seconds: 604_800, used_percent: 3 } },
+      }) }),
+      async runCodexInteractiveImpl(invocation) {
+        const reachedArtifact = new Error("native login checked");
+        await assert.rejects(prepareCodexNativeInvocation({ ...invocation, environment,
+          admitArtifact: () => { throw reachedArtifact; } }), error => error === reachedArtifact);
+        assert.equal(invocation.prepared.accountRoot, original.paths.accountRoot);
+        assert.equal(invocation.prepared.memberBinding, memberBinding);
+        starts++;
+        return { code: 0 };
+      },
+    });
+  };
+  await assert.rejects(launch, /no healthy local OAuth grant/);
+  identity = memberBinding;
+  await launch();
+  assert.equal(fs.existsSync(codexAccountPaths(member).accountRoot), false);
+  // A member-specific logout takes precedence even when a matching older grant also exists.
+  assert.equal(logoutLocalCodexCredential(member).committed, true);
+  await assert.rejects(launch, /no healthy local OAuth grant/);
+  assert.equal(saveLocalCodexLogin(member, grant).paths.accountRoot, codexAccountPaths(member).accountRoot);
+  assert.equal(logoutLocalCodexCredential(member).committed, true);
+  localCodexFixture(homeDir, accountId, grant);
+  await assert.rejects(launch, /no healthy local OAuth grant/);
+  assert.equal(starts, 1);
 });
 
 test("Work respects the member identity and availability in the same AIM pool snapshot", () => {

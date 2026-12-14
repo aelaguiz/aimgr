@@ -46,7 +46,7 @@ async function prepareSubscription(context, label, env) {
       fetchJsonWithTimeoutImpl: context.fetchJsonWithTimeoutImpl,
     });
     requireSubscriptionAllowance(usage);
-    return prepareCodexAccountState({ ...binding, label });
+    return prepareCodexAccountState({ ...binding, label, legacyMember: local.credential.legacyMember });
   } finally {
     await closeRedisStore(store);
   }

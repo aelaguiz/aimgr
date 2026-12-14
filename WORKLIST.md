@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Keep the verified Codex login for assigned Pod Base work](test/cli/codex-work.test.js).** A member signed in before separate member directories existed can use the same local login for assigned and interactive work. A signed-out member stays signed out.
+
 - **[Stop repeated MCP startup during active Codex turns](test/privacy/codex-account-state.test.js).** Each account syncs its remote plugin list independently so it cannot remove another account’s plugins.
 
 - **[Recover Codex launches when a file replaces the settings link](test/privacy/codex-native-invocation.test.js).** The launcher preserves the original file and restores shared settings for the default configuration and named profiles.
