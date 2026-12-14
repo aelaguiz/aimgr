@@ -525,3 +525,33 @@ def launch_args(home):
   assert.deepEqual(await launch("resume"), expected);
   assert.deepEqual(await launch("resume", "-c", "skills.config=[]"), expected);
 });
+
+test("resume-fresh carries a dated Pod Base assignment locally before the new thread runs", async () => {
+  const { home, sourcePath, connectRedisStoreImpl, probeUsageSnapshotsByProviderImpl } = await setup();
+  const directory = path.join(home, ".aimgr", "session-scopes", "codex");
+  const fleet = path.join(home, ".devcluster", "pod-dashboard", "fleet");
+  fs.mkdirSync(directory, { recursive: true });
+  fs.mkdirSync(fleet, { recursive: true });
+  fs.writeFileSync(path.join(directory, SOURCE_THREAD + ".jsonl"), "local scope");
+  fs.writeFileSync(path.join(fleet, "session_scope.py"), [
+    "from pathlib import Path",
+    "def carry_codex_assignment(source, target, *, home):",
+    "    Path(home, 'called').write_text(source + '\\n' + target)",
+  ].join("\n"));
+  let carried = false;
+  await runCli(["codex", "resume-fresh", SOURCE_THREAD, "--home", home], {
+    connectRedisStoreImpl,
+    probeUsageSnapshotsByProviderImpl,
+    env: {},
+    spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "" }),
+    runCodexInteractiveImpl: async ({ resumeFreshThreadId, env }) => {
+      const [source, target] = fs.readFileSync(path.join(home, "called"), "utf8").split("\n");
+      assert.equal(source, path.basename(sourcePath, ".jsonl"));
+      assert.equal(target.endsWith("-" + resumeFreshThreadId), true);
+      assert.equal(env.PD_FOR, undefined);
+      carried = true;
+      return { code: 0, signal: null };
+    },
+  });
+  assert.equal(carried, true);
+});

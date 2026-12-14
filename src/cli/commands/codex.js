@@ -410,6 +410,24 @@ function describeBlobPolicy({ scan, policy, copy }) {
   return parts.join("; ");
 }
 
+// Let Pod Base resolve its own dated local receipts. No assignment, account or
+// previous thread identifier is added to the new rollout or launch environment.
+function carryPodAssignment(home, plan) {
+  const root = path.join(home, ".devcluster", "pod-dashboard");
+  const directory = path.join(home, ".aimgr", "session-scopes", "codex");
+  if (!fs.existsSync(path.join(root, "fleet", "session_scope.py")) ||
+      ![path.basename(plan.sourcePath), plan.sourceId + ".jsonl"].some(name => fs.existsSync(path.join(directory, name)))) return;
+  const script = [
+    "import sys",
+    "sys.path.insert(0, sys.argv[1])",
+    "from fleet.session_scope import carry_codex_assignment",
+    "carry_codex_assignment(sys.argv[2], sys.argv[3], home=sys.argv[4])",
+  ].join("\n");
+  // Recording work is optional on older fleet installs. It cannot block resume.
+  spawnSync("python3", ["-I", "-B", "-c", script, root, path.basename(plan.sourcePath, ".jsonl"),
+    path.basename(plan.targetPath, ".jsonl"), home], { stdio: "ignore", timeout: 1500 });
+}
+
 async function handleRedisCodexResumeFresh(context) {
   const {
     positional,
@@ -591,6 +609,7 @@ async function handleRedisCodexResumeFresh(context) {
   // into Codex or into Herdr's session-start hook.
   const freshLaunchEnv = codexLaunchEnv(context, activation.activated.prepared);
   delete freshLaunchEnv.CODEX_THREAD_ID;
+  carryPodAssignment(homeDir, plan);
   const launched = await launchKeepingHerdrPaneName(context, { giveBack: true }, () => runCodexInteractiveImpl({
     homeDir,
     cwd: process.cwd(),
