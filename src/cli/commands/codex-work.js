@@ -10,6 +10,7 @@ import { readCodexAccountMetadata } from "../../coordination/codex-metadata.js";
 import { closeRedisStore, connectRedisStore, REDIS_CONNECTION_POLICY_ONE_SHOT } from "../../coordination/redis-store.js";
 import { claimWorkLaunch, releaseUnsubmittedWorkLaunch } from "../../coordination/work-launch.js";
 import { prepareCodexAccountState } from "../../privacy/codex-account-state.js";
+import { startWorkHelperHook, workHelperArgs } from "../../coordination/work-helper-hook.mjs";
 import { readCodexEnvironment } from "../../privacy/codex-environment.js";
 import { fetchCodexUsageSnapshot } from "../../pool/usage.js";
 
@@ -97,14 +98,13 @@ async function requireCurrentHostStart(raw, binding, env, fetchImpl, expiryFd) {
   const expiry = expiryFd !== undefined && check.duty === "maker";
   const headers = { Authorization: `Bearer ${grant}`, "Content-Type": "application/json" };
   if (expiry) headers["X-Pod-Work-Expiry"] = "1";
+  const request = { launch_key, account, revision, effect, snapshot_id, until_ms, work, actor, duty: check.duty };
   let result;
   try {
     const response = await fetchImpl(new URL("/api/fleet/delivery/v2/jobs/start-current", origin), {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(3_000),
       headers,
-      body: JSON.stringify({ company, binding: {
-        launch_key, account, revision, effect, snapshot_id, until_ms, work, actor, duty: check.duty,
-      } }),
+      body: JSON.stringify({ company, binding: request }),
     });
     if (response.ok) result = await response.json();
   } catch {
@@ -120,7 +120,16 @@ async function requireCurrentHostStart(raw, binding, env, fetchImpl, expiryFd) {
     }
     armWorkExpiry(expiryFd, result.server_ms);
   }
-  return { assignment: Object.freeze(assignment), hardExpiry };
+  return { assignment: Object.freeze(assignment), hardExpiry, async authorizeHelper(provider) {
+    const response = await fetchImpl(new URL("/api/fleet/delivery/v2/jobs/helper-current", origin), {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(3_000),
+      headers: { Authorization: headers.Authorization, "Content-Type": "application/json" },
+      body: JSON.stringify({ company, binding: request, provider }),
+    });
+    if (!response.ok) return false;
+    const result = await response.json();
+    return result?.allowed === true && result.company === company && result.host === host;
+  } };
 }
 
 export function requireSubscriptionAllowance(usage) {
@@ -310,8 +319,18 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
     "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"', ...taskArgs];
   let claim;
   let hardExpiry = false;
-  const result = await context.runCodexInteractiveImpl({
-    homeDir: context.homeDir, cwd, env, prepared, args,
+  let provider;
+  let authorizeHelper;
+  const helper = startCheck === undefined ? null : await startWorkHelperHook({
+    model, effort, current: () => provider && authorizeHelper?.(provider),
+  });
+  if (helper) {
+    Object.assign(env, helper.env);
+    // Options must precede the work prompt and the native end-of-options marker.
+    args.unshift(...workHelperArgs(model, effort));
+  }
+  const invocation = {
+    homeDir: context.homeDir, cwd, env, prepared, args, workHelperHook: !!helper,
     async beforeNativeSpawn() {
       claim = await withWorkLaunchStore(context, store => claimWorkLaunch(store, binding));
       let assignment;
@@ -321,6 +340,7 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
         );
         hardExpiry = start.hardExpiry;
         assignment = start.assignment;
+        authorizeHelper = start.authorizeHelper;
       }
       // Codex prefers a project override over the exact registered AGENTS.md.
       if (fs.lstatSync(path.join(cwd, "AGENTS.override.md"), { throwIfNoEntry: false })) {
@@ -345,11 +365,18 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
         actor: env.PD_OWNER_MEMBER, pod: env.PD_OWNER_POD, seat: env.PD_OWNER_SEAT,
         owner_binding: hardExpiry ? { ...binding, hard_expiry: true } : binding };
       writeWorkReceipt(file, data);
+      provider = session.sessionId;
       // Accounting is best-effort and cannot turn a successful start into a retry.
       try { recordWorkScope(context.homeDir, session, data.work); }
       catch { process.stderr.write("[aim] Managed Work token scope unavailable.\n"); }
       return true;
     },
-  });
+  };
+  let result;
+  try {
+    result = await context.runCodexInteractiveImpl(invocation);
+  } finally {
+    helper?.close();
+  }
   if (result?.code !== 0) context.setExitCode(Number.isInteger(result?.code) ? result.code : 1);
 }

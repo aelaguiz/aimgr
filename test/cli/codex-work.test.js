@@ -13,6 +13,8 @@ import { claimWorkLaunch, releaseUnsubmittedWorkLaunch } from "../../src/coordin
 import { buildRedisKeys, createApiCredential } from "../../src/coordination/redis-store.js";
 import { requireSubscriptionAllowance, runCodexWork, workSubscription } from "../../src/cli/commands/codex-work.js";
 import { runCodexInteractive } from "../../src/targets/codex-runner.js";
+import { runWorkHelperHook } from "../../src/coordination/work-helper-hook.mjs";
+import { Readable } from "node:stream";
 import { fetchCodexUsageSnapshot } from "../../src/pool/usage.js";
 import { runCli } from "../helpers/cli-runner.js";
 import { localCodexFixture, readCodexTestEnvironment } from "../helpers/codex-local.js";
@@ -42,6 +44,61 @@ function claimFixture(root, nowMs) {
   const client = new FakeRedisClient({ nowMs });
   return { client, keys: buildRedisKeys("work-fixture:") };
 }
+
+test("a registered Work helper requires new authority for the observed root session", async t => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-helper-")));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, randomUUID() + ".json");
+  const selected = { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high" };
+  const binding = reservationEnv(file, selected);
+  const provider = randomUUID();
+  const grantFile = path.join(home, "grant");
+  const grant = "fixture-host-grant".repeat(2);
+  fs.writeFileSync(grantFile, grant, { mode: 0o600 });
+  const store = claimFixture(home);
+  let current = true;
+  let checks = 0;
+  await runCodexWork({
+    positional: ["codex", "__work-run", selected.label, file, selected.model, selected.effort],
+    opts: {}, homeDir: home, setExitCode: assert.fail,
+    env: { PD_FOR: selected.work, PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "lead",
+      PD_OWNER_MEMBER: selected.actor, PD_LAUNCH_KIND: "pod_seat", ...binding,
+      POD_WORK_HOST_START_CHECK: JSON.stringify({ origin: "https://fixture.invalid",
+        grant_file: grantFile, duty: "lead" }) },
+    connectRedisStoreImpl: async () => store,
+    fetchWorkAuthorityImpl: async (url, request) => {
+      assert.equal(request.headers.Authorization, `Bearer ${grant}`);
+      const sent = JSON.parse(request.body);
+      assert.equal(sent.binding.work, selected.work);
+      assert.equal(sent.binding.actor, selected.actor);
+      assert.equal(sent.binding.launch_key, JSON.parse(binding.POD_WORK_OWNER_BINDING).launch_key);
+      if (url.pathname.endsWith("/helper-current")) {
+        assert.equal(sent.provider, provider);
+        checks += 1;
+        return { ok: true, json: async () => ({ allowed: current, company: "fixture", host: "local" }) };
+      }
+      assert.equal(url.pathname, "/api/fleet/delivery/v2/jobs/start-current");
+      return { ok: true, json: async () => ({ allowed: true, company: "fixture", host: "local" }) };
+    },
+    async runCodexInteractiveImpl({ beforeNativeSpawn, onNativeSession, cwd, args, env, workHelperHook }) {
+      assert.equal(workHelperHook, true);
+      assert(args.some(arg => arg.startsWith("hooks.PreToolUse=")));
+      assert.equal(env.POD_WORK_HOST_START_CHECK, undefined);
+      const check = tool_name => runWorkHelperHook(Readable.from([Buffer.from(JSON.stringify({
+        tool_name, model: selected.model, tool_input: {},
+      }))]), env);
+      await beforeNativeSpawn();
+      assert.equal(await check("spawn_agent"), false);
+      assert.equal(onNativeSession({ cwd, sessionId: provider }), true);
+      assert.equal(await check("spawn_agent"), true);
+      current = false;
+      assert.equal(await check("multi_agent_v1resume_agent"), false);
+      assert.equal(await check("followup_task"), false);
+      return { code: 0 };
+    },
+  }, { prepare: async () => ({ label: selected.label, accountId: "fixture-account" }) });
+  assert.equal(checks, 3);
+});
 
 test("first maker pickup persists exact non-submission after failed account preparation", async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-maker-first-pickup-")));
