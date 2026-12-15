@@ -16,7 +16,6 @@ import { prepareCodexNativeInputs } from "./codex-native-inputs.js";
 import { stageLaunchEnvironment } from "./launch-environment.js";
 import { codexStateIO } from "../io/codex-state-io.js";
 import { prepareCodexWorktree, codexWorktreeDatabases, finishCodexWorktree } from "./codex-worktree.js";
-import { workHelperHookFile } from "../coordination/work-helper-hook.mjs";
 
 const MODEL_ONLY_CODEX_CONFIG = [
   'mcp_oauth_credentials_store = "file"',
@@ -74,7 +73,7 @@ function modelOnlyCodexArgs(args) {
 /** One launch owner carries the exact selected account through admission,
  * settings supervision and spawn. No global selection is read after this. */
 export async function prepareCodexNativeInvocation({ prepared, command, homeDir, cwd = process.cwd(), env = process.env,
-  args = [], ownedAppServer = false, modelOnly = false, workHelperHook = false,
+  args = [], ownedAppServer = false, modelOnly = false,
   onWarning = () => {}, onError = () => {}, onNotice = () => {},
   admitArtifact = admitCodexArtifact, inspectManagedPolicy = inspectCodexManagedPolicy,
   environment = readCodexEnvironment(), resolveInputs = resolveCodexLaunchInputs,
@@ -191,7 +190,6 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     // initially read-only source must not leave a permanent native read grant.
     const writes = [...new Set([...inputs.writes, ...entries.map(entry => codexCanonicalPath(path.dirname(entry.view)))])];
     const reads = [...new Set([...inputs.reads, ...artifact.readPaths])];
-    if (workHelperHook) reads.push(codexCanonicalPath(workHelperHookFile));
     const databases = [...new Set(inputs.databases)];
     const denied = [...new Set([
       codexCanonicalPath(path.join(account.sharedHome, "secrets", "codex_auth.age")),

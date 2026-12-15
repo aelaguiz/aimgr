@@ -93,11 +93,12 @@ def launch_args(cwd):
   const native = args => [...run, '--', ...args];
   await launch(native(lint));
   assert.deepEqual(calls.at(-1), { args: [...projection, ...lint], cwd, modelOnly: false });
-  await launch(native(['--setting-sources=user,project,local', '--project-config-root', path.join(cwd, 'other'),
-    '--name', '--setting-sources', ...lint]));
-  assert.deepEqual(calls.at(-1).args, [...projection, '--name', '--setting-sources', ...lint]);
+  const explicitSettings = ['--setting-sources=user,project,local', '--project-config-root', path.join(cwd, 'other'),
+    '--name', '--setting-sources', ...lint];
+  await launch(native(explicitSettings));
+  assert.deepEqual(calls.at(-1).args, explicitSettings);
   await launch(native(['--setting-sources', 'project', ...lint]));
-  assert.deepEqual(calls.at(-1).args, [...projection, ...lint]);
+  assert.deepEqual(calls.at(-1).args, [...projection.slice(2), '--setting-sources', 'project', ...lint]);
   await launch(native(['--setting-sources', 'local', ...lint]));
   assert.deepEqual(calls.at(-1).args, [...projection.slice(2), '--setting-sources', 'local', ...lint]);
 
@@ -120,8 +121,9 @@ def launch_args(cwd):
     assert.deepEqual(calls.at(-1).args, args);
   }
   await launch(native(['--setting-sources', 'user,local', existing[1]]));
-  assert.deepEqual(calls.at(-1).args, [...projection.slice(0, 2), existing[1]]);
-  await assert.rejects(launch(run), /Could not prepare Pod Base skills for claude/);
+  assert.deepEqual(calls.at(-1).args, ['--setting-sources', 'user,local', existing[1]]);
+  await launch(run);
+  assert.deepEqual(calls.at(-1), { args: [], cwd, modelOnly: false });
   await launch([...run, '--model-only']);
   assert.deepEqual(calls.at(-1), { args: [], cwd, modelOnly: true });
   await launch(run, unmarked);

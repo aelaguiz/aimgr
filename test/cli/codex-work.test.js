@@ -17,8 +17,6 @@ import { logoutLocalCodexCredential, saveLocalCodexLogin } from "../../src/crede
 import { codexAccountPaths } from "../../src/privacy/codex-account-state.js";
 import { prepareCodexNativeInvocation } from "../../src/privacy/codex-native-invocation.js";
 import { runCodexInteractive } from "../../src/targets/codex-runner.js";
-import { runWorkHelperHook } from "../../src/coordination/work-helper-hook.mjs";
-import { Readable } from "node:stream";
 import { fetchCodexUsageSnapshot } from "../../src/pool/usage.js";
 import { runCli } from "../helpers/cli-runner.js";
 import { localCodexFixture, readCodexTestEnvironment } from "../helpers/codex-local.js";
@@ -49,7 +47,7 @@ function claimFixture(root, nowMs) {
   return { client, keys: buildRedisKeys("work-fixture:") };
 }
 
-test("a registered Work helper requires new authority for the observed root session", async t => {
+test("a registered Work start uses its assignment without overriding native helpers", async t => {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-helper-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const file = path.join(home, randomUUID() + ".json");
@@ -60,7 +58,6 @@ test("a registered Work helper requires new authority for the observed root sess
   const grant = "fixture-host-grant".repeat(2);
   fs.writeFileSync(grantFile, grant, { mode: 0o600 });
   const store = claimFixture(home);
-  let current = true;
   let checks = 0;
   await runCodexWork({
     positional: ["codex", "__work-run", selected.label, file, selected.model, selected.effort],
@@ -76,32 +73,21 @@ test("a registered Work helper requires new authority for the observed root sess
       assert.equal(sent.binding.work, selected.work);
       assert.equal(sent.binding.actor, selected.actor);
       assert.equal(sent.binding.launch_key, JSON.parse(binding.POD_WORK_OWNER_BINDING).launch_key);
-      if (url.pathname.endsWith("/helper-current")) {
-        assert.equal(sent.provider, provider);
-        checks += 1;
-        return { ok: true, json: async () => ({ allowed: current, company: "fixture", host: "local" }) };
-      }
+      checks += 1;
       assert.equal(url.pathname, "/api/fleet/delivery/v2/jobs/start-current");
       return { ok: true, json: async () => ({ allowed: true, company: "fixture", host: "local" }) };
     },
-    async runCodexInteractiveImpl({ beforeNativeSpawn, onNativeSession, cwd, args, env, workHelperHook }) {
-      assert.equal(workHelperHook, true);
-      assert(args.some(arg => arg.startsWith("hooks.PreToolUse=")));
+    async runCodexInteractiveImpl({ beforeNativeSpawn, onNativeSession, cwd, args, env }) {
+      assert(!args.some(arg => /^(hooks[.]|agents[.])/.test(arg)));
+      assert(!args.some(arg => arg.includes("i-have-adhd")));
       assert.equal(env.POD_WORK_HOST_START_CHECK, undefined);
-      const check = tool_name => runWorkHelperHook(Readable.from([Buffer.from(JSON.stringify({
-        tool_name, model: selected.model, tool_input: {},
-      }))]), env);
-      await beforeNativeSpawn();
-      assert.equal(await check("spawn_agent"), false);
+      const assignment = await beforeNativeSpawn();
+      assert.equal(assignment.actor, selected.actor);
       assert.equal(onNativeSession({ cwd, sessionId: provider }), true);
-      assert.equal(await check("spawn_agent"), true);
-      current = false;
-      assert.equal(await check("multi_agent_v1resume_agent"), false);
-      assert.equal(await check("followup_task"), false);
       return { code: 0 };
     },
   }, { prepare: async () => ({ label: selected.label, accountId: "fixture-account" }) });
-  assert.equal(checks, 3);
+  assert.equal(checks, 1);
 });
 
 test("first maker pickup persists exact non-submission after failed account preparation", async t => {
@@ -679,91 +665,6 @@ test("host rechecks the owner after account preparation and stops a revoked Work
   } }), /did not confirm this reservation is current/);
   assert.equal(calls, 1);
   assert.equal(store.client.values.size, 0);
-});
-
-test("maker expiry uses one authenticated start response and an acknowledged private deadline", async t => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-owner-clock-")));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const grant = "fixture-host-clock".repeat(2);
-  const grantFile = path.join(root, "host-grant");
-  fs.writeFileSync(grantFile, grant, { mode: 0o600 });
-  const watchFd = 4000;
-  const scenarios = [
-    { name: "current", proof: true },
-    { name: "legacy server", omitSample: true },
-    { name: "legacy shim", omitWatchdog: true },
-    { name: "lead", duty: "lead" },
-    { name: "elapsed", elapsed: true, error: /no remaining server lease/ },
-    { name: "lost watchdog", lost: true, error: /watchdog did not arm/ },
-  ];
-
-  for (const scenario of scenarios) {
-    await t.test(scenario.name, async sub => {
-      const { duty = "maker", omitWatchdog, omitSample, elapsed, lost, proof, error } = scenario;
-      const store = claimFixture(root);
-      const receipt = path.join(root, randomUUID() + ".json");
-      const env = {
-        PD_FOR: "W-19", PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "engineer",
-        PD_OWNER_MEMBER: "M-9", PD_LAUNCH_KIND: "pod_seat",
-        ...reservationEnv(receipt, { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high" }),
-        POD_WORK_HOST_START_CHECK: JSON.stringify({ origin: "https://fixture.invalid", grant_file: grantFile, duty }),
-        ...(!omitWatchdog ? { POD_WORK_EXPIRY_FD: String(watchFd) } : {}),
-      };
-      const binding = JSON.parse(env.POD_WORK_OWNER_BINDING);
-      const serverMs = binding.until_ms - (elapsed ? 0 : 30_000);
-      const optIn = duty === "maker" && !omitWatchdog;
-      const calls = [];
-      const { writeSync, readSync } = fs;
-      sub.mock.method(fs, "writeSync", (fd, bytes, ...args) => {
-        if (fd !== watchFd) return writeSync(fd, bytes, ...args);
-        calls.push("sample");
-        assert.equal(bytes.readBigUInt64BE(), BigInt(serverMs));
-        return bytes.length;
-      });
-      sub.mock.method(fs, "readSync", (fd, bytes, ...args) => {
-        if (fd !== watchFd) return readSync(fd, bytes, ...args);
-        calls.push("ack");
-        if (lost) return 0;
-        bytes.write("1");
-        return 1;
-      });
-      const run = runCodexWork({
-        positional: ["codex", "__work-run", "alpha", receipt, "gpt-6.3", "high"],
-        opts: {}, homeDir: root, env, setExitCode: assert.fail, connectRedisStoreImpl: async () => store,
-        fetchWorkAuthorityImpl: async (url, request) => {
-          calls.push("authority");
-          assert.equal(url.href, "https://fixture.invalid/api/fleet/delivery/v2/jobs/start-current");
-          assert.equal(request.headers.Authorization, `Bearer ${grant}`);
-          assert.equal(request.headers["X-Pod-Work-Expiry"], optIn ? "1" : undefined);
-          const { launch_key, account, revision, effect, snapshot_id, until_ms } = binding;
-          assert.deepEqual(JSON.parse(request.body), { company: binding.company, binding: {
-            launch_key, account, revision, effect, snapshot_id, until_ms, work: "W-19", actor: "M-9", duty,
-          } });
-          return { ok: true, json: async () => ({
-            allowed: true, company: binding.company, host: binding.host,
-            ...(!omitSample ? { server_ms: serverMs } : {}),
-          }) };
-        },
-        async runCodexInteractiveImpl(options) {
-          assert.equal(options.env.POD_WORK_EXPIRY_FD, undefined);
-          assert.equal(options.env.POD_WORK_OWNER_BINDING, undefined);
-          await options.beforeNativeSpawn();
-          calls.push("native");
-          options.onNativeSession({ cwd: options.cwd, sessionId: randomUUID() });
-          return { code: 0 };
-        },
-      }, { prepare: async (_, label) => ({ label, accountId: "opaque-account" }) });
-      if (error) {
-        await assert.rejects(run, error);
-        assert.equal(fs.existsSync(receipt), false);
-      } else {
-        await run;
-        assert.deepEqual(JSON.parse(fs.readFileSync(receipt)).owner_binding,
-          proof ? { ...binding, hard_expiry: true } : binding);
-      }
-      assert.deepEqual(calls, ["authority", ...(proof || lost ? ["sample", "ack"] : []), ...(!error ? ["native"] : [])]);
-    });
-  }
 });
 
 test("native helpers retain their Work assignment and account only on the held Codex process", async t => {

@@ -10,7 +10,6 @@ import { readCodexAccountMetadata } from "../../coordination/codex-metadata.js";
 import { closeRedisStore, connectRedisStore, REDIS_CONNECTION_POLICY_ONE_SHOT } from "../../coordination/redis-store.js";
 import { claimWorkLaunch, releaseUnsubmittedWorkLaunch } from "../../coordination/work-launch.js";
 import { prepareCodexAccountState } from "../../privacy/codex-account-state.js";
-import { startWorkHelperHook, workHelperArgs } from "../../coordination/work-helper-hook.mjs";
 import { readCodexEnvironment } from "../../privacy/codex-environment.js";
 import { fetchCodexUsageSnapshot } from "../../pool/usage.js";
 import { runPodSkillsRenderer } from "./pod-skills.js";
@@ -66,16 +65,7 @@ async function withWorkLaunchStore(context, operation) {
   }
 }
 
-function armWorkExpiry(fd, serverMs) {
-  const sample = Buffer.alloc(8);
-  sample.writeBigUInt64BE(BigInt(serverMs));
-  const ack = Buffer.alloc(1);
-  if (fs.writeSync(fd, sample) !== sample.length || fs.readSync(fd, ack, 0, 1, null) !== 1 || ack.toString() !== "1") {
-    throw new Error("The Work watchdog did not arm the server deadline.");
-  }
-}
-
-async function requireCurrentHostStart(raw, binding, env, fetchImpl, expiryFd) {
+async function requireCurrentHostStart(raw, binding, env, fetchImpl) {
   const check = JSON.parse(raw);
   const origin = new URL(check.origin);
   if (origin.protocol !== "https:" || origin.href !== origin.origin + "/" || origin.username || origin.password ||
@@ -96,9 +86,7 @@ async function requireCurrentHostStart(raw, binding, env, fetchImpl, expiryFd) {
   const { company, host, launch_key, account, revision, effect, snapshot_id, until_ms } = binding;
   const { PD_FOR: work, PD_OWNER_MEMBER: actor } = env;
   const assignment = { company, host, work, actor, duty: check.duty, launch_key, revision, effect, snapshot_id };
-  const expiry = expiryFd !== undefined && check.duty === "maker";
   const headers = { Authorization: `Bearer ${grant}`, "Content-Type": "application/json" };
-  if (expiry) headers["X-Pod-Work-Expiry"] = "1";
   const request = { launch_key, account, revision, effect, snapshot_id, until_ms, work, actor, duty: check.duty };
   let result;
   try {
@@ -114,23 +102,7 @@ async function requireCurrentHostStart(raw, binding, env, fetchImpl, expiryFd) {
   if (result?.allowed !== true || result.company !== company || result.host !== host) {
     throw new Error("The Work owner did not confirm this reservation is current.");
   }
-  const hardExpiry = expiry && result.server_ms !== undefined;
-  if (hardExpiry) {
-    if (!Number.isSafeInteger(result.server_ms) || result.server_ms <= 0 || result.server_ms >= until_ms) {
-      throw new Error("The Work watchdog has no remaining server lease.");
-    }
-    armWorkExpiry(expiryFd, result.server_ms);
-  }
-  return { assignment: Object.freeze(assignment), hardExpiry, async authorizeHelper(provider) {
-    const response = await fetchImpl(new URL("/api/fleet/delivery/v2/jobs/helper-current", origin), {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(3_000),
-      headers: { Authorization: headers.Authorization, "Content-Type": "application/json" },
-      body: JSON.stringify({ company, binding: request, provider }),
-    });
-    if (!response.ok) return false;
-    const result = await response.json();
-    return result?.allowed === true && result.company === company && result.host === host;
-  } };
+  return Object.freeze(assignment);
 }
 
 export function requireSubscriptionAllowance(usage) {
@@ -192,15 +164,10 @@ export function workTaskArguments(taskFile, receiptFile, { work, actor, cwd, rev
   if (requireMcp !== (mcp_config_sha256 !== undefined)) {
     throw new Error("Work task tool settings do not match the reservation format.");
   }
-  // Only assignments predating the roster and personal brief use the original request.
-  const { terms = {} } = assignment;
-  const prompt = Object.hasOwn(terms, "roster") || Object.hasOwn(terms, "brief") ? terms.brief : task.request.words;
-  if (typeof prompt !== "string" || !prompt.trim() || prompt.includes("\0")) {
-    throw new Error("The assigned seat needs its personal brief.");
-  }
-  // Unattended seats cannot review this optional interactive startup hook.
-  return [...roleMcpArguments(cwd, mcp_config_sha256), "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false",
-    "-c", `project_doc_max_bytes=${document_budget}`, "--", prompt];
+  const brief = assignment.terms?.brief;
+  const prompt = typeof brief === "string" && brief.trim() && !brief.includes("\0") ? brief : task.request.words;
+  if (prompt.includes("\0")) throw new Error("The Work request contains a NUL character.");
+  return [...roleMcpArguments(cwd, mcp_config_sha256), "-c", `project_doc_max_bytes=${document_budget}`, "--", prompt];
 }
 
 function ownerBinding(raw, { label, model, effort }) {
@@ -263,11 +230,6 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
   const cwd = fs.realpathSync(process.cwd());
   const taskFile = env.POD_WORK_TASK_FILE;
   const startCheck = env.POD_WORK_HOST_START_CHECK;
-  const expiryValue = env.POD_WORK_EXPIRY_FD;
-  const expiryFd = expiryValue === undefined ? undefined : Number(expiryValue);
-  if (expiryFd !== undefined && (!/^[1-9][0-9]*$/.test(expiryValue) || !Number.isSafeInteger(expiryFd) || expiryFd < 3)) {
-    throw new Error("Invalid Work watchdog descriptor.");
-  }
   const binding = ownerBinding(env.POD_WORK_OWNER_BINDING, { label, model, effort });
   if (!taskFile) throw new Error("Managed terminal requires its reserved Work task.");
   const taskArgs = workTaskArguments(taskFile, file, { work: env.PD_FOR, actor: env.PD_OWNER_MEMBER, cwd,
@@ -316,31 +278,13 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
     "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
     "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"', ...taskArgs];
   let claim;
-  let hardExpiry = false;
-  let provider;
-  let authorizeHelper;
-  const helper = startCheck === undefined ? null : await startWorkHelperHook({
-    model, effort, current: () => provider && authorizeHelper?.(provider),
-  });
-  if (helper) {
-    Object.assign(env, helper.env);
-    // Options must precede the work prompt and the native end-of-options marker.
-    args.unshift(...workHelperArgs(model, effort));
-  }
   const invocation = {
-    homeDir: context.homeDir, cwd, env, prepared, args, workHelperHook: !!helper,
+    homeDir: context.homeDir, cwd, env, prepared, args,
     async beforeNativeSpawn() {
       claim = await withWorkLaunchStore(context, store => claimWorkLaunch(store, binding));
-      let assignment;
       if (startCheck !== undefined) {
-        const start = await requireCurrentHostStart(
-          startCheck, binding, env, context.fetchWorkAuthorityImpl ?? fetch, expiryFd,
-        );
-        hardExpiry = start.hardExpiry;
-        assignment = start.assignment;
-        authorizeHelper = start.authorizeHelper;
+        return requireCurrentHostStart(startCheck, binding, env, context.fetchWorkAuthorityImpl ?? fetch);
       }
-      return assignment;
     },
     nativeSpawnDeadlineMs: binding.until_ms,
     async onNativeUnsubmitted() {
@@ -357,20 +301,14 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
       const data = { nonce, session_id: session.sessionId,
         evidence: "codex_rollout_fd", account: label, model, effort, cwd, work: env.PD_FOR,
         actor: env.PD_OWNER_MEMBER, pod: env.PD_OWNER_POD, seat: env.PD_OWNER_SEAT,
-        owner_binding: hardExpiry ? { ...binding, hard_expiry: true } : binding };
+        owner_binding: binding };
       writeWorkReceipt(file, data);
-      provider = session.sessionId;
       // Accounting is best-effort and cannot turn a successful start into a retry.
       try { recordWorkScope(context.homeDir, session, data.work); }
       catch { process.stderr.write("[aim] Managed Work token scope unavailable.\n"); }
       return true;
     },
   };
-  let result;
-  try {
-    result = await context.runCodexInteractiveImpl(invocation);
-  } finally {
-    helper?.close();
-  }
+  const result = await context.runCodexInteractiveImpl(invocation);
   if (result?.code !== 0) context.setExitCode(Number.isInteger(result?.code) ? result.code : 1);
 }

@@ -24,13 +24,14 @@ export function runPodSkillsRenderer({ homeDir, cwd, runtime, seat = podSkillHom
       'import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])[sys.argv[2]](sys.argv[3])))',
       renderer, action, seat], { encoding: "utf8", env: { HOME: homeDir }, stdio: ["ignore", "pipe", "pipe"] });
     const result = JSON.parse(output);
+    if (runtime !== "agy" && (!Array.isArray(result) || !result.every(arg => typeof arg === "string"))) return null;
     // Without a Git root Codex would look only inside the scratch directory.
     if (runtime === "codex" && seat !== fs.realpathSync.native(cwd)) {
       result.push("-c", 'project_root_markers=[".git",".pod-skills.json"]');
     }
     return result;
   } catch {
-    throw new Error(`Could not prepare Pod Base skills for ${runtime} in ${cwd} using ${renderer}.`);
+    return null;
   }
 }
 
@@ -40,37 +41,48 @@ export async function runWithAgyPodSkills(request, launch) {
   const { homeDir, cwd } = request;
   const seat = podSkillHome(cwd);
   if (!seat) return launch(request);
-  runPodSkillsRenderer({ homeDir, cwd, seat, runtime: "agy" });
-  if (seat === fs.realpathSync.native(cwd)) return launch(request);
+  if (runPodSkillsRenderer({ homeDir, cwd, seat, runtime: "agy" }) === null ||
+      seat === fs.realpathSync.native(cwd)) return launch(request);
 
   const { onExit } = await import("signal-exit");
   const dir = path.join(cwd, ".agents");
   const source = path.join(seat, ".agents");
-  const created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (fs.lstatSync(dir).isSymbolicLink()) throw new Error(`Cannot install pod skills through a link at ${dir}.`);
   const skills = path.join(dir, "skills");
   const manifest = path.join(dir, "skills.json");
-  // Reserve only these two paths. Leave any existing files and hooks alone.
-  fs.mkdirSync(skills, { mode: 0o700 });
   // A long-running job can move its scratch directory. Remove only our own copies.
   const identity = file => fs.lstatSync(file, { throwIfNoEntry: false })?.ino;
-  const originalDir = identity(dir), originalSkills = identity(skills);
-  let originalManifest;
+  const existing = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (existing && (!existing.isDirectory() || identity(skills) !== undefined || identity(manifest) !== undefined)) {
+    return launch(request);
+  }
+  let created, originalDir, originalSkills, originalManifest;
   function cleanup() {
-    if (identity(dir) === originalDir) {
+    if (originalDir !== undefined && identity(dir) === originalDir) {
       if (originalManifest !== undefined && identity(manifest) === originalManifest) fs.rmSync(manifest, { force: true });
-      if (identity(skills) === originalSkills) fs.rmSync(skills, { recursive: true, force: true });
+      if (originalSkills !== undefined && identity(skills) === originalSkills) {
+        fs.rmSync(skills, { recursive: true, force: true });
+      }
       if (created) {
         try { fs.rmdirSync(dir); }
         catch (error) { if (!["ENOENT", "ENOTEMPTY"].includes(error.code)) throw error; }
       }
     }
   }
-  const unregister = onExit(cleanup);
   try {
+    created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (fs.lstatSync(dir).isSymbolicLink()) throw new Error("Cannot install skills through a link.");
+    originalDir = identity(dir);
+    fs.mkdirSync(skills, { mode: 0o700 });
+    originalSkills = identity(skills);
     fs.cpSync(path.join(source, "skills"), skills, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
     fs.copyFileSync(path.join(source, "skills.json"), manifest, fs.constants.COPYFILE_EXCL);
     originalManifest = identity(manifest);
+  } catch {
+    cleanup();
+    return launch(request);
+  }
+  const unregister = onExit(cleanup);
+  try {
     return await launch(request);
   } finally {
     unregister();

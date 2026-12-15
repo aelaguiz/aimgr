@@ -360,27 +360,13 @@ function podClaudeArgs(args, { homeDir, cwd, modelOnly }) {
   const seat = !modelOnly && podSkillHome(cwd);
   if (!seat) return args;
   assertClaudeLocalInvocation(args);
-  const { selectedCommand, options, optionValues, projectSettingOptions } = inspectClaudeArguments(args);
-  if (selectedCommand || options.some(flag => ["--help", "-h", "--version", "-v", "--init-only", "--maintenance"].includes(flag))) {
+  const { selectedCommand, options, optionValues } = inspectClaudeArguments(args);
+  if (selectedCommand || optionValues["--project-config-root"] ||
+      options.some(flag => ["--help", "-h", "--version", "-v", "--init-only", "--maintenance"].includes(flag))) {
     return args;
   }
-  // The seat's local settings disable the unselected built-ins and personal plugins.
-  const sources = optionValues["--setting-sources"]?.at(-1).split(",").map(value => value.trim());
-  const preserveSources = sources?.includes("local") && !sources.includes("user");
-  const root = optionValues["--project-config-root"]?.at(-1);
-  const projectionCache = path.join(seat, ".claude", "pod-skill-projects");
-  const existingRoot = root && path.resolve(cwd, root);
-  // Pod Base's existing projection can carry work access and accumulated local settings.
-  const preserveRoot = existingRoot && /^[0-9a-f]{64}$/.test(path.relative(projectionCache, existingRoot))
-    && fs.statSync(existingRoot, { throwIfNoEntry: false })?.isDirectory();
-  if (preserveRoot && preserveSources) return args;
-
-  const projected = preserveRoot ? ["--setting-sources", "project,local"]
-    : runPodSkillsRenderer({ homeDir, cwd, seat, runtime: "claude" });
-  if (!projected) return args;
-  const replaced = projectSettingOptions.filter(({ flag }) => flag === "--setting-sources" ? !preserveSources : !preserveRoot);
-  const kept = args.filter((_, index) => !replaced.some(({ start, end }) => start <= index && index < end));
-  return [...(preserveSources ? projected.slice(2) : projected), ...kept];
+  const projected = runPodSkillsRenderer({ homeDir, cwd, seat, runtime: "claude" }) ?? [];
+  return [...(optionValues["--setting-sources"] ? projected.slice(2) : projected), ...args];
 }
 
 // herdrName: "keep" notes the Herdr name of this pane's agent while Claude runs; "give back"

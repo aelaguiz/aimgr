@@ -51,7 +51,6 @@ export async function runCodexInteractive({
   ownerFlushIntervalMs = 2000,
   discoverProcessSessions = discoverCodexProcessSessions,
   beforeNativeSpawn,
-  workHelperHook = false,
   nativeSpawnDeadlineMs,
   onNativeUnsubmitted,
   onNativeSession,
@@ -75,7 +74,7 @@ export async function runCodexInteractive({
     ? { PLAYWRIGHT_HEADLESS: "1", CHROMIUM_MUTE_AUDIO: "1", ...env }
     : { ...env };
   const onError = error => process.stderr.write(`[aim] Codex settings reload failed: ${error.message}\n`);
-  const invocation = await prepareInvocation({ prepared, homeDir, cwd, env: effectiveEnv, args: effectiveArgs, ownedAppServer, modelOnly, workHelperHook,
+  const invocation = await prepareInvocation({ prepared, homeDir, cwd, env: effectiveEnv, args: effectiveArgs, ownedAppServer, modelOnly,
     onWarning: warning => process.stderr.write(`[aim] Codex settings conflict in ${warning.source}; preserved alternative: ${warning.recovery}\n`),
     onError,
     onNotice: message => process.stderr.write(`[aim] ${message}\n`),
