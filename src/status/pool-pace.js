@@ -45,18 +45,21 @@ local function rises(from)
   local used = 0
   local start = nil
   local previous = nil
+  local peak = 0
   for _, entry in ipairs(recent) do
     if entry.observedAtMs > now then break end
-    if entry.observedAtMs >= from and previous
-      and type(previous.weekResetAt) == 'number' and type(entry.weekResetAt) == 'number' then
+    -- The weekly meter is cumulative. Keep its high reading even before
+    -- the rate window, so recovering from a dip cannot spend the week twice.
+    local baseline = 0
+    if previous and type(previous.weekResetAt) == 'number' and type(entry.weekResetAt) == 'number' then
       local shift = entry.weekResetAt - previous.weekResetAt
-      if shift >= -${HOUR_MS} then
-        local rise = shift > ${HOUR_MS} and entry.weekUsedPercent
-          or math.max(0, entry.weekUsedPercent - previous.weekUsedPercent)
-        used = used + rise
+      if math.abs(shift) <= ${HOUR_MS} then baseline = peak end
+      if shift >= -${HOUR_MS} and entry.observedAtMs >= from then
+        used = used + math.max(0, entry.weekUsedPercent - baseline)
         if not start or previous.observedAtMs < start then start = previous.observedAtMs end
       end
     end
+    peak = math.max(baseline, entry.weekUsedPercent)
     previous = entry
   end
   return used, start or -1

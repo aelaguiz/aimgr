@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Count a weekly usage increase once](test/status/pool-pace.test.js).** A drop and recovery before the weekly reset used to inflate both pace readings. Each window now counts only new cumulative usage, with a fresh baseline when the week resets.
+
 - **[Keep the verified Codex login for assigned Pod Base work](test/cli/codex-work.test.js).** A member signed in before separate member directories existed can use the same local login for assigned and interactive work. A signed-out member stays signed out.
 
 - **[Stop repeated MCP startup during active Codex turns](test/privacy/codex-account-state.test.js).** Each account syncs its remote plugin list independently so it cannot remove another account’s plugins.

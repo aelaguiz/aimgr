@@ -96,16 +96,19 @@ export class FakeRedisClient {
         let used = 0;
         let start;
         let previous;
+        let peak = 0;
         for (const entry of recent) {
           if (entry.observedAtMs > now) break;
-          if (entry.observedAtMs >= from && previous
-            && Number.isFinite(previous.weekResetAt) && Number.isFinite(entry.weekResetAt)) {
+          let baseline = 0;
+          if (previous && Number.isFinite(previous.weekResetAt) && Number.isFinite(entry.weekResetAt)) {
             const shift = entry.weekResetAt - previous.weekResetAt;
-            if (shift >= -3_600_000) {
-              used += shift > 3_600_000 ? entry.weekUsedPercent : Math.max(0, entry.weekUsedPercent - previous.weekUsedPercent);
+            if (Math.abs(shift) <= 3_600_000) baseline = peak;
+            if (shift >= -3_600_000 && entry.observedAtMs >= from) {
+              used += Math.max(0, entry.weekUsedPercent - baseline);
               start = Math.min(start ?? previous.observedAtMs, previous.observedAtMs);
             }
           }
+          peak = Math.max(baseline, entry.weekUsedPercent);
           previous = entry;
         }
         return [String(used), start ?? -1];

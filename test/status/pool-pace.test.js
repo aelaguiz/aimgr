@@ -142,6 +142,9 @@ test("Redis calculates fractional usage from the latest retained baseline and va
     { label: "baseline", samples: [reading(25.01, 0), reading(3, 5), reading(1.5, 10), reading(1, 10.125), reading(0.5, 10.375), reading(-1, 90)], used: 0.00375, hours: 1.5 },
     { label: "reset", samples: [reading(1.2, 80), reading(1, 85, RESET + HOUR), reading(0.6, 90, RESET), reading(0.2, 12.25, RESET + HOUR + 1)], used: 0.2225, hours: 1.2 },
     { label: "falling", samples: [reading(1.25, 50), reading(0.25, 40)], used: 0, hours: 1.25 },
+    { label: "rebound", samples: [reading(3, 100), reading(1.5, 100), reading(1.2, 0), reading(0.2, 100, RESET - 444)], used: 0, hours: 1.2 },
+    { label: "new-usage", samples: [reading(1.2, 40), reading(0.9, 0), reading(0.7, 30), reading(0.3, 45)], used: 0.05, hours: 1.2 },
+    { label: "new-week", samples: [reading(1.2, 100), reading(0.9, 0), reading(0.3, 6, RESET + 7 * DAY)], used: 0.06, hours: 1.2 },
     { label: "earlier-reset", samples: [reading(1.25, 10), reading(0.25, 20, RESET - HOUR - 1)], pace: null },
     { label: "missing-reset", samples: [reading(1.25, 10, null), reading(0.25, 20)], pace: null },
     { label: "string-reset", samples: [reading(1.25, 10, String(RESET)), reading(0.25, 20)], pace: null },
@@ -158,6 +161,7 @@ test("Redis calculates fractional usage from the latest retained baseline and va
       assert.equal(pool.pace.used, item.used, item.label);
       assert.equal(pool.pace.hours, item.hours, item.label);
     }
+    if (item.label === "rebound") assert.equal(pool.pace24h.used, 0);
     if (item.label === "baseline") {
       // The trailing day counts every rise since 3 hours ago, at least two hours and at most a day.
       assert.equal(pool.pace24h.used, 0.05375);
