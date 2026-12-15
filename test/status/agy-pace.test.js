@@ -22,11 +22,13 @@ function enrollment(t) {
   return home;
 }
 
-test("account pace survives a retry, matures after half an hour, and does not cross resets or plan changes", t => {
+test("account pace measures the first positive span, survives a retry and starts over after a reset or plan change", t => {
   const home = enrollment(t);
   const put = reading => { writeAgyUsageCache(home, reading); return readAgyObservation(home); };
   assert.equal(put(observation(0, .75)).weeklyPace, undefined);
-  assert.equal(put(observation(.25, .74)).weeklyPace, undefined);
+  const short = put(observation(.25, .74)).weeklyPace4h;
+  assert.equal(short.hours, .25);
+  assert.equal(short.complete, false);
   const measured = put(observation(1, .625));
   assert.deepEqual(measured.weeklyPace, { fractionPerDay: 3, hours: 1, observedAtMs: START + HOUR, complete: true });
   writeAgyUsageCache(home, measured, START + 2 * HOUR);
@@ -67,7 +69,7 @@ test("only a bounded day of weekly percentages is retained and only normalized p
   assert.equal(row.weeklyPace24h.hours, 24);
   assert.ok(Math.abs(row.weeklyPace24h.fractionPerDay - row.weeklyPace.fractionPerDay) < 1e-6);
   assert.equal(parseAgyObservation({ ...row, weeklySamples: ["private"] }).weeklySamples, undefined);
-  assert.equal(parseAgyObservation({ ...row, weeklyPace: { ...row.weeklyPace, hours: .25 } }).weeklyPace, undefined);
+  assert.equal(parseAgyObservation({ ...row, weeklyPace: { ...row.weeklyPace, hours: 0 } }).weeklyPace, undefined);
   // A rate measured over a longer window (an older aimgr) is not shown as the hour's.
   assert.equal(parseAgyObservation({ ...row, weeklyPace: { ...row.weeklyPace, hours: 2 } }).weeklyPace, undefined);
   writeAgyUsageCache(home, observation(80, .6));
@@ -90,7 +92,7 @@ test("a second machine can supply fresh pace for the same plan and window withou
   assert.equal(result().weeklyPace, undefined);
 });
 
-test("each Antigravity window chooses its own host for one account and ignores future or stale observations", () => {
+test("each Antigravity window chooses its own host for one account and prefers fresh observations", () => {
   const nowMs = START + 25 * HOUR;
   const latest = observation(25, .70);
   const dayHost = observation(24.95, .72);

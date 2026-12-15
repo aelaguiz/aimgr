@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { connectRedisStore } from "../../src/coordination/redis-store.js";
 import { projectLastsUntil, recordStatusPoolPace } from "../../src/status/pool-pace.js";
+import { formatPoolPaceLines } from "../../src/status/table.js";
 import { FakeRedisClient } from "../helpers/fake-redis.js";
 
 const MINUTE = 60_000;
@@ -105,29 +106,68 @@ test("idle is an observed zero; stale, short, invalid and excluded meters have e
   assert.equal(idle.pace4h.perDay, 0);
   assert.equal(idle.pace4h.partial, false);
   assert.equal(idle.pace4h.lastsUntilMs, null);
-  const pool = await report(rows);
-  assert.equal(pool.pace.perDay, 0);
-  assert.equal(pool.pace.coveredAccounts, 1);
+  const pool = await report(rows, "claude", NOW, .5);
+  near(pool.pace.perDay, 6 / 11);
+  assert.equal(pool.pace.coveredAccounts, 2);
   assert.equal(pool.pace.totalAccounts, 4);
   assert.equal(pool.pace.staleAccounts, 1);
+  assert.equal(pool.pace.oldestStaleObservedAtMs, NOW - 50 * MINUTE);
+  assert.equal(pool.pace4h.shortAccounts, 1);
+  assert.equal(pool.pace.incompleteAccounts, 3);
   assert.equal(pool.pace4h.partial, true);
-  assert.equal(pool.pace4h.lastsUntilMs, null);
-  const missing = await report([rows[1]]);
-  assert.equal(missing.pace4h, null);
+  assert.equal(pool.pace4h.lastsUntilMs, NOW + 40 * HOUR);
+  const missing = await report([rows[1]], "claude", NOW, .5);
+  assert.equal(missing.pace4h.lastsUntilMs, NOW + 40 * HOUR);
   assert.equal(missing.paceQuality.pace4h.staleAccounts, 1);
   const mixed = await report([seat(reading(0, 70)), rows[1]]);
   assert.equal(mixed.pace.partial, true);
-  assert.equal(mixed.pace.lastsUntilMs, NOW + 5 * HOUR, "preserve the one-hour date on existing readers");
-  assert.equal(mixed.pace4h.lastsUntilMs, null);
+  assert.equal(mixed.pace4h.forecastComputed, true);
+  assert.equal(mixed.pace4h.lastsUntilMs, NOW + 16 * HOUR);
   const empty = await report([rows.at(-1)]);
   assert.equal(empty.paceQuality.pace4h.totalAccounts, 0);
   assert.equal(empty.pace4h, null);
 
   await seed([reading(3, 50)]);
   const short = await report([seat(reading(0, 60))]);
-  assert.equal(short.pace24h, null);
+  near(short.pace24h.perDay, .1);
   assert.equal(short.pace4h.partial, true);
-  assert.equal(short.pace4h.lastsUntilMs, null);
+  assert.equal(short.pace4h.lastsUntilMs, NOW + 40 * HOUR);
+});
+
+test("five points observed over 90 minutes give a four-hour estimate without extrapolating the burst", async () => {
+  const { seed, report } = await reporter();
+  await seed([reading(1.5, 10)]);
+  const pool = await report([seat(reading(0, 15))], "claude", NOW, .1);
+  near(pool.pace4h.used, .05);
+  near(pool.pace4h.perDay, .3);
+  assert.equal(pool.pace4h.hours, 1.5);
+  assert.equal(pool.pace4h.shortAccounts, 1);
+  assert.equal(pool.pace4h.forecastComputed, true);
+  assert.equal(pool.pace4h.lastsUntilMs, NOW + 8 * HOUR);
+  assert.match(formatPoolPaceLines(pool, NOW).join("\n"),
+    /Runs out at the 4-hour pace: in 8\.0h at the earliest at measured use · incomplete \(1\/1 measured, 1 incomplete\) · 1 short/);
+});
+
+test("a last-known pace is returned with its timestamp only when no observations overlap the window", async () => {
+  const { seed, report } = await reporter();
+  const older = [reading(5.1, 10), reading(5, 20)];
+  await seed(older, "claude", "stale");
+  const stale = seat({ observedAtMs: null, weekUsedPercent: null }, { label: "stale" });
+  const fallback = await report([stale]);
+  near(fallback.pace4h.perDay, .6);
+  assert.equal(fallback.pace4h.outsideWindowAccounts, 1);
+  assert.equal(fallback.pace4h.partial, true);
+  assert.equal(fallback.pace4h.newestObservedAtMs, NOW - 5 * HOUR);
+  assert.equal(fallback.pace4h.lastsUntilMs, NOW + 40 * HOUR);
+  assert.match(formatPoolPaceLines(fallback, NOW).join("\n"), /Runs out at the 4-hour pace: .*last known.*5\.0h ago/);
+  await seed([reading(.1, 8)]);
+  const mixed = await report([seat(reading(0, 9)), stale]);
+  near(mixed.pace4h.perDay, .06);
+  assert.equal(mixed.pace4h.outsideWindowAccounts, 0);
+  assert.equal(mixed.pace4h.coveredAccounts, 1);
+  assert.equal(mixed.pace4h.staleAccounts, 1);
+  assert.equal(mixed.pace4h.forecastComputed, true);
+  assert.equal(mixed.pace4h.lastsUntilMs, null);
 });
 
 test("per-plan rates and dates use that plan's own weeks, independent of provisional pool weights", async () => {

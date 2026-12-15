@@ -15,14 +15,14 @@ export function weeklyWindow(observation) {
   return observation?.buckets?.find(b => b.id === "gemini-weekly");
 }
 
-export function parseWeeklyPace(pace, observedAtMs, { windowMs, minMs }) {
+export function parseWeeklyPace(pace, observedAtMs, { windowMs }) {
   // Old hosts export rates without coverage. Retain those rates and report
   // them as partial, since we cannot recover the window they actually saw.
   const legacy = pace?.complete === undefined;
-  const minHours = legacy && windowMs === PACE_WINDOWS.pace24h.windowMs ? 2 : minMs / HOUR_MS;
   const maxHours = (windowMs + (legacy && windowMs === HOUR_MS ? SAMPLE_SPACING_MS : 0)) / HOUR_MS;
-  if (!pace || !Number.isFinite(pace.fractionPerDay) || pace.fractionPerDay < 0 || pace.fractionPerDay > 48
-      || !Number.isFinite(pace.hours) || pace.hours < minHours || pace.hours > maxHours
+  if (!pace || !Number.isFinite(pace.fractionPerDay) || pace.fractionPerDay < 0
+      || !Number.isFinite(pace.hours) || pace.hours <= 0 || pace.hours > maxHours
+      || pace.fractionPerDay * pace.hours / 24 > 1 + Number.EPSILON
       || !Number.isSafeInteger(pace.observedAtMs) || pace.observedAtMs <= 0 || pace.observedAtMs > observedAtMs
       || (!legacy && typeof pace.complete !== "boolean")) return null;
   const { fractionPerDay, hours } = pace;
@@ -63,7 +63,7 @@ export function parseWeeklySamples(samples, observation) {
   return samples;
 }
 
-export function measuredWeeklyPace(samples, observation, { windowMs, minMs }) {
+export function measuredWeeklyPace(samples, observation, { windowMs }) {
   if (samples.length === 0) return null;
   const { observedAtMs } = observation;
   const latestLeft = weeklyWindow(observation).remainingFraction;
@@ -74,7 +74,7 @@ export function measuredWeeklyPace(samples, observation, { windowMs, minMs }) {
   const [beforeAt, beforeLeft] = points[after - 1] ?? points[after];
   const start = Math.max(from, beforeAt);
   const elapsed = observedAtMs - start;
-  if (elapsed < minMs) return null;
+  if (elapsed <= 0) return null;
   const startLeft = at === beforeAt ? left : beforeLeft + (left - beforeLeft) * (start - beforeAt) / (at - beforeAt);
   return {
     fractionPerDay: Math.max(0, startLeft - latestLeft) * 24 * HOUR_MS / elapsed,

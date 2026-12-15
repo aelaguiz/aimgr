@@ -1,5 +1,5 @@
 import { summarizePoolCapacity } from "./table.js";
-import { PACE_MAX_AGE_MS, summarizePoolPaces } from "./pool-pace.js";
+import { PACE_WINDOWS, summarizePoolPaces } from "./pool-pace.js";
 
 // The Antigravity pool counts in Ultra weeks. Google sells Google AI Ultra, the plan every Ultra account
 // here is on, as "20X higher AI usage than Pro plan", so a Pro account's week is a twentieth.
@@ -55,13 +55,13 @@ export function summarizeAgyPool(accountRows, nowMs) {
     ["pace", row.weeklyPace], ["pace4h", row.weeklyPace4h], ["pace24h", row.weeklyPace24h],
   ].flatMap(([field, pace]) => {
     if (row.weight === null || !Number.isFinite(row.weekUsedPercent) || !Number.isFinite(pace?.fractionPerDay)
-        || !Number.isFinite(pace.hours) || nowMs - pace.observedAtMs < 0
-        || nowMs - pace.observedAtMs > PACE_MAX_AGE_MS) return [];
+        || !(pace.hours > 0) || !Number.isFinite(pace.observedAtMs) || pace.observedAtMs > nowMs) return [];
     return [[field, {
       usedFraction: pace.fractionPerDay * pace.hours / 24,
       hours: pace.hours,
       observedAtMs: pace.observedAtMs,
       complete: pace.complete === true && row.weekResetAt > nowMs,
+      outsideWindow: pace.observedAtMs <= nowMs - PACE_WINDOWS[field].windowMs,
     }]];
   })));
   return summarizePoolPaces({ unit: "Ultra weeks", ...summary, unknownPlans }, eligible, measurements, nowMs);

@@ -2,13 +2,13 @@ export const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 export const SAMPLE_SPACING_MS = 10 * 60_000;
 const HISTORY_MS = DAY_MS + HOUR_MS;
-// The collectors retry after five minutes. Allow three intervals for an
-// observation to reach the fleet, but never turn the unobserved tail into idle time.
+// The collectors retry after five minutes. Mark three missed intervals as
+// stale, but retain observed usage and never treat the unobserved tail as idle.
 export const PACE_MAX_AGE_MS = 15 * 60_000;
 export const PACE_WINDOWS = {
-  pace: { windowMs: HOUR_MS, minMs: HOUR_MS / 2 },
-  pace4h: { windowMs: 4 * HOUR_MS, minMs: 2 * HOUR_MS },
-  pace24h: { windowMs: DAY_MS, minMs: 12 * HOUR_MS },
+  pace: { windowMs: HOUR_MS },
+  pace4h: { windowMs: 4 * HOUR_MS },
+  pace24h: { windowMs: DAY_MS },
 };
 
 // Keep the same Redis keys and timestamped samples across fleet upgrades.
@@ -21,6 +21,7 @@ local raw = redis.call('GET', KEYS[1])
 local history = raw and cjson.decode(raw) or {}
 local sample = cjson.decode(ARGV[1])
 local now = tonumber(ARGV[2])
+local plan = ARGV[3]
 local cutoff = now - ${HISTORY_MS}
 local spacing = ${SAMPLE_SPACING_MS}
 local recent = {}
@@ -39,8 +40,8 @@ end
 local changed = #recent ~= #history
 -- A concurrent caller can already have advanced the saved samples. Do not
 -- rewind its history or include its later observations in this snapshot.
-local append = sample ~= cjson.null and valid(sample)
-  and sample.observedAtMs >= cutoff and sample.observedAtMs <= now and sample.observedAtMs > lastAt
+local live = sample ~= cjson.null and valid(sample) and sample.observedAtMs <= now
+local append = live and sample.observedAtMs >= cutoff and sample.observedAtMs > lastAt
 if append and (#recent == 0 or sample.observedAtMs - lastAt >= spacing) then
   table.insert(recent, sample)
   changed = true
@@ -53,16 +54,24 @@ if changed then
     redis.call('SET', KEYS[1], cjson.encode(recent), 'PX', ttl)
   end
 end
-if sample == cjson.null or not valid(sample) or sample.observedAtMs > now
-    or now - sample.observedAtMs > ${PACE_MAX_AGE_MS} then return {} end
 -- Use the meter that supplied the balance as the last point, even if a
--- report taken later has already written something newer to Redis.
-while #recent > 0 and recent[#recent].observedAtMs >= sample.observedAtMs do
-  table.remove(recent)
+-- report taken later wrote something newer. If the provider meter is absent,
+-- use the latest compatible saved observation at the snapshot's cutoff.
+if live then
+  while #recent > 0 and recent[#recent].observedAtMs >= sample.observedAtMs do
+    table.remove(recent)
+  end
+  table.insert(recent, sample)
+else
+  while #recent > 0 and recent[#recent].observedAtMs > now do table.remove(recent) end
+  sample = recent[#recent]
+  if not sample or (plan ~= '' and sample.plan and sample.plan ~= plan) then return {} end
 end
-table.insert(recent, sample)
 
-local function measure(from, minimum)
+local function measure(window)
+  local from = now - window
+  local outside = sample.observedAtMs <= from
+  if outside then from = sample.observedAtMs - window end
   local used = 0
   local start = nil
   local partial = false
@@ -112,15 +121,15 @@ local function measure(from, minimum)
     previous = entry
   end
   local elapsed = start and sample.observedAtMs - start or 0
-  if elapsed < minimum then return {'0', 0, 0} end
-  local complete = not partial and start - from <= spacing and sample.weekResetAt > now
+  if elapsed <= 0 then return {} end
+  local complete = live and not outside and not partial and start - from <= spacing and sample.weekResetAt > now
   -- Redis's integer Lua replies would truncate fractional percentages.
-  return {string.format('%.17g', used), elapsed, complete and 1 or 0}
+  return {string.format('%.17g', used), elapsed, complete and 1 or 0, sample.observedAtMs, outside and 1 or 0}
 end
 return {
-  measure(now - ${HOUR_MS}, ${PACE_WINDOWS.pace.minMs}),
-  measure(now - ${4 * HOUR_MS}, ${PACE_WINDOWS.pace4h.minMs}),
-  measure(now - ${DAY_MS}, ${PACE_WINDOWS.pace24h.minMs})
+  measure(${HOUR_MS}),
+  measure(${4 * HOUR_MS}),
+  measure(${DAY_MS})
 }
 `;
 
@@ -130,43 +139,62 @@ return {
 // "hours" is the longest included span and completeness is a separate field.
 export function summarizePoolPaces(pool, rows, measurements, nowMs) {
   const estimatedWeights = rows.some((row) => row.estimatedWeight === true);
-  const staleAccounts = rows.filter(({ observedAtMs }) => Number.isFinite(observedAtMs)
-    && nowMs - observedAtMs > PACE_MAX_AGE_MS).length;
+  const hasBalance = (pool.measured ?? pool.capacity ?? rows.length) > 0;
   pool.paceQuality = {};
   for (const [field, { windowMs }] of Object.entries(PACE_WINDOWS)) {
+    const hasInWindow = measurements.some(item => item?.[field] && !item[field].outsideWindow);
     let used = 0;
     let perDay = 0;
     let hours = 0;
     let coveredAccounts = 0;
-    let partial = false;
+    let completeAccounts = 0;
+    let shortAccounts = 0;
+    let staleAccounts = 0;
+    let outsideWindowAccounts = 0;
+    let oldestStaleObservedAtMs = null;
     let oldestObservedAtMs = null;
     let newestObservedAtMs = null;
     for (const [index, row] of rows.entries()) {
       const point = measurements[index]?.[field];
-      if (!point) {
-        partial = true;
-        continue;
+      const observedAtMs = point?.observedAtMs ?? row.observedAtMs;
+      const stale = Number.isFinite(observedAtMs) && nowMs - observedAtMs > PACE_MAX_AGE_MS;
+      if (stale) {
+        staleAccounts += 1;
+        oldestStaleObservedAtMs = Math.min(oldestStaleObservedAtMs ?? Infinity, observedAtMs);
       }
+      // Dates from old windows are useful only as a last known estimate.
+      // Avoid summing them into a rate that has observations in this window.
+      if (!point || (hasInWindow && point.outsideWindow)) continue;
       const accountUsed = row.weight * point.usedFraction;
+      const availableWindowMs = point.outsideWindow ? windowMs : windowMs - (nowMs - point.observedAtMs);
+      const short = point.hours * HOUR_MS < availableWindowMs - SAMPLE_SPACING_MS;
+      // A five-point rise observed over only 90 minutes of a four-hour
+      // window contributes 0.3 weeks/day, rather than extrapolating to 0.8.
+      // Keep the actual span when reads cover the window with normal polling lag.
+      const rateHours = short || stale ? windowMs / HOUR_MS : point.hours;
       used += accountUsed;
-      perDay += accountUsed * 24 / point.hours;
+      perDay += accountUsed * 24 / rateHours;
       hours = Math.max(hours, point.hours);
       coveredAccounts += 1;
-      partial ||= !point.complete;
+      if (short) shortAccounts += 1;
+      if (point.outsideWindow) outsideWindowAccounts += 1;
+      if (point.complete && !short && !stale && !point.outsideWindow) completeAccounts += 1;
       oldestObservedAtMs = Math.min(oldestObservedAtMs ?? Infinity, point.observedAtMs);
       newestObservedAtMs = Math.max(newestObservedAtMs ?? 0, point.observedAtMs);
     }
+    const incompleteAccounts = rows.length - completeAccounts;
     const quality = {
-      coveredAccounts, totalAccounts: rows.length, staleAccounts, partial, estimatedWeights,
+      coveredAccounts, totalAccounts: rows.length, incompleteAccounts, shortAccounts, outsideWindowAccounts,
+      staleAccounts, oldestStaleObservedAtMs, partial: incompleteAccounts > 0, estimatedWeights,
       windowStartMs: nowMs - windowMs, windowEndMs: nowMs, oldestObservedAtMs, newestObservedAtMs,
     };
     pool.paceQuality[field] = quality;
     pool[field] = coveredAccounts ? {
       used, hours, perDay, ...quality,
-      // Existing one-hour readers interpret a null date as seven days of room.
-      // Keep their prior projection. A new forecast always reads pace4h and
-      // requires a complete window, regardless of the one-hour field.
-      lastsUntilMs: partial && field !== "pace" ? null : projectLastsUntil(rows, pool.left, perDay, nowMs),
+      // A partial forecast still spends the observed rate against all usable
+      // reserves. Readers use pace4h and show its coverage beside the date.
+      forecastComputed: hasBalance,
+      lastsUntilMs: hasBalance ? projectLastsUntil(rows, pool.left, perDay, nowMs) : null,
     } : null;
   }
   return pool;
@@ -219,22 +247,23 @@ export async function recordStatusPoolPace(store, pools, nowMs) {
     const measurements = await Promise.all(rows.map(async ({
       label, plan, memberBound, observedAtMs, weekUsedPercent, weekResetAt,
     }) => {
-      if (!Number.isSafeInteger(observedAtMs) || observedAtMs <= 0 || observedAtMs > nowMs
-          || nowMs - observedAtMs > PACE_MAX_AGE_MS || !Number.isFinite(weekUsedPercent)
-          || weekUsedPercent < 0 || weekUsedPercent > 100 || !(weekResetAt > observedAtMs)) return null;
-      const sample = { observedAtMs, weekUsedPercent, weekResetAt, ...(plan && plan !== "--" ? { plan } : {}) };
+      const valid = Number.isSafeInteger(observedAtMs) && observedAtMs > 0 && observedAtMs <= nowMs
+        && Number.isFinite(weekUsedPercent) && weekUsedPercent >= 0 && weekUsedPercent <= 100 && weekResetAt > observedAtMs;
+      const planName = plan && plan !== "--" ? plan : "";
+      const sample = valid ? { observedAtMs, weekUsedPercent, weekResetAt, ...(planName ? { plan: planName } : {}) } : null;
       try {
         const result = await store.client.eval(RECORD_WEEKLY_USAGE, {
           // Workspace-only histories may alternate between different members.
           // Old Team samples measured its first (5-hour) window, not the week.
           keys: [store.keys.poolUsage({ pool: name === "codex" && memberBound ? "codex-member-week"
             : name === "codex" && plan === "team" ? "codex-team-week" : name, label })],
-          arguments: [JSON.stringify(sample), String(nowMs)],
+          arguments: [JSON.stringify(sample), String(nowMs), planName],
         });
         return Object.fromEntries(Object.keys(PACE_WINDOWS).flatMap((field, index) => {
-          const [percent, elapsedMs, complete] = result[index] ?? [];
+          const [percent, elapsedMs, complete, observedAtMs, outside] = result[index] ?? [];
           return elapsedMs > 0 ? [[field, {
             usedFraction: Number(percent) / 100, hours: elapsedMs / HOUR_MS, complete: complete === 1, observedAtMs,
+            outsideWindow: outside === 1,
           }]] : [];
         }));
       } catch {

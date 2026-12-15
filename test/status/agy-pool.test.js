@@ -47,11 +47,15 @@ test("Antigravity distinguishes a stale rate, future reading, unknown plan and o
   ], NOW);
   assert.deepEqual(mixed.unknownPlans, ["Something New"]);
   assert.equal(mixed.capacity, 2);
-  assert.equal(mixed.pace4h.perDay, 0);
-  assert.equal(mixed.pace4h.coveredAccounts, 1);
+  assert.equal(mixed.pace4h.perDay, .5);
+  assert.equal(mixed.pace4h.coveredAccounts, 2);
   assert.equal(mixed.pace4h.staleAccounts, 1);
   assert.equal(mixed.pace4h.partial, true);
-  assert.equal(summarizeAgyPool([row("ultra", { observedAtMs: NOW - 16 * 60_000 })], NOW).pace4h, null);
+  assert.equal(mixed.pace4h.lastsUntilMs, NOW + 2 * DAY);
+  const old = summarizeAgyPool([row("ultra", { observedAtMs: NOW - 5 * HOUR })], NOW).pace4h;
+  assert.equal(old.outsideWindowAccounts, 1);
+  assert.equal(old.forecastComputed, true);
+  assert.equal(old.lastsUntilMs, NOW + DAY);
 });
 
 test("Antigravity counts a Pro week as a twentieth of an Ultra week", () => {
@@ -63,4 +67,13 @@ test("Antigravity counts a Pro week as a twentieth of an Ultra week", () => {
   assert.equal(idle.pace4h.perDay, 0);
   assert.equal(idle.pace4h.lastsUntilMs, null);
   assert.equal(idle.pace4h.partial, false);
+});
+
+test("Antigravity keeps short rates and projects four hours from use actually measured", () => {
+  const pool = summarizeAgyPool([row("short", { remainingFraction: .1, hours: 1.5, fractionPerDay: .8, complete: false })], NOW);
+  assert.ok(Math.abs(pool.pace4h.used - .05) < 1e-9);
+  assert.ok(Math.abs(pool.pace4h.perDay - .3) < 1e-9);
+  assert.equal(pool.pace4h.shortAccounts, 1);
+  assert.equal(pool.pace4h.forecastComputed, true);
+  assert.equal(pool.pace4h.lastsUntilMs, NOW + 8 * HOUR);
 });

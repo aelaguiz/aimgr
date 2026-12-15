@@ -82,9 +82,11 @@ drop in the account's Gemini weekly quota remaining over the reported `hours`,
 ending at that observation. Small increases within the period can offset usage
 and the rate floors at zero. A plan change or reset starts a new measurement.
 The samples stay in the enrollment's private status file. Fleet status chooses
-the best fresh, compatible rate separately for each window so a machine with
-a short history cannot replace a complete day from another machine. Fleet
-quality reports partial history and the endpoints of the observations used.
+the best compatible rate separately for each window, preferring fresher
+readings with complete history. Fleet status includes short and stale rates
+and the forecasts calculated from them, with their coverage and observation
+times. Only when no rate overlaps a requested window can the last known
+reading represent that window, separately labeled with its age.
 
 [Google's Antigravity CLI documentation](https://antigravity.google/docs/cli/reference/)
 

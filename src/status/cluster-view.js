@@ -380,15 +380,18 @@ function agyRows(machines, nowMs) {
     if (observation && observation.plan) {
       const weekly = weeklyWindow(observation);
       const compatible = readings.filter(r => r.plan === observation.plan
-        && weeklyWindow(r)?.resetAtMs === weekly?.resetAtMs && weekly?.resetAtMs > nowMs
+        && weeklyWindow(r)?.resetAtMs === weekly?.resetAtMs && weekly?.resetAtMs > observation.observedAtMs
         && !weekly.disabled && Number.isFinite(weekly.remainingFraction));
       // A newer host may have an hour of readings while another has a full
       // day in the same reset period. Choose each compatible window on its own.
-      for (const field of Object.keys(AGY_PACE_FIELDS)) {
+      for (const [field, { windowMs }] of Object.entries(AGY_PACE_FIELDS)) {
+        const inWindow = (pace) => pace.observedAtMs > nowMs - windowMs;
+        const fresh = (pace) => nowMs - pace.observedAtMs <= PACE_MAX_AGE_MS;
         const candidates = compatible.map(r => r[field])
-          .filter(pace => pace && nowMs - pace.observedAtMs <= PACE_MAX_AGE_MS
-            && observation.observedAtMs - pace.observedAtMs < AGY_STATUS_STALE_MS)
-          .sort((a, b) => Number(b.complete === true) - Number(a.complete === true)
+          .filter(Boolean)
+          .sort((a, b) => Number(inWindow(b)) - Number(inWindow(a))
+            || Number(fresh(b)) - Number(fresh(a))
+            || Number(b.complete === true) - Number(a.complete === true)
             || b.observedAtMs - a.observedAtMs);
         if (candidates.length) observation[field] = candidates[0];
         else delete observation[field];

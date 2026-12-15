@@ -275,7 +275,7 @@ export function buildStatusPool(entries, accountRows, now, { unit, weightNote, c
 export function formatPoolCapacityLines(summary, {
   unit = summary.unit, weightNote, excluded, excludedAccountCount = 0, unknownPlans = summary.unknownPlans ?? [], now,
 }) {
-  if (summary.measured === 0) return ["Pool: no weekly usage readings"];
+  if (summary.measured === 0) return ["Pool: no weekly usage readings", ...formatPoolPaceLines(summary, now)];
   const units = (count) => count.toFixed(1);
   const percent = (count) => Math.round(100 * count / summary.capacity);
   const left = [
@@ -310,18 +310,24 @@ export function formatPoolCapacityLines(summary, {
 
 export function formatPoolPaceLines(summary, now) {
   const lines = [];
+  const coverage = (pace) => [
+    pace.outsideWindowAccounts > 0 && `last known · latest observation ${formatStatusDeltaMsCell(now - pace.newestObservedAtMs)} ago`,
+    pace.partial && `incomplete (${pace.coveredAccounts}/${pace.totalAccounts} measured, ${pace.incompleteAccounts} incomplete)`,
+    pace.shortAccounts > 0 && `${pace.shortAccounts} short`,
+    pace.staleAccounts > 0 && `${pace.staleAccounts} stale (oldest ${formatStatusDeltaMsCell(now - pace.oldestStaleObservedAtMs)} ago)`,
+    pace.estimatedWeights && "estimated plan weights",
+  ].filter(Boolean).map(label => ` · ${label}`).join("");
   for (const [field, hours] of [["pace", 1], ["pace4h", 4], ["pace24h", 24]]) {
     const pace = summary[field];
     if (!pace) continue;
-    const quality = [
-      pace.partial && `partial (${pace.coveredAccounts}/${pace.totalAccounts} accounts)`,
-      pace.estimatedWeights && "estimated plan weights",
-    ].filter(Boolean);
-    lines.push(`${hours}h pace: ${pace.perDay.toFixed(2)} a day${quality.length ? ` · ${quality.join(" · ")}` : ""}`);
+    lines.push(`${hours}h pace: ${pace.perDay.toFixed(2)} a day${coverage(pace)}`);
   }
-  const forecast = (pace) => !pace || pace.partial ? "unavailable"
-    : pace.lastsUntilMs === null ? "at least 7 days"
+  const forecast = (pace) => {
+    if (!pace || (pace.lastsUntilMs === null && pace.partial && !pace.forecastComputed)) return "unavailable";
+    const date = pace.lastsUntilMs === null ? "at least 7 days"
       : `in ${formatStatusDeltaMsCell(pace.lastsUntilMs - now)} at the earliest`;
+    return `${date}${pace.partial ? " at measured use" : ""}${coverage(pace)}`;
+  };
   // Other window projections remain in JSON for compatibility. The forecast
   // shown in status always uses the unrounded four-hour rate.
   if (lines.length) lines.push(`Runs out at the 4-hour pace: ${forecast(summary.pace4h)}`);

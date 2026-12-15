@@ -187,24 +187,27 @@ For subscription pace, `aim cluster status --json` reports `pace`,
 `pace4h` and `pace24h` for the trailing 1, 4 and 24 hours ending at
 `checkedAtMs`. `pace` remains the one-hour field for existing readers. Each
 window reports the weighted plan weeks used, the longest observed span in
-hours and the sum of unrounded account rates in plan weeks per day. Rates
-divide by the time through each account's last provider observation. Status
-keeps 25 hours of Claude and Codex readings in Redis, at least ten minutes
+hours and the sum of unrounded account rates in plan weeks per day. With
+ordinary polling lag, rates divide by the time observed. Status keeps 25
+hours of Claude and Codex readings in Redis, at least ten minutes
 apart, and includes a newer observation in the calculation even when it is
-too early to save. A reading older than 15 minutes misses the window.
+too early to save. A reading older than 15 minutes is marked stale.
 
 `paceQuality` reports account coverage, staleness, estimated plan weights,
 the requested window boundaries and the oldest and newest endpoints used.
-A null rate means the window could not be measured. A zero rate means the
-observed meters reported no net usage. Partial rates describe the accounts
-and time that could be measured. New collectors need at least half the
-requested window to estimate a rate for an account.
+A null rate means there was no measurable span with compatible readings.
+A zero rate means the observed meters reported no usage. Status shows
+partial and stale rates. It divides substantially short or stale spans by
+the requested window length so a brief burst does not stand in for the
+whole window. If there are no observations within the requested window,
+status can show a separately labeled last known rate and its age.
 
 Use `pace4h.lastsUntilMs` for the run-out date. It counts the capacity already
 spent on accounts that reset within seven days and gives the earliest
-depletion under that assumption. A complete window with a null date lasts at
-least seven days. A missing or partial window has no forecast. The pooled
-date assumes work can move between accounts. Codex `planPaces` in mixed pools
+depletion under that assumption. A null date with `forecastComputed: true`
+means at least seven days at measured use. Partial forecasts include the
+coverage of the observed usage used for the projection. The pooled date
+assumes work can move between accounts. Codex `planPaces` in mixed pools
 project depletion independently in each plan's own weeks. The pooled Business
 Premium conversion is provisional until the relative plan capacity is measured.
 

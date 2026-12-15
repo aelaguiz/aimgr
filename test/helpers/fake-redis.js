@@ -72,8 +72,9 @@ export class FakeRedisClient {
     const [key, targetKey] = keys;
     this.expireIfNeeded(key);
     if (script.includes("AIMGR_WEEKLY_USAGE_V2")) {
-      const sample = JSON.parse(args[0]);
+      const current = JSON.parse(args[0]);
       const now = Number(args[1]);
+      const plan = args[2];
       const cutoff = now - 25 * HOUR_MS;
       const history = JSON.parse(this.values.get(key) ?? "[]");
       const recent = [];
@@ -84,8 +85,8 @@ export class FakeRedisClient {
       }
       const newest = recent.at(-1);
       let changed = recent.length !== history.length;
-      if (!newest || sample.observedAtMs - newest.observedAtMs >= SAMPLE_SPACING_MS) {
-        recent.push(sample);
+      if (current && (!newest || current.observedAtMs - newest.observedAtMs >= SAMPLE_SPACING_MS)) {
+        recent.push(current);
         changed = true;
       }
       if (changed && recent.length === 0) {
@@ -95,9 +96,12 @@ export class FakeRedisClient {
         this.values.set(key, JSON.stringify(recent));
         this.expirations.set(key, this.nowMs + Math.max(1, recent.at(-1).observedAtMs - cutoff));
       }
+      const sample = current ?? recent.findLast(entry => entry.observedAtMs <= now);
+      if (!sample || (!current && plan && sample.plan && sample.plan !== plan)) return [];
       const samples = [...recent.filter(entry => entry.observedAtMs < sample.observedAtMs), sample];
-      const measure = ({ windowMs, minMs }) => {
-        const from = now - windowMs;
+      const measure = ({ windowMs }) => {
+        const outside = sample.observedAtMs <= now - windowMs;
+        const from = (outside ? sample.observedAtMs : now) - windowMs;
         let used = 0;
         let start;
         let partial = false;
@@ -138,8 +142,9 @@ export class FakeRedisClient {
           previous = entry;
         }
         const elapsed = sample.observedAtMs - start;
-        if (!(elapsed >= minMs)) return ["0", 0, 0];
-        return [String(used), elapsed, !partial && start - from <= SAMPLE_SPACING_MS && sample.weekResetAt > now ? 1 : 0];
+        if (!(elapsed > 0)) return [];
+        const complete = current && !outside && !partial && start - from <= SAMPLE_SPACING_MS && sample.weekResetAt > now;
+        return [String(used), elapsed, complete ? 1 : 0, sample.observedAtMs, outside ? 1 : 0];
       };
       return Object.values(PACE_WINDOWS).map(measure);
     }
