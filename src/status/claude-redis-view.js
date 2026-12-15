@@ -1393,6 +1393,7 @@ export function usageColumns(accounts, nowMs) {
       session: findWindow(account.usage, windows[0].labels),
       fable: findWindow(account.usage, windows[2].labels),
       observedAtMs: account.usageObservedAtMs,
+      countsTowardPool: account.countsTowardPool,
     };
   });
   const poolOptions = {
@@ -1578,6 +1579,9 @@ export function buildClaudeStatusAccountTable(result) {
   const countsByStatus = new Map();
   const accountRows = describedAccounts.map(({ account, operator }, index) => {
     countsByStatus.set(operator.status, (countsByStatus.get(operator.status) ?? 0) + 1);
+    const entry = columns.entries[index];
+    const balanceEligible = account.countsTowardPool !== false
+      && (operator.status !== "NOT SIGNED IN" || Number.isFinite(entry.week?.usedPercent));
     const opus = findWindow(account.usage, ["Opus"]);
     // Both local and fleet account rows carry the selected observation's window.
     // A cached zero projected after a reset is not a new provider reading.
@@ -1587,7 +1591,7 @@ export function buildClaudeStatusAccountTable(result) {
     const activeOpus = Number.isFinite(opus?.usedPercent) && opus.active !== false
       && !(opus.resetAt <= nowMs) && opusObservedAtMs !== null ? opus : null;
     return {
-      ...buildPoolAccountRow(columns.entries[index], {
+      ...buildPoolAccountRow(entry, {
         label: account.label,
         status: operator.status.toLowerCase(),
         plan: formatClaudePlan(account),
@@ -1599,7 +1603,7 @@ export function buildClaudeStatusAccountTable(result) {
       opusBlocked: activeOpus ? ["exceeded", "blocked"].includes(activeOpus.severity) : null,
       usage: projectClaudeUsageMoney(account.usage),
       money: resolveAccountMoney({ provider: ANTHROPIC_PROVIDER }, { ...account.usage, status: account.authState }),
-      ...(account.countsTowardPool === false ? { countsTowardPool: false } : {}),
+      ...(!balanceEligible ? { countsTowardPool: false } : {}),
     };
   });
   const pool = buildStatusPool(columns.entries, accountRows, nowMs, {

@@ -695,6 +695,8 @@ test("cluster status --json gives one pool from every machine's freshest reading
   assert.equal(claude.left, 0, "the fresh reading from another machine wins over this machine's stale one");
   assert.deepEqual(claude.counts, { ready: 0, limited: 1, needsLogin: 0 });
   assert.equal(claude.accountRows.find((row) => row.label === "alpha").weekUsedPercent, 100);
+  assert.equal(claude.accountRows.find((row) => row.label === "beta").countsTowardPool, false);
+  assert.equal(claude.paceQuality.pace4h.totalAccounts, 1);
   assert.equal(codex.unit, "Pro Max weeks");
   assert.equal(codex.counts.ready, 1);
   // Antigravity's capacity, what comes back and pace use the Claude and Codex calculation.
@@ -718,6 +720,28 @@ test("cluster status --json gives one pool from every machine's freshest reading
     }],
   });
   assert.doesNotMatch(result.stdout, /secret stderr|route-secret-marker/);
+});
+
+test("fleet pace uses an observation collected after start and ignores one after the snapshot cutoff", async () => {
+  const home = homeFor("m5");
+  const cutoff = NOW + 3_000;
+  const result = await runCliWithExitCode(["cluster", "status", "--json", "--home", home], {
+    nowImpl: (() => {
+      let call = 0;
+      return () => call++ === 0 ? NOW : cutoff;
+    })(),
+    clusterLocalStatusImpl: async () => machineStatus({ alpha: signedIn("alpha", 25, NOW) }),
+    clusterRemoteStatusImpl: async (target) => {
+      if (target.includes("mini-1")) return remoteText(machineStatus({ alpha: signedIn("alpha", 50, NOW + 2_000) }));
+      if (target.includes("mini-2")) return remoteText(machineStatus({ alpha: signedIn("alpha", 100, NOW + 4_000) }));
+      return remoteText(machineStatus());
+    },
+  });
+  const { checkedAtMs, pools } = JSON.parse(result.stdout);
+  assert.equal(checkedAtMs, cutoff);
+  assert.equal(pools.claude.accountRows.find((row) => row.label === "alpha").weekUsedPercent, 50);
+  assert.equal(pools.claude.paceQuality.pace4h.totalAccounts, 1);
+  assert.equal(pools.claude.paceQuality.pace4h.windowEndMs, cutoff);
 });
 
 

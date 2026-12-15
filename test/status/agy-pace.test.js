@@ -28,7 +28,7 @@ test("account pace survives a retry, matures after half an hour, and does not cr
   assert.equal(put(observation(0, .75)).weeklyPace, undefined);
   assert.equal(put(observation(.25, .74)).weeklyPace, undefined);
   const measured = put(observation(1, .625));
-  assert.deepEqual(measured.weeklyPace, { fractionPerDay: 3, hours: 1, observedAtMs: START + HOUR });
+  assert.deepEqual(measured.weeklyPace, { fractionPerDay: 3, hours: 1, observedAtMs: START + HOUR, complete: true });
   writeAgyUsageCache(home, measured, START + 2 * HOUR);
   assert.deepEqual(readAgyObservation(home), measured);
   assert.ok(!("weeklySamples" in measured));
@@ -36,8 +36,10 @@ test("account pace survives a retry, matures after half an hour, and does not cr
   assert.equal(put(observation(2, .9)).weeklyPace.fractionPerDay, 0);
   assert.equal(put(observation(2.5, .8, "Starter")).weeklyPace, undefined);
   assert.equal(put(observation(3, .7, "Starter", RESET + 24 * HOUR)).weeklyPace, undefined);
-  // Readings more than an hour old don't start a measurement.
-  assert.equal(put(observation(5, .6, "Starter", RESET + 24 * HOUR)).weeklyPace, undefined);
+  // A gap across an interpolation boundary can only give a partial estimate.
+  assert.equal(put(observation(5, .6, "Starter", RESET + 24 * HOUR)).weeklyPace.complete, false);
+  writeAgyUsageCache(home, observation(4.9, .2, "Starter", RESET + 24 * HOUR));
+  assert.equal(readAgyObservation(home).observedAtMs, START + 5 * HOUR);
   clearAgyObservation(home);
   assert.equal(readAgyObservation(home), null);
 });
@@ -56,13 +58,13 @@ test("only a bounded day of weekly percentages is retained and only normalized p
   const home = enrollment(t);
   for (let i = 0; i <= 30 * 12; i++) writeAgyUsageCache(home, observation(i / 12, 1 - i / 1000));
   const cache = JSON.parse(fs.readFileSync(path.join(path.dirname(home), "status.json")));
-  assert.ok(cache.weeklySamples.length <= 144);
-  assert.ok(cache.weeklySamples[0][0] >= cache.observedAtMs - 24 * HOUR);
+  assert.ok(cache.weeklySamples.length <= 150);
+  assert.ok(cache.weeklySamples[0][0] >= cache.observedAtMs - 25 * HOUR);
   for (const sample of cache.weeklySamples) assert.equal(sample.length, 2);
   const row = readAgyObservation(home);
-  assert.ok(row.weeklyPace.hours <= 7 / 6 && row.weeklyPace.hours >= 1);
-  // Beside the hour's rate, the trailing day's, measured over the day of retained readings.
-  assert.ok(row.weeklyPace24h.hours <= 24 && row.weeklyPace24h.hours > 23);
+  assert.equal(row.weeklyPace.hours, 1);
+  assert.equal(row.weeklyPace4h.hours, 4);
+  assert.equal(row.weeklyPace24h.hours, 24);
   assert.ok(Math.abs(row.weeklyPace24h.fractionPerDay - row.weeklyPace.fractionPerDay) < 1e-6);
   assert.equal(parseAgyObservation({ ...row, weeklySamples: ["private"] }).weeklySamples, undefined);
   assert.equal(parseAgyObservation({ ...row, weeklyPace: { ...row.weeklyPace, hours: .25 } }).weeklyPace, undefined);
@@ -78,11 +80,40 @@ test("a second machine can supply fresh pace for the same plan and window withou
   const newest = observation(2.05, .85);
   const machine = (name, obs) => ({ name, view: { accounts: [], agy: { runtime: "supported", localState: "available",
     connections: [{ label: "work", status: "ready", observation: obs }] } } });
-  const result = () => buildClusterPools([machine("first", source), machine("second", newest)]).agy.accountRows[0].observation;
+  const result = () => buildClusterPools([machine("first", source), machine("second", newest)],
+    { nowMs: newest.observedAtMs }).agy.accountRows[0].observation;
   assert.deepEqual(result(), { ...newest, weeklyPace: source.weeklyPace });
   newest.plan = "Starter";
   assert.equal(result().weeklyPace, undefined);
   newest.plan = "Ultra";
   newest.buckets[0].resetAtMs += HOUR;
   assert.equal(result().weeklyPace, undefined);
+});
+
+test("each Antigravity window chooses its own host for one account and ignores future or stale observations", () => {
+  const nowMs = START + 25 * HOUR;
+  const latest = observation(25, .70);
+  const dayHost = observation(24.95, .72);
+  const future = observation(25.02, .01);
+  const stale = observation(24.72, .73);
+  const addPace = (row, field, hours, rate, complete = true) => {
+    row[field] = { fractionPerDay: rate, hours, observedAtMs: row.observedAtMs, complete };
+  };
+  addPace(latest, "weeklyPace", 1, .24);
+  addPace(latest, "weeklyPace24h", 13, .95, false);
+  addPace(latest, "weeklyPace4h", 3, .44, false);
+  addPace(dayHost, "weeklyPace24h", 24, .17);
+  addPace(dayHost, "weeklyPace4h", 4, .19);
+  addPace(future, "weeklyPace", 1, 7);
+  addPace(stale, "weeklyPace4h", 4, 3);
+  const machine = (row, index) => ({ name: String(index), view: { accounts: [], agy: {
+    runtime: "supported", localState: "available", connections: [{ label: "shared", status: "ready", observation: row }],
+  } } });
+  const pool = buildClusterPools([latest, dayHost, future, stale].map(machine), { nowMs }).agy;
+  assert.equal(pool.accountRows.length, 1);
+  assert.ok(Math.abs(pool.left - .7) < 1e-9);
+  assert.equal(pool.pace.perDay, .24);
+  assert.equal(pool.pace4h.perDay, .19);
+  assert.equal(pool.pace24h.perDay, .17);
+  assert.equal(pool.pace4h.partial, false);
 });

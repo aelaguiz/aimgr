@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { connectRedisStore } from "../../src/coordination/redis-store.js";
-import { computePoolPace, recordStatusPoolPace } from "../../src/status/pool-pace.js";
+import { projectLastsUntil, recordStatusPoolPace } from "../../src/status/pool-pace.js";
 import { FakeRedisClient } from "../helpers/fake-redis.js";
 
 const MINUTE = 60_000;
@@ -14,189 +14,178 @@ function reading(hoursAgo, weekUsedPercent, weekResetAt = RESET) {
   return { observedAtMs: NOW - hoursAgo * HOUR, weekUsedPercent, weekResetAt };
 }
 
-test("pool pace sums weighted account usage and takes the earliest counted start", () => {
-  const perAccount = new Map([
-    ["same-week", [2, NOW - 1.25 * HOUR]],
-    ["reset", [5, NOW - HOUR]],
-    ["stale", [0]],
-  ]);
-  const pool = { left: 10, accountRows: [
-    { label: "same-week", weight: 1 },
-    { label: "reset", weight: 0.46 },
-    { label: "stale", weight: 1 },
-  ] };
-  const pace = computePoolPace(pool, perAccount, NOW);
-  assert.equal(pace.used.toFixed(3), "0.043");
-  assert.equal(pace.hours, 1.25);
-  assert.equal(pace.perDay.toFixed(3), "0.936");
-  assert.equal(pace.lastsUntilMs, null);
-});
+function near(actual, expected) {
+  assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} should equal ${expected}`);
+}
 
-test("pool pace sums each account's daily rate over its own observed span", () => {
-  const pool = { left: 10, accountRows: [
-    { label: "long", weight: 1 },
-    { label: "short", weight: 1 },
-  ] };
-  const perAccount = new Map([
-    ["long", [10, NOW - 20 * HOUR]],
-    ["short", [30, NOW - 3 * HOUR]],
-  ]);
-  const pace = computePoolPace(pool, perAccount, NOW);
-  assert.equal(pace.used, 0.4);
-  assert.equal(pace.hours, 20);
-  assert.equal(pace.perDay, 0.1 / 20 * 24 + 0.3 / 3 * 24);
-});
-
-test("pool pace needs readings at least half an hour back and measures the observed span", () => {
-  const pool = { left: 4, accountRows: [{ label: "account", weight: 1 }, { label: "stale", weight: 1 }] };
-  const perAccount = new Map([
-    ["stale", [0]],
-    ["account", [12.5, NOW - 0.49 * HOUR]],
-  ]);
-  assert.equal(computePoolPace(pool, perAccount, NOW), null);
-  perAccount.set("account", [12.5, NOW - HOUR]);
-  assert.deepEqual(computePoolPace(pool, perAccount, NOW), {
-    used: 0.125, hours: 1, perDay: 3, lastsUntilMs: NOW + 32 * HOUR,
-  });
-  // A span shorter than half an hour counts as half an hour, so one fresh reading can't spike the rate.
-  perAccount.set("stale", [12.5, NOW - HOUR / 3]);
-  assert.equal(computePoolPace(pool, perAccount, NOW).perDay, 9);
-});
-
-test("forecast adds remaining weekly resets before it can run out", () => {
-  const perAccount = new Map([["account", [50, NOW - 24 * HOUR]]]);
-  const resetAt = NOW + 12 * HOUR;
-  const pool = { left: 0.5, accountRows: [
-    { label: "account", weight: 1, weekUsedPercent: 100, weekResetAt: resetAt },
-  ] };
-  assert.equal(computePoolPace(pool, perAccount, NOW).lastsUntilMs, NOW + 3 * DAY);
-
-  pool.accountRows[0].weekResetAt = NOW + DAY;
-  assert.equal(computePoolPace(pool, perAccount, NOW).lastsUntilMs, NOW + 3 * DAY);
-
-  pool.accountRows[0].weekResetAt = NOW + DAY + MINUTE;
-  assert.equal(computePoolPace(pool, perAccount, NOW).lastsUntilMs, NOW + DAY);
-});
-
-test("Redis history appends readings ten minutes apart, trims at 25 hours, and scopes by pool", async () => {
+async function reporter() {
   const client = new FakeRedisClient({ nowMs: NOW });
   const store = await connectRedisStore({ client, keyPrefix: "aimgr:pace-test" });
-  const label = "account";
-  const key = store.keys.poolUsage({ pool: "claude", label });
-  assert.equal(key, "aimgr:pace-test:poolUsage:claude:account");
-  const write = (nowMs, observedAtMs, weekUsedPercent, name = "claude") => recordStatusPoolPace(store, {
-    [name]: { left: 0.5, accountRows: [{ label, weight: 1, observedAtMs, weekUsedPercent, weekResetAt: RESET }] },
-  }, nowMs);
+  return {
+    client,
+    key: (pool = "claude", label = "seat") => store.keys.poolUsage({ pool, label }),
+    seed: (samples, pool = "claude", label = "seat") => client.set(store.keys.poolUsage({ pool, label }), JSON.stringify(samples)),
+    async report(rows, name = "claude", nowMs = NOW, left = 1) {
+      const pool = { left, accountRows: rows };
+      await recordStatusPoolPace(store, { [name]: pool }, nowMs);
+      return pool;
+    },
+  };
+}
 
-  await write(NOW, NOW, 10);
-  await write(NOW + 9 * MINUTE, NOW + 9 * MINUTE, 15);
-  await write(NOW + 10 * MINUTE, NOW, 20);
-  await write(NOW + 10 * MINUTE, NOW - MINUTE, 0);
-  await Promise.all([write(NOW + 10 * MINUTE, NOW + 10 * MINUTE, 25), write(NOW + 10 * MINUTE, NOW + 10 * MINUTE, 25)]);
-  await write(NOW + 10 * MINUTE, NOW + 10 * MINUTE, 50, "codex");
-  assert.deepEqual(JSON.parse(await client.get(key)), [reading(0, 10), reading(-1 / 6, 25)]);
-  assert.equal(JSON.parse(await client.get(store.keys.poolUsage({ pool: "codex", label })))[0].weekUsedPercent, 50);
+const seat = (sample, fields = {}) => ({ label: "seat", weight: 1, ...sample, ...fields });
 
-  client.advanceTime(25 * HOUR + MINUTE);
-  await write(client.nowMs, NOW + 10 * MINUTE, 25);
-  assert.deepEqual(JSON.parse(await client.get(key)), [reading(-1 / 6, 25)]);
-
-  client.advanceTime(10 * MINUTE);
-  await write(client.nowMs, NOW + 10 * MINUTE, 25);
-  assert.equal(await client.get(key), null);
+test("three trailing paces use the same fresh meter as the balance inside Redis save spacing", async () => {
+  const { client, key, seed, report } = await reporter();
+  const samples = [reading(24, 13), reading(4, 13), reading(1, 13), reading(0.1, 44)];
+  await seed(samples);
+  const pool = await report([seat(reading(0, 50))]);
+  near(pool.pace.used, .37);
+  near(pool.pace.perDay, 8.88);
+  near(pool.pace4h.perDay, 2.22);
+  near(pool.pace24h.perDay, .37);
+  assert.equal(pool.pace.hours, 1);
+  assert.equal(pool.pace4h.hours, 4);
+  assert.equal(pool.pace24h.hours, 24);
+  assert.equal(pool.pace4h.lastsUntilMs, NOW + Math.round(DAY / 2.22));
+  assert.notEqual(pool.pace.lastsUntilMs, pool.pace4h.lastsUntilMs);
+  assert.deepEqual(JSON.parse(await client.get(key())), samples);
 });
 
-test("Codex Team starts a new weekly history and an account on credits contributes no pace or reset", async () => {
-  const client = new FakeRedisClient({ nowMs: NOW });
-  const store = await connectRedisStore({ client, keyPrefix: "aimgr:pace-test" });
-  const label = "cratejoy";
-  const oldKey = store.keys.poolUsage({ pool: "codex", label });
-  const weekKey = store.keys.poolUsage({ pool: "codex-team-week", label });
-  const oldHistory = [reading(4, 90, NOW + HOUR), reading(3, 20, NOW + 2 * HOUR)];
-  await client.set(oldKey, JSON.stringify(oldHistory));
-  const team = { label, plan: "team", weight: 1, ...reading(2, 20) };
-  const pool = { left: 0.8, accountRows: [team] };
-  await recordStatusPoolPace(store, { codex: pool }, NOW);
-  assert.equal(pool.pace, null);
-  assert.deepEqual(JSON.parse(await client.get(weekKey)), [reading(2, 20)]);
-  assert.deepEqual(JSON.parse(await client.get(oldKey)), oldHistory);
-
-  Object.assign(team, { ...reading(0, 100), countsTowardPool: false });
-  await recordStatusPoolPace(store, { codex: pool }, NOW);
-  assert.equal(pool.pace, null);
-  assert.deepEqual(JSON.parse(await client.get(weekKey)), [reading(2, 20)]);
-  assert.deepEqual(JSON.parse(await client.get(oldKey)), oldHistory);
-
-  pool.accountRows.push({ label: "pro", weight: 1, weekUsedPercent: 0 });
-  const pace = computePoolPace(pool, new Map([
-    [label, [100, NOW - 24 * HOUR]], ["pro", [50, NOW - 12 * HOUR]],
-  ]), NOW);
-  assert.deepEqual(pace, { used: 0.5, hours: 12, perDay: 1, lastsUntilMs: NOW + 0.8 * DAY });
+test("twenty points in one hour count once and show 4.8, 1.2 and 0.2 across the three windows", async () => {
+  const { seed, report } = await reporter();
+  await seed([reading(24, 20), reading(4, 20), reading(1, 20)]);
+  const pool = await report([seat(reading(0, 40))]);
+  near(pool.pace.perDay, 4.8);
+  near(pool.pace4h.perDay, 1.2);
+  near(pool.pace24h.perDay, .2);
 });
 
-test("Redis calculates fractional usage from the latest retained baseline and valid weekly pairs", async () => {
-  const client = new FakeRedisClient({ nowMs: NOW });
-  const store = await connectRedisStore({ client, keyPrefix: "aimgr:pace-math" });
-  const cases = [
-    // Readings older than the hour count only as the baseline for the first rise inside it.
-    { label: "baseline", samples: [reading(25.01, 0), reading(3, 5), reading(1.5, 10), reading(1, 10.125), reading(0.5, 10.375), reading(-1, 90)], used: 0.00375, hours: 1.5 },
-    { label: "reset", samples: [reading(1.2, 80), reading(1, 85, RESET + HOUR), reading(0.6, 90, RESET), reading(0.2, 12.25, RESET + HOUR + 1)], used: 0.2225, hours: 1.2 },
-    { label: "falling", samples: [reading(1.25, 50), reading(0.25, 40)], used: 0, hours: 1.25 },
-    { label: "rebound", samples: [reading(3, 100), reading(1.5, 100), reading(1.2, 0), reading(0.2, 100, RESET - 444)], used: 0, hours: 1.2 },
-    { label: "new-usage", samples: [reading(1.2, 40), reading(0.9, 0), reading(0.7, 30), reading(0.3, 45)], used: 0.05, hours: 1.2 },
-    { label: "new-week", samples: [reading(1.2, 100), reading(0.9, 0), reading(0.3, 6, RESET + 7 * DAY)], used: 0.06, hours: 1.2 },
-    { label: "earlier-reset", samples: [reading(1.25, 10), reading(0.25, 20, RESET - HOUR - 1)], pace: null },
-    { label: "missing-reset", samples: [reading(1.25, 10, null), reading(0.25, 20)], pace: null },
-    { label: "string-reset", samples: [reading(1.25, 10, String(RESET)), reading(0.25, 20)], pace: null },
-    { label: "future", samples: [reading(1.25, 10), reading(-1, 20)], pace: null },
+test("the start interpolates within a period and the end never extends past the provider reading", async () => {
+  const { seed, report } = await reporter();
+  await seed([reading(7 / 6, 10), reading(5 / 6, 14), reading(0.25, 20)]);
+  const pool = await report([seat(reading(0.1, 24))]);
+  near(pool.pace.used, .12);
+  near(pool.pace.hours, .9);
+  near(pool.pace.perDay, .12 * 24 / .9);
+  assert.equal(pool.pace.oldestObservedAtMs, NOW - 0.1 * HOUR);
+  assert.equal(pool.pace.partial, false);
+});
+
+test("cumulative peaks and resets count once, without interpolating a reset jump", async () => {
+  const { seed, report } = await reporter();
+  const resetAt = NOW - 0.5 * HOUR;
+  await seed([
+    reading(3, 90, resetAt), reading(1, 90, resetAt), reading(0.75, 95, resetAt),
+    reading(0.65, 92, resetAt), reading(0.45, 0, RESET), reading(0.25, 5, RESET),
+  ]);
+  const pool = await report([seat(reading(0, 10))]);
+  near(pool.pace.used, .15);
+  near(pool.pace.perDay, 3.6);
+
+  await seed([reading(1.1, 90), reading(0.9, 0, RESET + DAY)]);
+  const crossing = await report([seat(reading(0, 10, RESET + DAY))]);
+  near(crossing.pace.used, .1);
+  near(crossing.pace.hours, .9);
+  assert.equal(crossing.pace.partial, false);
+});
+
+test("idle is an observed zero; stale, short, invalid and excluded meters have explicit coverage", async () => {
+  const { seed, report } = await reporter();
+  await seed([reading(24, 50), reading(4, 50), reading(1, 50)]);
+  await seed([reading(1.2, 5), reading(50 / 60, 10)], "claude", "stale");
+  const rows = [
+    seat(reading(0, 50)),
+    seat(reading(50 / 60, 10), { label: "stale" }),
+    seat(reading(0, -5), { label: "invalid" }),
+    seat(reading(-0.1, 20), { label: "future" }),
+    seat(reading(0, 100), { label: "credits", countsTowardPool: false }),
   ];
-  for (const item of cases) {
-    const key = store.keys.poolUsage({ pool: "claude", label: item.label });
-    await client.set(key, JSON.stringify(item.samples));
-    const pool = { left: 10, accountRows: [{ label: item.label, weight: 1, observedAtMs: null, weekUsedPercent: null }] };
-    await recordStatusPoolPace(store, { claude: pool }, NOW);
-    if (item.pace === null) {
-      assert.equal(pool.pace, null, item.label);
-    } else {
-      assert.equal(pool.pace.used, item.used, item.label);
-      assert.equal(pool.pace.hours, item.hours, item.label);
-    }
-    if (item.label === "rebound") assert.equal(pool.pace24h.used, 0);
-    if (item.label === "baseline") {
-      // The trailing day counts every rise since 3 hours ago, at least two hours and at most a day.
-      assert.equal(pool.pace24h.used, 0.05375);
-      assert.equal(pool.pace24h.hours, 3);
-      assert.equal(pool.pace24h.perDay, 0.05375 / 3 * 24);
-      assert.deepEqual(JSON.parse(await client.get(key)), item.samples.slice(1));
-    }
-  }
+  const idle = await report(rows.slice(0, 1));
+  assert.equal(idle.pace4h.perDay, 0);
+  assert.equal(idle.pace4h.partial, false);
+  assert.equal(idle.pace4h.lastsUntilMs, null);
+  const pool = await report(rows);
+  assert.equal(pool.pace.perDay, 0);
+  assert.equal(pool.pace.coveredAccounts, 1);
+  assert.equal(pool.pace.totalAccounts, 4);
+  assert.equal(pool.pace.staleAccounts, 1);
+  assert.equal(pool.pace4h.partial, true);
+  assert.equal(pool.pace4h.lastsUntilMs, null);
+  const missing = await report([rows[1]]);
+  assert.equal(missing.pace4h, null);
+  assert.equal(missing.paceQuality.pace4h.staleAccounts, 1);
+  const mixed = await report([seat(reading(0, 70)), rows[1]]);
+  assert.equal(mixed.pace.partial, true);
+  assert.equal(mixed.pace.lastsUntilMs, NOW + 5 * HOUR, "preserve the one-hour date on existing readers");
+  assert.equal(mixed.pace4h.lastsUntilMs, null);
+  const empty = await report([rows.at(-1)]);
+  assert.equal(empty.paceQuality.pace4h.totalAccounts, 0);
+  assert.equal(empty.pace4h, null);
+
+  await seed([reading(3, 50)]);
+  const short = await report([seat(reading(0, 60))]);
+  assert.equal(short.pace24h, null);
+  assert.equal(short.pace4h.partial, true);
+  assert.equal(short.pace4h.lastsUntilMs, null);
 });
 
-test("Business seats ignore mixed history and refill independently at their own weekly resets", async () => {
-  const { buildStatusAccountTable } = await import("../../src/status/render.js");
-  const client = new FakeRedisClient({ nowMs: NOW });
-  const store = await connectRedisStore({ client, keyPrefix: "aimgr:pace-test" });
-  const accounts = [1, 2].map(i => ({
-    label: "seat" + i, memberBinding: String(i).repeat(64), provider: "openai-codex",
-    plan: "self_serve_business_prolite", operator: { status: "ready" },
-    usage: { ok: true, observedAtMs: NOW, windows: [
-      { label: "Week", usedPercent: i * 10, resetAt: NOW + i * 5 * HOUR },
-    ] },
-  }));
-  const { pool } = buildStatusAccountTable(accounts, NOW, { codex: true });
-  assert.equal(pool.returns["6h"], 0.1);
-  assert.equal(pool.returns["12h"].toFixed(2), "0.30");
-  for (const row of pool.accountRows) {
-    const key = pool => store.keys.poolUsage({ pool, label: row.label });
-    await client.set(key("codex"), JSON.stringify([reading(1, 90)]));
-    await client.set(key("codex-member-week"), JSON.stringify([
-      reading(24, row.weekUsedPercent - 8, row.weekResetAt),
-      reading(1.1, row.weekUsedPercent - 3, row.weekResetAt),
-      reading(1, row.weekUsedPercent - 3, row.weekResetAt),
-    ]));
-  }
-  await recordStatusPoolPace(store, { codex: pool }, NOW);
-  assert.equal(pool.pace.used, 0.06);
-  assert.equal(pool.pace24h.used, 0.16);
-  assert.equal(pool.pace.lastsUntilMs, NOW + Math.round(2 / pool.pace.perDay * DAY));
+test("per-plan rates and dates use that plan's own weeks, independent of provisional pool weights", async () => {
+  const { seed, report } = await reporter();
+  await seed([reading(4, 10), reading(1, 20)], "codex");
+  await seed([reading(4, 5), reading(1, 40)], "codex-member-week", "business");
+  await seed([reading(4, 95), reading(1, 99)], "codex", "business");
+  const plans = [
+    seat(reading(0, 30), { plan: "promax" }),
+    seat(reading(0, 50), { plan: "self_serve_business_prolite", label: "business", estimatedWeight: true, memberBound: true }),
+  ];
+  const pooled = await report(plans, "codex", NOW, 1.2);
+  near(pooled.pace4h.perDay, 3.9);
+  assert.equal(pooled.pace4h.estimatedWeights, true);
+  const business = pooled.planPaces.find(plan => plan.plan === plans[1].plan);
+  near(business.pace4h.perDay, 2.7);
+  assert.equal(business.pace4h.lastsUntilMs, NOW + Math.round(0.5 * DAY / 2.7));
+  assert.equal(business.pace4h.estimatedWeights, false);
+  plans[1].weight = .5;
+  const changed = await report(plans, "codex", NOW, .95);
+  near(changed.pace4h.perDay, 2.55);
+  assert.notEqual(changed.pace4h.lastsUntilMs, pooled.pace4h.lastsUntilMs);
+  assert.deepEqual(changed.planPaces, pooled.planPaces);
+});
+
+test("a plan change or an incompatible reset starts a new history; team uses its weekly key", async () => {
+  const { seed, report, client, key } = await reporter();
+  const old = [reading(4, 25, RESET), reading(1, 35, RESET)];
+  await seed(old, "codex");
+  assert.equal((await report([seat(reading(0, 35), { plan: "team" })], "codex")).pace, null);
+  assert.deepEqual(JSON.parse(await client.get(key("codex"))), old);
+  assert.equal(JSON.parse(await client.get(key("codex-team-week")))[0].plan, "team");
+  await seed([{ ...reading(1, 35), plan: "pro" }], "codex");
+  assert.equal((await report([seat(reading(0, 5), { plan: "promax" })], "codex")).pace, null);
+  await seed(old);
+  assert.equal((await report([seat(reading(0, 5, RESET - HOUR - 1))])).pace, null);
+});
+
+test("atomic sampling leaves newer data alone, ignores future points and trims the retained history", async () => {
+  const { client, key, seed, report } = await reporter();
+  await seed([reading(26, 0), reading(1, 13), reading(-1 / 6, 60)]);
+  const pool = await report([seat(reading(0, 50))]);
+  near(pool.pace.used, .37);
+  assert.deepEqual(JSON.parse(await client.get(key())), [reading(1, 13), reading(-1 / 6, 60)]);
+
+  const current = [seat(reading(-2 / 6, 65))];
+  await Promise.all([report(current, "claude", NOW + HOUR / 3), report(current, "claude", NOW + HOUR / 3)]);
+  assert.deepEqual(JSON.parse(await client.get(key())), [reading(1, 13), reading(-1 / 6, 60), reading(-2 / 6, 65)]);
+});
+
+test("forecast checks exhaustion before crediting snapshot-spent units, within seven days", () => {
+  const rows = [{ weight: 1, weekUsedPercent: 100, weekResetAt: NOW + HOUR / 2 }];
+  assert.equal(projectLastsUntil(rows, .5, 12, NOW), NOW + 3 * HOUR);
+  rows[0].weekResetAt = NOW + 2 * HOUR;
+  assert.equal(projectLastsUntil(rows, .5, 12, NOW), NOW + HOUR);
+  rows[0].weekResetAt = NOW + HOUR;
+  assert.equal(projectLastsUntil(rows, .5, 12, NOW), NOW + HOUR);
+  assert.equal(projectLastsUntil(rows, .5, 0, NOW), null);
+  assert.equal(projectLastsUntil(rows, 0, 0, NOW), NOW);
+  assert.equal(projectLastsUntil(rows, 5, .1, NOW), null);
 });

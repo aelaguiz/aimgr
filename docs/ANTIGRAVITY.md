@@ -76,7 +76,15 @@ The native-terminal integration requires `agy-privacy-v6` in its approval manife
 home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows. If a quota refresh succeeds while the plan is unavailable, status keeps the last verified plan for this enrollment and shows its age once it is five minutes old.
 
-A weekly observation can include `weeklyPace` in JSON status. Its `fractionPerDay` measures how much of that account’s Gemini weekly allowance it used per day over the reported `hours`. It requires at least two hours of readings and looks back up to 24 hours. The samples stay in the enrollment’s private status file. A plan change or weekly reset starts a new measurement. Google can give back a little of an account's weekly allowance between readings; that counts toward the net rate, which never goes below zero.
+A weekly observation can include `weeklyPace`, `weeklyPace4h` and
+`weeklyPace24h` in JSON status. Each `fractionPerDay` measures the net
+drop in the account's Gemini weekly quota remaining over the reported `hours`,
+ending at that observation. Small increases within the period can offset usage
+and the rate floors at zero. A plan change or reset starts a new measurement.
+The samples stay in the enrollment's private status file. Fleet status chooses
+the best fresh, compatible rate separately for each window so a machine with
+a short history cannot replace a complete day from another machine. Fleet
+quality reports partial history and the endpoints of the observations used.
 
 [Google's Antigravity CLI documentation](https://antigravity.google/docs/cli/reference/)
 

@@ -183,11 +183,30 @@ totals unused reset credits when reported. Machines that do not answer are named
 `machines`, and cause a nonzero exit. `aim status --json`
 retains all accounts in `accounts`. Its `pools.claude` and `pools.codex` entries
 use the text tables' account rows, counts, weekly capacity, and reset schedule.
-Status keeps 25 hours of weekly readings per account in Redis, spaced at least
-10 minutes apart. With at least two hours of readings, the text `Pace:` line and
-JSON `pace` report each account's use over the time AI Manager has watched it,
-up to 24 hours, as a daily rate summed across the pool, and whether the pool
-will last the next seven days.
+For subscription pace, `aim cluster status --json` reports `pace`,
+`pace4h` and `pace24h` for the trailing 1, 4 and 24 hours ending at
+`checkedAtMs`. `pace` remains the one-hour field for existing readers. Each
+window reports the weighted plan weeks used, the longest observed span in
+hours and the sum of unrounded account rates in plan weeks per day. Rates
+divide by the time through each account's last provider observation. Status
+keeps 25 hours of Claude and Codex readings in Redis, at least ten minutes
+apart, and includes a newer observation in the calculation even when it is
+too early to save. A reading older than 15 minutes misses the window.
+
+`paceQuality` reports account coverage, staleness, estimated plan weights,
+the requested window boundaries and the oldest and newest endpoints used.
+A null rate means the window could not be measured. A zero rate means the
+observed meters reported no net usage. Partial rates describe the accounts
+and time that could be measured. New collectors need at least half the
+requested window to estimate a rate for an account.
+
+Use `pace4h.lastsUntilMs` for the run-out date. It counts the capacity already
+spent on accounts that reset within seven days and gives the earliest
+depletion under that assumption. A complete window with a null date lasts at
+least seven days. A missing or partial window has no forecast. The pooled
+date assumes work can move between accounts. Codex `planPaces` in mixed pools
+project depletion independently in each plan's own weeks. The pooled Business
+Premium conversion is provisional until the relative plan capacity is measured.
 
 In Codex status, **on credits** means the account has hit a plan limit and OpenAI
 is letting it continue on paid workspace credits. The row shows the remaining

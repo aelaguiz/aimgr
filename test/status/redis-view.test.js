@@ -157,7 +157,12 @@ test("status JSON and text share pool capacity, counts, account details, and pac
     },
   };
   const args = ["status", "--home", homeDir];
-  assert.doesNotMatch(await runCli(args, deps), /Pace:/);
+  assert.doesNotMatch(await runCli(args, deps), /1h pace:/);
+  const history = [4, 3, 1].map(hoursAgo => ({
+    observedAtMs: nowMs - hoursAgo * hour, weekUsedPercent: 10, weekResetAt,
+  }));
+  await client.set(store.keys.poolUsage({ pool: "claude", label: "claude" }), JSON.stringify(history));
+  await client.set(store.keys.poolUsage({ pool: "codex", label: "boss" }), JSON.stringify(history));
   client.advanceTime(3 * hour);
   usedPercent = 50;
   const { accounts, pools: { claude, codex } } = JSON.parse(await runCli([...args, "--json"], deps));
@@ -177,10 +182,10 @@ test("status JSON and text share pool capacity, counts, account details, and pac
     assert.ok(text.includes(`· ${pool.used.toFixed(1)} used (50%) · ${pool.left.toFixed(1)} left (50%)`));
     const returns = Object.entries(pool.returns).map(([window, amount]) => `${amount.toFixed(1)} in ${window}`);
     assert.ok(text.includes(`Comes back: ${returns.join(" · ")}`));
-    const { hours, perDay, lastsUntilMs } = pool.pace;
-    assert.equal(hours, 3);
-    assert.equal(lastsUntilMs, nowMs + 3.75 * hour);
-    assert.ok(text.includes(`\nPace: ${perDay.toFixed(1)} a day over the last 3h; at this pace it runs out in 3.8h\n`));
+    assert.equal(pool.pace.hours, 1);
+    assert.equal(pool.pace4h.hours, 4);
+    assert.equal(pool.pace4h.lastsUntilMs, nowMs + 5 * hour);
+    assert.match(text, /Runs out at the 4-hour pace: in 5.0h at the earliest/);
   }
   assert.equal(claude.readings, "this machine", "one machine's status never passes for the whole pool");
   assert.equal(codex.readings, "this machine");
@@ -207,14 +212,21 @@ test("status JSON and text share pool capacity, counts, account details, and pac
 
   const redisEval = client.eval.bind(client);
   client.eval = (script, options) => {
-    if (script.includes("AIMGR_WEEKLY_USAGE_V1")) throw new Error("history unavailable");
+    if (script.includes("AIMGR_WEEKLY_USAGE_V2")) throw new Error("history unavailable");
     return redisEval(script, options);
   };
   const unavailable = JSON.parse(await runCli([...args, "--json"], deps));
   assert.equal(unavailable.redis.status, "live");
-  assert.deepEqual(unavailable.pools, {
-    claude: { ...claude, pace: null, pace24h: null },
-    codex: { ...codex, pace: null, pace24h: null },
+  const withoutPace = ({ pace, pace4h, pace24h, paceQuality, ...balance }) => balance;
+  const { claude: unavailableClaude, codex: unavailableCodex, ...otherPools } = unavailable.pools;
+  for (const [current, missed] of [[claude, unavailableClaude], [codex, unavailableCodex]]) {
+    assert.deepEqual(withoutPace(current), withoutPace(missed));
+    assert.equal(missed.pace, null);
+    assert.equal(missed.pace4h, null);
+    assert.equal(missed.pace24h, null);
+    assert.equal(missed.paceQuality.pace4h.partial, true);
+  }
+  assert.deepEqual(otherPools, {
     apiKeys: {
       unit: "USD", readings: "this machine", accounts: 0, ready: 0, budgetSpent: 0, unavailable: 0,
       totalBudget: null, totalSpent: 0, totalLeft: null, totalSpendPerDay: 0, totalSpentLast24h: null, accountRows: [], console: {}, providers: {},

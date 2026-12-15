@@ -1,4 +1,4 @@
-import { weeklyWindow } from "./agy-pace.js";
+import { AGY_PACE_FIELDS, weeklyWindow } from "./agy-pace.js";
 import { withAgyPoolSummary } from "./agy-pool.js";
 import { ANTHROPIC_PROVIDER, GEMINI_API_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
 import { normalizeCodexPlan } from "../core/codex-plan.js";
@@ -9,6 +9,7 @@ import { AGY_STATUS_STALE_MS, parseAgyStatusReport } from "./agy-view.js";
 import { buildClaudeStatusAccountTable, describeClaudeOperatorState, formatClaudePlan, recentClaudeUsageMoney, usageColumns } from "./claude-redis-view.js";
 import { buildStatusAccountTable } from "./render.js";
 import { projectApiBudgetAccount, projectUsage } from "./redis-view.js";
+import { PACE_MAX_AGE_MS } from "./pool-pace.js";
 import {
   agyUsageColumns,
   buildApiBudgetPool,
@@ -19,6 +20,7 @@ import {
   formatCodexCreditsLine,
   formatCodexStatus,
   formatPoolCapacityLines,
+  formatPoolPaceLines,
   formatStatusAccountResetCell,
   formatStatusAccountUsedCell,
   formatStatusDeltaMsCell,
@@ -65,12 +67,17 @@ function observedAt(usage, account) {
   return Number.isFinite(value) ? value : -Infinity;
 }
 
-function freshest(entries, usageOf) {
-  return entries.reduce((best, entry) => (
-    best === null || observedAt(usageOf(entry.account), entry.account) > observedAt(usageOf(best.account), best.account)
-      ? entry
-      : best
-  ), null);
+function freshest(entries, nowMs) {
+  let best = null;
+  let newest = -Infinity;
+  for (const entry of entries) {
+    const at = observedAt(entry.account.usage, entry.account);
+    if (at <= nowMs && (best === null || at > newest)) {
+      best = entry;
+      newest = at;
+    }
+  }
+  return best;
 }
 
 function withWindows(account) {
@@ -184,8 +191,8 @@ function claudeRows(machines, nowMs) {
       status: describeClaudeOperatorState(account, nowMs).status,
     }));
     const signedIn = entries.filter((entry) => CLAUDE_SIGNED_IN.has(entry.status));
-    const best = freshest(signedIn, (account) => account.usage)
-      ?? freshest(entries.filter((entry) => entry.account.usage.ok === true), (account) => account.usage)
+    const best = freshest(signedIn, nowMs)
+      ?? freshest(entries.filter((entry) => entry.account.usage.ok === true), nowMs)
       ?? entries[0];
     const status = signedIn.length > 0
       ? describeClaudeOperatorState(best.account, nowMs).status
@@ -194,21 +201,22 @@ function claudeRows(machines, nowMs) {
       machine.name,
       machine.error ? NO_ANSWER : byMachine.has(machine.name) ? claudeCell(entries.find((entry) => entry.machine === machine.name).status) : "-",
     ]));
-    const account = best?.account ?? {
-      label, countsTowardPool: false, usage: { provider: ANTHROPIC_PROVIDER, ok: false, windows: [] },
-    };
+    const unread = { provider: ANTHROPIC_PROVIDER, ok: false, windows: [] };
+    const account = best?.account ?? { label, countsTowardPool: false, usage: unread };
+    const future = observedAt(account.usage, account) > nowMs;
     return {
       label, status, on: signedIn.length, cells,
       account: {
         ...account,
-        usage: { ...account.usage, ...(extraUsageByLabel.get(label) ?? projectClaudeUsageMoney(null)) },
+        ...(future ? { usageObservedAtMs: null } : {}),
+        usage: { ...(future ? unread : account.usage), ...(extraUsageByLabel.get(label) ?? projectClaudeUsageMoney(null)) },
       },
     };
   });
 }
 
-function renderClaude(machines, rows, answered, nowMs, columns) {
-  const pool = summarizePoolCapacity(columns.entries, nowMs);
+function renderClaude(machines, rows, answered, nowMs, columns, pool) {
+  pool ??= summarizePoolCapacity(columns.entries, nowMs);
   const count = (status) => rows.filter((row) => row.status === status).length;
   const unsigned = count("NOT SIGNED IN");
   const table = [
@@ -230,7 +238,7 @@ function renderClaude(machines, rows, answered, nowMs, columns) {
       + `${unsigned ? `${unsigned} not signed in anywhere · ` : ""}${count("NEEDS YOU")} needs you · ${count("UNKNOWN")} unknown`,
     coverageLine(rows, answered),
     ...formatStatusTable(dropEmptyColumns(table, 4)),
-    ...formatPoolCapacityLines(pool, columns.poolOptions),
+    ...formatPoolCapacityLines(pool, { ...columns.poolOptions, now: nowMs }),
     ...formatClaudeExtraUsageLines(rows.map(({ account }) => ({
       label: account.label,
       money: resolveAccountMoney({ provider: ANTHROPIC_PROVIDER }, account.usage),
@@ -238,7 +246,7 @@ function renderClaude(machines, rows, answered, nowMs, columns) {
   ];
 }
 
-function codexRows(machines) {
+function codexRows(machines, nowMs) {
   const codexAccounts = (machine) => (Array.isArray(machine.view?.accounts) ? machine.view.accounts : [])
     .filter((account) => account?.provider === OPENAI_CODEX_PROVIDER);
   return collectByLabel(machines, codexAccounts).map(([label, byMachine]) => {
@@ -255,8 +263,8 @@ function codexRows(machines) {
     }));
     const signedIn = entries.filter((entry) => isCodexSignedIn(entry.status));
     const readings = entries.filter(({ account }) => hasCodexUsageObservation(account.usage));
-    const best = freshest(readings, (account) => account.usage) ?? signedIn[0] ?? entries[0];
-    const usage = projectUsage({
+    const best = freshest(readings, nowMs) ?? signedIn[0] ?? entries[0];
+    const usage = projectUsage(observedAt(best.account.usage, best.account) > nowMs ? null : {
       ...best.account.usage,
       observedAtMs: observedAt(best.account.usage, best.account),
     }, OPENAI_CODEX_PROVIDER);
@@ -264,7 +272,7 @@ function codexRows(machines) {
       const visible = freshest(
         readings.filter(({ account }) => account.usage?.credits?.balanceVisible === true
           && Number.isFinite(Number(account.usage.credits.balance))),
-        (account) => account.usage,
+        nowMs,
       );
       if (visible) {
         usage.credits = {
@@ -350,13 +358,14 @@ function parseAgyMachines(reports) {
   return reports.map((machine) => ({ ...machine, agy: parseAgyStatusReport(machine.view?.agy) }));
 }
 
-function agyRows(machines) {
+function agyRows(machines, nowMs) {
   return collectByLabel(machines, (machine) => machine.agy?.connections ?? []).map(([label, byMachine]) => {
     const key = [...byMachine.values()].filter(connection => connection.kind === "api-key")
       .sort((a, b) => (b.reading?.readAt ?? "").localeCompare(a.reading?.readAt ?? ""))[0];
     if (key) return { label, byMachine, observation: null, kind: key.kind, provider: key.provider, reading: key.reading, room: key.room };
     const readings = [...byMachine.values()].map(({ observation }) => observation)
-      .filter(Boolean).sort((a, b) => b.observedAtMs - a.observedAtMs);
+      .filter((observation) => observation?.observedAtMs <= nowMs)
+      .sort((a, b) => b.observedAtMs - a.observedAtMs);
     const latest = readings[0];
     // An older client or a temporarily unavailable plan source can still
     // supply the freshest quota. Keep a verified plan from the same window.
@@ -370,15 +379,20 @@ function agyRows(machines) {
     }
     if (observation && observation.plan) {
       const weekly = weeklyWindow(observation);
-      const compatible = readings.filter(r => r.weeklyPace && r.plan === observation.plan
-        && weeklyWindow(r).resetAtMs === weekly?.resetAtMs && weekly?.resetAtMs > observation.observedAtMs
-        && !weekly.disabled && Number.isFinite(weekly.remainingFraction)
-        && observation.observedAtMs - r.weeklyPace.observedAtMs < AGY_STATUS_STALE_MS);
-      const freshest = compatible.sort((a, b) => b.weeklyPace.observedAtMs - a.weeklyPace.observedAtMs)[0];
-      const { weeklyPace, weeklyPace24h, ...quota } = observation;
-      observation = freshest
-        ? { ...quota, weeklyPace: freshest.weeklyPace, ...(freshest.weeklyPace24h ? { weeklyPace24h: freshest.weeklyPace24h } : {}) }
-        : quota;
+      const compatible = readings.filter(r => r.plan === observation.plan
+        && weeklyWindow(r)?.resetAtMs === weekly?.resetAtMs && weekly?.resetAtMs > nowMs
+        && !weekly.disabled && Number.isFinite(weekly.remainingFraction));
+      // A newer host may have an hour of readings while another has a full
+      // day in the same reset period. Choose each compatible window on its own.
+      for (const field of Object.keys(AGY_PACE_FIELDS)) {
+        const candidates = compatible.map(r => r[field])
+          .filter(pace => pace && nowMs - pace.observedAtMs <= PACE_MAX_AGE_MS
+            && observation.observedAtMs - pace.observedAtMs < AGY_STATUS_STALE_MS)
+          .sort((a, b) => Number(b.complete === true) - Number(a.complete === true)
+            || b.observedAtMs - a.observedAtMs);
+        if (candidates.length) observation[field] = candidates[0];
+        else delete observation[field];
+      }
     }
     return { label, byMachine, observation };
   });
@@ -430,7 +444,7 @@ function clusterApiBudgetPool(machines) {
 // the one to show or act on (see buildStatusPool). `readings` marks it.
 export function buildClusterPools(machines, { nowMs = Date.now() } = {}) {
   const claudeAccounts = claudeRows(machines, nowMs).map((row) => row.account);
-  const codex = codexRows(machines);
+  const codex = codexRows(machines, nowMs);
   const claudePool = buildClaudeStatusAccountTable({ accounts: claudeAccounts, checkedAtMs: nowMs }).pool;
   const codexPool = buildStatusAccountTable(codex.map(({ account }) => account), nowMs, { codex: true }).pool;
   codexPool.accountRows.forEach((row, index) => {
@@ -443,7 +457,7 @@ export function buildClusterPools(machines, { nowMs = Date.now() } = {}) {
     claude: everyMachine(claudePool),
     codex: everyMachine(codexPool),
     apiKeys: clusterApiBudgetPool(machines),
-    agy: everyMachine(withAgyPoolSummary(agyRows(reportingAgy).map(({ byMachine, ...row }) => ({
+    agy: everyMachine(withAgyPoolSummary(agyRows(reportingAgy, nowMs).map(({ byMachine, ...row }) => ({
       ...row,
       money: resolveAccountMoney(null, null),
       machines: Object.fromEntries(reportingAgy.map((machine) => (
@@ -467,7 +481,7 @@ function agyMachineAvailability(machines, byMachine) {
 
 function renderAgy(reportingAgy, nowMs) {
   const reporterMachines = reportingAgy.filter((machine) => machine.agy.localState === "available");
-  const rows = agyRows(reportingAgy);
+  const rows = agyRows(reportingAgy, nowMs);
   const hasAvailability = reportingAgy.some(({ agy }) => agy.connections.some((connection) => connection.availability));
   const quota = agyUsageColumns(rows, nowMs);
   const showUsage = hasAvailability || rows.some((row) => row.observation);
@@ -501,7 +515,7 @@ function renderAgy(reportingAgy, nowMs) {
   return lines;
 }
 
-export function renderClusterStatusText(reports, { nowMs = Date.now() } = {}) {
+export function renderClusterStatusText(reports, { nowMs = Date.now(), pools } = {}) {
   const machines = parseAgyMachines(reports);
   const answered = machines.filter((machine) => !machine.error);
   const failed = machines.filter((machine) => machine.error);
@@ -509,11 +523,12 @@ export function renderClusterStatusText(reports, { nowMs = Date.now() } = {}) {
   const claudeUnavailable = answered.filter((machine) => !machine.claude);
   const reportingAgy = answered.filter((machine) => machine.agy);
   const claude = claudeRows(machines, nowMs);
-  const codex = codexRows(machines).filter(({ account, status }) =>
+  const codex = codexRows(machines, nowMs).filter(({ account, status }) =>
     status !== "blocked" || account.money.credits || account.money.state === "limited");
   const columns = usageColumns(claude.map((row) => row.account), nowMs);
   const claudePool = { rows: claude, entries: columns.entries };
   const codexPool = { rows: codex, ...buildStatusAccountTable(codex.map(({ account }) => account), nowMs, { codex: true }) };
+  if (pools) codexPool.pool = pools.codex;
   const apiKeys = renderApiBudgetStatusLines(clusterApiBudgetPool(machines), nowMs);
   const lines = [
     `AIM CLUSTER: ${answered.length} of ${machines.length} machines answered`
@@ -522,11 +537,11 @@ export function renderClusterStatusText(reports, { nowMs = Date.now() } = {}) {
     LEGEND,
     "agy grants: local grant files · * unsupported platform · old older AIM · ? unknown · x no machine status",
     "",
-    ...renderClaude(claudeMachines, claude, claudeMachines.length, nowMs, columns),
+    ...renderClaude(claudeMachines, claude, claudeMachines.length, nowMs, columns, pools?.claude),
     ...(claudeUnavailable.length ? [`Claude status unavailable: ${claudeUnavailable.map(({ name }) => name).join(", ")}`] : []),
     "",
     ...renderCodex(machines, codexPool, answered.length, nowMs),
-    ...(reportingAgy.length ? ["", ...renderAgy(reportingAgy, nowMs)] : []),
+    ...(reportingAgy.length ? ["", ...renderAgy(reportingAgy, nowMs), ...formatPoolPaceLines(pools?.agy ?? {}, nowMs)] : []),
     ...(apiKeys.length ? ["", ...apiKeys] : []),
   ];
   return `${lines.join("\n")}\n`;

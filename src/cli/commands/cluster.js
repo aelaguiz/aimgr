@@ -90,7 +90,7 @@ export async function handleCluster(context) {
   if (!AIM_FLEET.some((machine) => machine.name === localMachine)) {
     throw new Error(`Machine ${localMachine || "(empty)"} is not in the AIM fleet.`);
   }
-  const nowMs = Number.isFinite(Number(context.nowMs)) ? Number(context.nowMs) : Date.now();
+  const startedAtMs = Number.isFinite(context.nowMs) ? context.nowMs : Date.now();
   const runRemote = context.clusterRemoteStatusImpl ?? remoteStatus;
   const runLocal = context.clusterLocalStatusImpl ?? (async (refreshCodexLabel) => {
     const { view, claudeUsageStatus } = await buildRedisStatusView({
@@ -104,7 +104,7 @@ export async function handleCluster(context) {
       readClaudeEnvironmentImpl: context.readClaudeEnvironmentImpl,
       runAgyNativeImpl: context.runAgyNativeImpl,
       readLocalAgyStatusImpl: context.readLocalAgyStatusImpl,
-      nowMs,
+      nowMs: startedAtMs,
       includeBlocked: true,
       refreshCodexLabel,
     });
@@ -127,10 +127,13 @@ export async function handleCluster(context) {
       return { ...machine, error: reason };
     }
   }));
+  // Anchor the snapshot after collecting the machines. A cutoff before SSH
+  // would drop exactly the fresh provider observations this command requests.
+  const nowMs = context.nowImpl?.() ?? Date.now();
+  const pools = buildClusterPools(results, { nowMs });
+  const { claude, codex } = pools;
+  await recordClusterPoolPace(context, { claude, codex }, nowMs);
   if (opts.json) {
-    const pools = buildClusterPools(results, { nowMs });
-    const { claude, codex } = pools;
-    await recordClusterPoolPace(context, { claude, codex }, nowMs);
     stdout.write(`${JSON.stringify({
       checkedAtMs: nowMs,
       machines: results.map(({ name, error, claude }) => ({
@@ -140,7 +143,7 @@ export async function handleCluster(context) {
       pools,
     })}\n`);
   } else {
-    stdout.write(renderClusterStatusText(results, { nowMs }));
+    stdout.write(renderClusterStatusText(results, { nowMs, pools }));
   }
   if (results.some((result) => result.error || !result.claude)) setExitCode(1);
 }

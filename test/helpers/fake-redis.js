@@ -1,4 +1,4 @@
-import { PACE_WINDOW_MS } from "../../src/status/pool-pace.js";
+import { HOUR_MS, PACE_WINDOWS, SAMPLE_SPACING_MS } from "../../src/status/pool-pace.js";
 export class FakeRedisClient {
   constructor({ nowMs = 0 } = {}) {
     this.values = new Map();
@@ -71,17 +71,20 @@ export class FakeRedisClient {
   async eval(script, { keys = [], arguments: args = [] } = {}) {
     const [key, targetKey] = keys;
     this.expireIfNeeded(key);
-    if (script.includes("AIMGR_WEEKLY_USAGE_V1")) {
+    if (script.includes("AIMGR_WEEKLY_USAGE_V2")) {
       const sample = JSON.parse(args[0]);
-      const cutoff = Number(args[1]);
-      const spacing = Number(args[2]);
-      const windowStart = Number(args[3]);
-      const now = windowStart + PACE_WINDOW_MS;
+      const now = Number(args[1]);
+      const cutoff = now - 25 * HOUR_MS;
       const history = JSON.parse(this.values.get(key) ?? "[]");
-      const recent = history.filter((entry) => entry.observedAtMs >= cutoff);
+      const recent = [];
+      for (const entry of history) {
+        if (Number.isFinite(entry.weekUsedPercent) && entry.weekUsedPercent >= 0 && entry.weekUsedPercent <= 100
+            && Number.isFinite(entry.weekResetAt) && entry.weekResetAt > entry.observedAtMs
+            && entry.observedAtMs >= cutoff && entry.observedAtMs > (recent.at(-1)?.observedAtMs ?? 0)) recent.push(entry);
+      }
       const newest = recent.at(-1);
       let changed = recent.length !== history.length;
-      if (sample && sample.observedAtMs >= cutoff && (!newest || sample.observedAtMs - newest.observedAtMs >= spacing)) {
+      if (!newest || sample.observedAtMs - newest.observedAtMs >= SAMPLE_SPACING_MS) {
         recent.push(sample);
         changed = true;
       }
@@ -92,28 +95,53 @@ export class FakeRedisClient {
         this.values.set(key, JSON.stringify(recent));
         this.expirations.set(key, this.nowMs + Math.max(1, recent.at(-1).observedAtMs - cutoff));
       }
-      const rises = (from) => {
+      const samples = [...recent.filter(entry => entry.observedAtMs < sample.observedAtMs), sample];
+      const measure = ({ windowMs, minMs }) => {
+        const from = now - windowMs;
         let used = 0;
         let start;
-        let previous;
-        let peak = 0;
-        for (const entry of recent) {
-          if (entry.observedAtMs > now) break;
-          let baseline = 0;
-          if (previous && Number.isFinite(previous.weekResetAt) && Number.isFinite(entry.weekResetAt)) {
-            const shift = entry.weekResetAt - previous.weekResetAt;
-            if (Math.abs(shift) <= 3_600_000) baseline = peak;
-            if (shift >= -3_600_000 && entry.observedAtMs >= from) {
-              used += Math.max(0, entry.weekUsedPercent - baseline);
-              start = Math.min(start ?? previous.observedAtMs, previous.observedAtMs);
+        let partial = false;
+        let previous = samples[0];
+        let peak = previous.weekUsedPercent;
+        for (const entry of samples.slice(1)) {
+          const shift = entry.weekResetAt - previous.weekResetAt;
+          const at = entry.observedAtMs;
+          const before = previous.observedAtMs;
+          if ((entry.plan && previous.plan && entry.plan !== previous.plan) || shift < -HOUR_MS) {
+            start = undefined;
+            used = 0;
+            partial = false;
+            peak = entry.weekUsedPercent;
+          } else if (shift > HOUR_MS) {
+            if (at > from) {
+              partial ||= at - before > 2 * SAMPLE_SPACING_MS;
+              if (before >= from) {
+                start ??= before;
+                used += entry.weekUsedPercent;
+              } else if (previous.weekResetAt >= from && previous.weekResetAt <= at) {
+                start = previous.weekResetAt;
+                used += entry.weekUsedPercent;
+              } else {
+                start = at;
+              }
             }
+            peak = entry.weekUsedPercent;
+          } else {
+            if (at > from) {
+              const observedStart = Math.max(before, from);
+              start ??= observedStart;
+              partial ||= before < from && at - before > 2 * SAMPLE_SPACING_MS;
+              used += Math.max(0, entry.weekUsedPercent - peak) * (at - observedStart) / (at - before);
+            }
+            peak = Math.max(peak, entry.weekUsedPercent);
           }
-          peak = Math.max(baseline, entry.weekUsedPercent);
           previous = entry;
         }
-        return [String(used), start ?? -1];
+        const elapsed = sample.observedAtMs - start;
+        if (!(elapsed >= minMs)) return ["0", 0, 0];
+        return [String(used), elapsed, !partial && start - from <= SAMPLE_SPACING_MS && sample.weekResetAt > now ? 1 : 0];
       };
-      return [...rises(windowStart), ...rises(args[4] === undefined ? windowStart : Number(args[4]))];
+      return Object.values(PACE_WINDOWS).map(measure);
     }
     if (script.includes("AIMGR_OTHER_PROVIDER_RECORDS_V1")) {
       const result = [];

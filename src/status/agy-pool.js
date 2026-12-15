@@ -1,10 +1,5 @@
 import { summarizePoolCapacity } from "./table.js";
-import { projectLastsUntil } from "./pool-pace.js";
-
-const HOUR_MS = 3_600_000;
-const DAY_MS = 24 * HOUR_MS;
-// A rate taken on a reporting machine whose clock runs a little ahead still counts.
-const PACE_FUTURE_SKEW_MS = 5 * 60_000;
+import { PACE_MAX_AGE_MS, summarizePoolPaces } from "./pool-pace.js";
 
 // The Antigravity pool counts in Ultra weeks. Google sells Google AI Ultra, the plan every Ultra account
 // here is on, as "20X higher AI usage than Pro plan", so a Pro account's week is a twentieth.
@@ -30,11 +25,13 @@ export function agyPoolRow(observation) {
     plan,
     weight,
     weekUsedPercent: weight === null ? null : usedPercent(week),
+    hasWeeklyMeter: Number.isFinite(week?.remainingFraction),
     weekResetAt: Number.isFinite(week?.resetAtMs) ? week.resetAtMs : null,
     sessionUsedPercent: usedPercent(session),
     sessionResetAt: Number.isFinite(session?.resetAtMs) ? session.resetAtMs : null,
     observedAtMs: Number.isFinite(observation?.observedAtMs) ? observation.observedAtMs : null,
     weeklyPace: observation?.weeklyPace ?? null,
+    weeklyPace4h: observation?.weeklyPace4h ?? null,
     weeklyPace24h: observation?.weeklyPace24h ?? null,
   };
 }
@@ -43,7 +40,8 @@ export function agyPoolRow(observation) {
 // Claude and Codex pools (summarizePoolCapacity and projectLastsUntil), so every pool reads the same way.
 // Google gives each account's own weekly rate (agy-pace.js); the pool's pace is their sum.
 export function summarizeAgyPool(accountRows, nowMs) {
-  const rows = accountRows.filter(({ kind }) => kind !== "api-key").map(({ observation }) => agyPoolRow(observation));
+  const rows = accountRows.filter(({ kind }) => kind !== "api-key")
+    .map(({ observation }) => agyPoolRow(observation?.observedAtMs <= nowMs ? observation : null));
   const { unknownPlans, ...summary } = summarizePoolCapacity(rows.map((row) => ({
     weight: row.weight,
     planKey: row.plan,
@@ -52,20 +50,21 @@ export function summarizeAgyPool(accountRows, nowMs) {
     session: { usedPercent: row.sessionUsedPercent, resetAt: row.sessionResetAt },
     observedAtMs: row.observedAtMs,
   })), nowMs);
-  const measured = rows.filter((row) => row.weight !== null && Number.isFinite(row.weekUsedPercent));
-  const poolPace = (field) => {
-    const paced = measured.filter(({ [field]: pace }) => Number.isFinite(pace?.fractionPerDay)
-      && Number.isFinite(pace?.hours) && nowMs - pace.observedAtMs >= -PACE_FUTURE_SKEW_MS && nowMs - pace.observedAtMs < HOUR_MS);
-    const perDay = paced.reduce((total, row) => total + row.weight * row[field].fractionPerDay, 0);
-    return paced.length ? {
-      used: paced.reduce((total, row) => total + row.weight * row[field].fractionPerDay * row[field].hours / 24, 0),
-      hours: Math.max(...paced.map((row) => row[field].hours)),
-      perDay,
-      lastsUntilMs: projectLastsUntil(measured, summary.left, perDay, nowMs),
-    } : null;
-  };
-  // pace is the last hour's rate, which the forecast uses; pace24h is the trailing day's.
-  return { unit: "Ultra weeks", ...summary, unknownPlans, pace: poolPace("weeklyPace"), pace24h: poolPace("weeklyPace24h") };
+  const eligible = rows.filter((row) => row.weight !== null || !row.plan || row.hasWeeklyMeter);
+  const measurements = eligible.map((row) => Object.fromEntries([
+    ["pace", row.weeklyPace], ["pace4h", row.weeklyPace4h], ["pace24h", row.weeklyPace24h],
+  ].flatMap(([field, pace]) => {
+    if (row.weight === null || !Number.isFinite(row.weekUsedPercent) || !Number.isFinite(pace?.fractionPerDay)
+        || !Number.isFinite(pace.hours) || nowMs - pace.observedAtMs < 0
+        || nowMs - pace.observedAtMs > PACE_MAX_AGE_MS) return [];
+    return [[field, {
+      usedFraction: pace.fractionPerDay * pace.hours / 24,
+      hours: pace.hours,
+      observedAtMs: pace.observedAtMs,
+      complete: pace.complete === true && row.weekResetAt > nowMs,
+    }]];
+  })));
+  return summarizePoolPaces({ unit: "Ultra weeks", ...summary, unknownPlans }, eligible, measurements, nowMs);
 }
 
 export function withAgyPoolSummary(accountRows, nowMs) {

@@ -1,35 +1,47 @@
-const HOUR_MS = 3_600_000;
+export const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
-const SAMPLE_SPACING_MS = 10 * 60_000;
+export const SAMPLE_SPACING_MS = 10 * 60_000;
 const HISTORY_MS = DAY_MS + HOUR_MS;
-// Pace is a one-hour moving average (Amir, Dec 10 2026: "a 1-hour moving average, showing me weeks a day"),
-// so a change in how hard the seats work shows within the hour. Readings are still kept for a day.
-export const PACE_WINDOW_MS = HOUR_MS;
-const MIN_PACE_HOURS = 0.5;
-// Beside it, the trailing day's rate, as the pace was before Dec 10 (at least two hours, at most a day).
-export const DAY_PACE_WINDOW_MS = DAY_MS;
-const MIN_DAY_PACE_HOURS = 2;
+// The collectors retry after five minutes. Allow three intervals for an
+// observation to reach the fleet, but never turn the unobserved tail into idle time.
+export const PACE_MAX_AGE_MS = 15 * 60_000;
+export const PACE_WINDOWS = {
+  pace: { windowMs: HOUR_MS, minMs: HOUR_MS / 2 },
+  pace4h: { windowMs: 4 * HOUR_MS, minMs: 2 * HOUR_MS },
+  pace24h: { windowMs: DAY_MS, minMs: 12 * HOUR_MS },
+};
 
-// A single Redis command checks the latest reading, appends, and trims so
-// status running on two machines cannot overwrite or duplicate a reading.
+// Keep the same Redis keys and timestamped samples across fleet upgrades.
+// Append and trim atomically. A recent sample that is too close to persist
+// still belongs in this snapshot: in the Dec 15 audit the saved 13% → 44%
+// missed the fresh 50% reading already used for the balance.
 const RECORD_WEEKLY_USAGE = `
--- AIMGR_WEEKLY_USAGE_V1
+-- AIMGR_WEEKLY_USAGE_V2
 local raw = redis.call('GET', KEYS[1])
 local history = raw and cjson.decode(raw) or {}
 local sample = cjson.decode(ARGV[1])
-local cutoff = tonumber(ARGV[2])
-local spacing = tonumber(ARGV[3])
-local windowStart = tonumber(ARGV[4])
-local now = windowStart + ${PACE_WINDOW_MS}
-local dayFrom = tonumber(ARGV[5] or windowStart)
+local now = tonumber(ARGV[2])
+local cutoff = now - ${HISTORY_MS}
+local spacing = ${SAMPLE_SPACING_MS}
 local recent = {}
+local lastAt = cutoff - 1
+local function valid(entry)
+  return type(entry.observedAtMs) == 'number' and type(entry.weekUsedPercent) == 'number'
+    and entry.weekUsedPercent >= 0 and entry.weekUsedPercent <= 100
+    and type(entry.weekResetAt) == 'number' and entry.weekResetAt > entry.observedAtMs
+end
 for _, entry in ipairs(history) do
-  if entry.observedAtMs >= cutoff then table.insert(recent, entry) end
+  if type(entry) == 'table' and valid(entry) and entry.observedAtMs > lastAt then
+    table.insert(recent, entry)
+    lastAt = entry.observedAtMs
+  end
 end
 local changed = #recent ~= #history
-local newest = recent[#recent]
-if sample ~= cjson.null and sample.observedAtMs >= cutoff
-  and (not newest or sample.observedAtMs - newest.observedAtMs >= spacing) then
+-- A concurrent caller can already have advanced the saved samples. Do not
+-- rewind its history or include its later observations in this snapshot.
+local append = sample ~= cjson.null and valid(sample)
+  and sample.observedAtMs >= cutoff and sample.observedAtMs <= now and sample.observedAtMs > lastAt
+if append and (#recent == 0 or sample.observedAtMs - lastAt >= spacing) then
   table.insert(recent, sample)
   changed = true
 end
@@ -41,58 +53,131 @@ if changed then
     redis.call('SET', KEYS[1], cjson.encode(recent), 'PX', ttl)
   end
 end
-local function rises(from)
+if sample == cjson.null or not valid(sample) or sample.observedAtMs > now
+    or now - sample.observedAtMs > ${PACE_MAX_AGE_MS} then return {} end
+-- Use the meter that supplied the balance as the last point, even if a
+-- report taken later has already written something newer to Redis.
+while #recent > 0 and recent[#recent].observedAtMs >= sample.observedAtMs do
+  table.remove(recent)
+end
+table.insert(recent, sample)
+
+local function measure(from, minimum)
   local used = 0
   local start = nil
-  local previous = nil
-  local peak = 0
-  for _, entry in ipairs(recent) do
-    if entry.observedAtMs > now then break end
-    -- The weekly meter is cumulative. Keep its high reading even before
-    -- the rate window, so recovering from a dip cannot spend the week twice.
-    local baseline = 0
-    if previous and type(previous.weekResetAt) == 'number' and type(entry.weekResetAt) == 'number' then
-      local shift = entry.weekResetAt - previous.weekResetAt
-      if math.abs(shift) <= ${HOUR_MS} then baseline = peak end
-      if shift >= -${HOUR_MS} and entry.observedAtMs >= from then
-        used = used + math.max(0, entry.weekUsedPercent - baseline)
-        if not start or previous.observedAtMs < start then start = previous.observedAtMs end
+  local partial = false
+  local previous = recent[1]
+  local peak = previous.weekUsedPercent
+  for i = 2, #recent do
+    local entry = recent[i]
+    local at = entry.observedAtMs
+    local before = previous.observedAtMs
+    local shift = entry.weekResetAt - previous.weekResetAt
+    local samePlan = not entry.plan or not previous.plan or entry.plan == previous.plan
+    if not samePlan or shift < -${HOUR_MS} then
+      -- An incompatible plan or reset breaks the time series.
+      start = nil
+      used = 0
+      partial = false
+      peak = entry.weekUsedPercent
+    elseif shift > ${HOUR_MS} then
+      if at > from then
+        if at - before > 2 * spacing then partial = true end
+        if before >= from then
+          -- The reset happened after a reading in the window. The first
+          -- post-reset reading measures usage after it, even on early resets.
+          used = used + entry.weekUsedPercent
+          start = start or before
+        elseif previous.weekResetAt >= from and previous.weekResetAt <= at then
+          start = previous.weekResetAt
+          used = used + entry.weekUsedPercent
+        else
+          -- The reset may straddle the start. Begin at the first sure baseline.
+          start = at
+        end
       end
+      peak = entry.weekUsedPercent
+    else
+      if at > from then
+        local observedStart = math.max(before, from)
+        start = start or observedStart
+        if before < from and at - before > 2 * spacing then partial = true end
+        -- Interpolate only within one reset period. The peak includes earlier
+        -- readings, so a dip and rebound cannot consume the same week twice.
+        local rise = math.max(0, entry.weekUsedPercent - peak)
+        used = used + rise * (at - observedStart) / (at - before)
+      end
+      peak = math.max(peak, entry.weekUsedPercent)
     end
-    peak = math.max(baseline, entry.weekUsedPercent)
     previous = entry
   end
-  return used, start or -1
+  local elapsed = start and sample.observedAtMs - start or 0
+  if elapsed < minimum then return {'0', 0, 0} end
+  local complete = not partial and start - from <= spacing and sample.weekResetAt > now
+  -- Redis's integer Lua replies would truncate fractional percentages.
+  return {string.format('%.17g', used), elapsed, complete and 1 or 0}
 end
-local used, start = rises(windowStart)
-local dayUsed, dayStart = rises(dayFrom)
--- Lua number replies truncate to integers. Send the percentages as decimal strings; -1 means no start.
-return {string.format('%.17g', used), start, string.format('%.17g', dayUsed), dayStart}
+return {
+  measure(now - ${HOUR_MS}, ${PACE_WINDOWS.pace.minMs}),
+  measure(now - ${4 * HOUR_MS}, ${PACE_WINDOWS.pace4h.minMs}),
+  measure(now - ${DAY_MS}, ${PACE_WINDOWS.pace24h.minMs})
+}
 `;
 
-export function computePoolPace(pool, perAccount, nowMs, { minHours = MIN_PACE_HOURS, maxHours = Infinity } = {}) {
-  const allowanceRows = pool.accountRows.filter((row) => row.countsTowardPool !== false);
-  let used = 0;
-  let perDay = 0;
-  let earliestStart = nowMs;
-  for (const account of allowanceRows) {
-    const [usedPercent, startMs] = perAccount.get(account.label) ?? [0];
-    const accountUsed = account.weight * usedPercent / 100;
-    used += accountUsed;
-    if (startMs !== undefined) {
-      earliestStart = Math.min(earliestStart, startMs);
-      perDay += accountUsed / Math.max(minHours, Math.min(maxHours, (nowMs - startMs) / HOUR_MS)) * 24;
+// Each account contributes over its own observed span within the common
+// trailing window. "Used" is equivalent plan weeks; "perDay" is the sum of
+// unrounded rates. Missing rows or short histories can leave a partial rate.
+// "hours" is the longest included span and completeness is a separate field.
+export function summarizePoolPaces(pool, rows, measurements, nowMs) {
+  const estimatedWeights = rows.some((row) => row.estimatedWeight === true);
+  const staleAccounts = rows.filter(({ observedAtMs }) => Number.isFinite(observedAtMs)
+    && nowMs - observedAtMs > PACE_MAX_AGE_MS).length;
+  pool.paceQuality = {};
+  for (const [field, { windowMs }] of Object.entries(PACE_WINDOWS)) {
+    let used = 0;
+    let perDay = 0;
+    let hours = 0;
+    let coveredAccounts = 0;
+    let partial = false;
+    let oldestObservedAtMs = null;
+    let newestObservedAtMs = null;
+    for (const [index, row] of rows.entries()) {
+      const point = measurements[index]?.[field];
+      if (!point) {
+        partial = true;
+        continue;
+      }
+      const accountUsed = row.weight * point.usedFraction;
+      used += accountUsed;
+      perDay += accountUsed * 24 / point.hours;
+      hours = Math.max(hours, point.hours);
+      coveredAccounts += 1;
+      partial ||= !point.complete;
+      oldestObservedAtMs = Math.min(oldestObservedAtMs ?? Infinity, point.observedAtMs);
+      newestObservedAtMs = Math.max(newestObservedAtMs ?? 0, point.observedAtMs);
     }
+    const quality = {
+      coveredAccounts, totalAccounts: rows.length, staleAccounts, partial, estimatedWeights,
+      windowStartMs: nowMs - windowMs, windowEndMs: nowMs, oldestObservedAtMs, newestObservedAtMs,
+    };
+    pool.paceQuality[field] = quality;
+    pool[field] = coveredAccounts ? {
+      used, hours, perDay, ...quality,
+      // Existing one-hour readers interpret a null date as seven days of room.
+      // Keep their prior projection. A new forecast always reads pace4h and
+      // requires a complete window, regardless of the one-hour field.
+      lastsUntilMs: partial && field !== "pace" ? null : projectLastsUntil(rows, pool.left, perDay, nowMs),
+    } : null;
   }
-
-  const hours = Math.min(maxHours, (nowMs - earliestStart) / HOUR_MS);
-  if (hours < minHours) return null;
-  return { used, hours, perDay, lastsUntilMs: projectLastsUntil(allowanceRows, pool.left, perDay, nowMs) };
+  return pool;
 }
 
-// When the pool runs out at this pace, counting each week that resets within the next seven days back in.
-// Every pool (Claude, Codex, Antigravity) projects through here, so their forecasts agree on method.
+// Earliest weekly depletion at this rate through seven days. Deduct usage
+// before each refill, crediting only allowance already spent at the snapshot.
+// Future usage on seats about to reset could bring back more. This assumes
+// work can move between eligible accounts and ignores their shorter limits.
 export function projectLastsUntil(rows, left, perDay, nowMs) {
+  if (left <= 0) return nowMs;
   if (!(perDay > 0)) return null;
   const horizon = nowMs + 7 * DAY_MS;
   const resets = rows
@@ -104,39 +189,60 @@ export function projectLastsUntil(rows, left, perDay, nowMs) {
   let cursor = nowMs;
   for (const reset of resets) {
     const depletedAt = cursor + left / usedPerMs;
-    if (depletedAt < reset.at) return Math.round(depletedAt);
+    if (depletedAt <= reset.at) return Math.round(depletedAt);
     left += reset.used - usedPerMs * (reset.at - cursor);
     cursor = reset.at;
   }
   return null;
 }
 
+function codexPlanPaces(rows, measurements, nowMs) {
+  const groups = new Map();
+  for (const [index, row] of rows.entries()) {
+    if (!groups.has(row.plan)) groups.set(row.plan, { rows: [], measurements: [] });
+    const group = groups.get(row.plan);
+    group.rows.push({ ...row, weight: 1, estimatedWeight: false });
+    group.measurements.push(measurements[index]);
+  }
+  if (groups.size < 2) return [];
+  return [...groups.entries()].sort(([a], [b]) => (a ?? "").localeCompare(b ?? "")).map(([plan, group]) => {
+    const measured = group.rows.filter((row) => Number.isFinite(row.weekUsedPercent));
+    const left = measured.reduce((total, row) => total + (row.weekResetAt > nowMs || !row.weekResetAt
+      ? 1 - row.weekUsedPercent / 100 : 1), 0);
+    return summarizePoolPaces({ plan, unit: "plan weeks", capacity: measured.length, left }, group.rows, group.measurements, nowMs);
+  });
+}
+
 export async function recordStatusPoolPace(store, pools, nowMs) {
-  const results = await Promise.all(Object.entries(pools).map(async ([name, pool]) => {
-    const perAccount = await Promise.all(pool.accountRows.filter((row) => row.countsTowardPool !== false).map(async ({
+  await Promise.all(Object.entries(pools).map(async ([name, pool]) => {
+    const rows = pool.accountRows.filter((row) => row.countsTowardPool !== false);
+    const measurements = await Promise.all(rows.map(async ({
       label, plan, memberBound, observedAtMs, weekUsedPercent, weekResetAt,
     }) => {
-      const sample = observedAtMs !== null && weekUsedPercent !== null
-        ? { observedAtMs, weekUsedPercent, weekResetAt }
-        : null;
-      const [usedPercent, startMs, dayUsedPercent, dayStartMs] = await store.client.eval(RECORD_WEEKLY_USAGE, {
-        // Workspace-only histories may alternate between different members.
-        // Old Team samples measured its first (5-hour) window, not the week.
-        keys: [store.keys.poolUsage({ pool: name === "codex" && memberBound ? "codex-member-week"
-          : name === "codex" && plan === "team" ? "codex-team-week" : name, label })],
-        arguments: [JSON.stringify(sample), String(nowMs - HISTORY_MS), String(SAMPLE_SPACING_MS), String(nowMs - PACE_WINDOW_MS),
-          String(nowMs - DAY_PACE_WINDOW_MS)],
-      });
-      const begun = (ms) => (ms === undefined || ms === null || Number(ms) < 0 ? undefined : Number(ms));
-      return [label, [Number(usedPercent), begun(startMs)], [Number(dayUsedPercent ?? 0), begun(dayStartMs)]];
+      if (!Number.isSafeInteger(observedAtMs) || observedAtMs <= 0 || observedAtMs > nowMs
+          || nowMs - observedAtMs > PACE_MAX_AGE_MS || !Number.isFinite(weekUsedPercent)
+          || weekUsedPercent < 0 || weekUsedPercent > 100 || !(weekResetAt > observedAtMs)) return null;
+      const sample = { observedAtMs, weekUsedPercent, weekResetAt, ...(plan && plan !== "--" ? { plan } : {}) };
+      try {
+        const result = await store.client.eval(RECORD_WEEKLY_USAGE, {
+          // Workspace-only histories may alternate between different members.
+          // Old Team samples measured its first (5-hour) window, not the week.
+          keys: [store.keys.poolUsage({ pool: name === "codex" && memberBound ? "codex-member-week"
+            : name === "codex" && plan === "team" ? "codex-team-week" : name, label })],
+          arguments: [JSON.stringify(sample), String(nowMs)],
+        });
+        return Object.fromEntries(Object.keys(PACE_WINDOWS).flatMap((field, index) => {
+          const [percent, elapsedMs, complete] = result[index] ?? [];
+          return elapsedMs > 0 ? [[field, {
+            usedFraction: Number(percent) / 100, hours: elapsedMs / HOUR_MS, complete: complete === 1, observedAtMs,
+          }]] : [];
+        }));
+      } catch {
+        // A failed history for one account is a missing contribution.
+        return null;
+      }
     }));
-    const hour = new Map(perAccount.map(([label, reading]) => [label, reading]));
-    const day = new Map(perAccount.map(([label, , reading]) => [label, reading]));
-    return [pool, computePoolPace(pool, hour, nowMs),
-      computePoolPace(pool, day, nowMs, { minHours: MIN_DAY_PACE_HOURS, maxHours: DAY_PACE_WINDOW_MS / HOUR_MS })];
+    summarizePoolPaces(pool, rows, measurements, nowMs);
+    if (name === "codex") pool.planPaces = codexPlanPaces(rows, measurements, nowMs);
   }));
-  for (const [pool, pace, pace24h] of results) {
-    pool.pace = pace; // the last hour's rate, which the forecast uses
-    pool.pace24h = pace24h;
-  }
 }

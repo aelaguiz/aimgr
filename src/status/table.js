@@ -5,6 +5,7 @@ import { formatDurationRough, parseExpiresAtToMs } from "../core/time.js";
 import { findCodexSessionWindow, findCodexWeekWindow } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_GRANT_STATE_TEXT, AGY_STATUS_STALE_MS } from "./agy-view.js";
+import { summarizePoolPaces } from "./pool-pace.js";
 
 // Measured from fleet transcripts: Claude 2026-11-24, Codex promax/pro 2026-11-25,
 // Codex team 2026-12-04 (M5 rollout 01a24281: 66,001 weighted tok/% across 7% week
@@ -223,7 +224,7 @@ export function summarizePoolCapacity(entries, now) {
   };
 }
 
-export function buildPoolAccountRow({ weight, week, session, fable, observedAtMs }, {
+export function buildPoolAccountRow({ weight, knownPlan, week, session, fable, observedAtMs }, {
   label, status, plan, freeAtMs = null, resetCredits = null,
 }) {
   const numberOrNull = (value) => Number.isFinite(value) ? value : null;
@@ -232,6 +233,7 @@ export function buildPoolAccountRow({ weight, week, session, fable, observedAtMs
     status,
     plan,
     weight,
+    ...(knownPlan === false && Number.isFinite(week?.usedPercent) ? { estimatedWeight: true } : {}),
     weekUsedPercent: numberOrNull(week?.usedPercent),
     weekResetAt: numberOrNull(week?.resetAt),
     sessionUsedPercent: numberOrNull(session?.usedPercent),
@@ -264,13 +266,14 @@ export function formatClaudeExtraUsageLines(accounts) {
 export function buildStatusPool(entries, accountRows, now, { unit, weightNote, counts, fable = null, resetCredits = null }) {
   const { unknownPlans, ...summary } = summarizePoolCapacity(entries, now);
   return {
-    pool: { unit, readings: "this machine", ...summary, counts, fable, resetCredits, pace: null, pace24h: null, accountRows },
+    pool: summarizePoolPaces({ unit, readings: "this machine", ...summary, counts, fable, resetCredits, accountRows },
+      accountRows.filter((row) => row.countsTowardPool !== false), [], now),
     poolOptions: { weightNote, unknownPlans, now },
   };
 }
 
 export function formatPoolCapacityLines(summary, {
-  unit = summary.unit, weightNote, excluded, excludedAccountCount = 0, unknownPlans = summary.unknownPlans, now,
+  unit = summary.unit, weightNote, excluded, excludedAccountCount = 0, unknownPlans = summary.unknownPlans ?? [], now,
 }) {
   if (summary.measured === 0) return ["Pool: no weekly usage readings"];
   const units = (count) => count.toFixed(1);
@@ -289,15 +292,7 @@ export function formatPoolCapacityLines(summary, {
     `Left: ${left.join(" · ") || "nothing"}`,
     `Comes back: ${returns.join(" · ")}`,
   ];
-  if (summary.pace) {
-    const { hours, perDay, lastsUntilMs } = summary.pace;
-    const forecast = lastsUntilMs === null ? "lasts the week"
-      : `runs out in ${formatStatusDeltaMsCell(lastsUntilMs - now)}`;
-    lines.push(`Pace: ${units(perDay)} a day over the last ${Number(hours.toFixed(1))}h; at this pace it ${forecast}`);
-  }
-  if (summary.pace24h) {
-    lines.push(`24-hour pace: ${units(summary.pace24h.perDay)} a day over the last ${Number(summary.pace24h.hours.toFixed(1))}h`);
-  }
+  lines.push(...formatPoolPaceLines(summary, now));
   if (summary.stale > 0) {
     lines.push(`Readings: ${summary.stale} of ${summary.measured} are over an hour old (oldest ${formatStatusDeltaMsCell(summary.oldestAgeMs)}), so the pool is at least this used; aim cluster status reads every machine.`);
   }
@@ -309,6 +304,29 @@ export function formatPoolCapacityLines(summary, {
   if (notCounted.length > 0) lines.push(`Not counted: ${notCounted.join(", ")}`);
   if (unknownPlans.length > 0) {
     lines.push(`Plans with no measured size, counted as 1: ${unknownPlans.join(", ")}`);
+  }
+  return lines;
+}
+
+export function formatPoolPaceLines(summary, now) {
+  const lines = [];
+  for (const [field, hours] of [["pace", 1], ["pace4h", 4], ["pace24h", 24]]) {
+    const pace = summary[field];
+    if (!pace) continue;
+    const quality = [
+      pace.partial && `partial (${pace.coveredAccounts}/${pace.totalAccounts} accounts)`,
+      pace.estimatedWeights && "estimated plan weights",
+    ].filter(Boolean);
+    lines.push(`${hours}h pace: ${pace.perDay.toFixed(2)} a day${quality.length ? ` · ${quality.join(" · ")}` : ""}`);
+  }
+  const forecast = (pace) => !pace || pace.partial ? "unavailable"
+    : pace.lastsUntilMs === null ? "at least 7 days"
+      : `in ${formatStatusDeltaMsCell(pace.lastsUntilMs - now)} at the earliest`;
+  // Other window projections remain in JSON for compatibility. The forecast
+  // shown in status always uses the unrounded four-hour rate.
+  if (lines.length) lines.push(`Runs out at the 4-hour pace: ${forecast(summary.pace4h)}`);
+  for (const plan of summary.planPaces ?? []) {
+    if (plan.pace4h) lines.push(`  ${plan.plan}: ${forecast(plan.pace4h)}`);
   }
   return lines;
 }
