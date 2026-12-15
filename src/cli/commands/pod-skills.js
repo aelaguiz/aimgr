@@ -24,13 +24,16 @@ export function runPodSkillsRenderer({ homeDir, cwd, runtime, seat = podSkillHom
       'import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])[sys.argv[2]](sys.argv[3])))',
       renderer, action, seat], { encoding: "utf8", env: { HOME: homeDir }, stdio: ["ignore", "pipe", "pipe"] });
     const result = JSON.parse(output);
-    if (runtime !== "agy" && (!Array.isArray(result) || !result.every(arg => typeof arg === "string"))) return null;
+    if (runtime === "agy" ? typeof result !== "boolean" : !Array.isArray(result) || !result.every(arg => typeof arg === "string")) {
+      throw new Error("Invalid Pod Base skill settings");
+    }
     // Without a Git root Codex would look only inside the scratch directory.
     if (runtime === "codex" && seat !== fs.realpathSync.native(cwd)) {
       result.push("-c", 'project_root_markers=[".git",".pod-skills.json"]');
     }
     return result;
   } catch {
+    process.stderr.write("[aim] Could not prepare Pod Base skill settings. Using the current settings.\n");
     return null;
   }
 }

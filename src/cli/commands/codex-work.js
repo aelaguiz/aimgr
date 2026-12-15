@@ -167,12 +167,14 @@ export function workTaskArguments(taskFile, receiptFile, { work, actor, cwd, rev
   const brief = assignment.terms?.brief;
   const prompt = typeof brief === "string" && brief.trim() && !brief.includes("\0") ? brief : task.request.words;
   if (prompt.includes("\0")) throw new Error("The Work request contains a NUL character.");
-  return [...roleMcpArguments(cwd, mcp_config_sha256), "-c", `project_doc_max_bytes=${document_budget}`, "--", prompt];
+  // Reserved seats run unattended. This startup plugin expects an interactive operator.
+  return [...roleMcpArguments(cwd, mcp_config_sha256), "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false",
+    "-c", `project_doc_max_bytes=${document_budget}`, "--", prompt];
 }
 
 function ownerBinding(raw, { label, model, effort }) {
   const value = JSON.parse(raw ?? "null");
-  if (!value || Object.hasOwn(value, "hard_expiry") || ![1, 2].includes(value.schema) || value.runtime !== "codex"
+  if (!value || ![1, 2].includes(value.schema) || value.runtime !== "codex"
       || value.account !== label || value.model !== model || value.effort !== effort
       || ![value.company, value.host, value.launch_key, value.variant, value.model_approval]
         .every(field => typeof field === "string" && field.trim() && field.length <= 256)

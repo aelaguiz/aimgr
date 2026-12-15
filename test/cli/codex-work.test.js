@@ -79,7 +79,7 @@ test("a registered Work start uses its assignment without overriding native help
     },
     async runCodexInteractiveImpl({ beforeNativeSpawn, onNativeSession, cwd, args, env }) {
       assert(!args.some(arg => /^(hooks[.]|agents[.])/.test(arg)));
-      assert(!args.some(arg => arg.includes("i-have-adhd")));
+      assert(args.includes("plugins.i-have-adhd@i-have-adhd.enabled=false"));
       assert.equal(env.POD_WORK_HOST_START_CHECK, undefined);
       const assignment = await beforeNativeSpawn();
       assert.equal(assignment.actor, selected.actor);
