@@ -36,10 +36,9 @@ import {
   CodexThreadCopyError,
   buildRewriteMap,
   carryThreadGoal,
-  copyThreadRollout,
   planThreadCopy,
+  publishCodexThreadCopy,
   scanThreadRollout,
-  verifyCopiedRollout,
 } from "../../targets/codex-thread-copy.js";
 import { findRolloutPathById, isCodexSessionId, listSpawnedSubagentIds, readMostRecentThreadIdForCwd } from "../../targets/codex-rollout.js";
 import { admitBudgetLaunch } from "../budget-admission.js";
@@ -538,7 +537,8 @@ async function handleRedisCodexResumeFresh(context) {
   // Native launch admission enforces administrator-owned privacy settings.
   // Copy, then prove the copy carries no retired identifier.
   const map = buildRewriteMap({ scan, newId: plan.newId, nowMs, randomBytesImpl });
-  const copy = copyThreadRollout({
+  const { copy, verification } = publishCodexThreadCopy({
+    homeDir,
     plan,
     scan,
     map,
@@ -550,21 +550,6 @@ async function handleRedisCodexResumeFresh(context) {
       ? ({ bytesSeen, bytesTotal }) => stdout.write(`[aim] copying ${formatBytes(bytesSeen)} of ${formatBytes(bytesTotal)}\n`)
       : undefined,
   });
-  const verification = verifyCopiedRollout({ plan, scan, fsImpl, policy });
-  if (!verification.ok) {
-    try {
-      fsImpl.rmSync(plan.targetPath, { force: true });
-    } catch {
-      // Best effort: the failure below is the real signal.
-    }
-    throw new CodexThreadCopyError(
-      `Residue check failed for the copied thread; nothing was launched (${verification.failures
-        .slice(0, 5)
-        .map((failure) => `${failure.check}@${failure.path}`)
-        .join(", ")})`,
-      { code: "residue", details: { failures: verification.failures } },
-    );
-  }
 
   // 5. Carry the goal (fresh goal id) so /goal continuity survives the rotation.
   const goal = skipGoal

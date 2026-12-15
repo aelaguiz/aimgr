@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { resolveSqlite3Command } from "../io/process.js";
+import { publishUsageCopy, readUsageOriginSource, usageFileIdentity } from "./usage-origin.js";
 import {
   isCodexSessionId,
   readRolloutMeta,
@@ -79,11 +80,17 @@ const READ_CHUNK_BYTES = 8 * 1024 * 1024;
  * copier is a straight-line pipeline. `limitBytes` caps the read so a source that grows while
  * it is being copied yields exactly the snapshot the scan saw. Blank lines are skipped.
  */
-export function forEachRolloutLine(filePath, onLine, { fsImpl = fs, limitBytes = Number.POSITIVE_INFINITY, chunkBytes = READ_CHUNK_BYTES } = {}) {
+export function forEachRolloutLine(filePath, onLine, {
+  fsImpl = fs, limitBytes = Number.POSITIVE_INFINITY, chunkBytes = READ_CHUNK_BYTES, sourceIdentity,
+} = {}) {
   const fd = fsImpl.openSync(filePath, "r");
   let bytesRead = 0;
   let lineNumber = 0;
+  let complete = true;
   try {
+    if (sourceIdentity && sourceIdentity !== usageFileIdentity(fsImpl.fstatSync(fd, { bigint: true }))) {
+      throw new CodexThreadCopyError("Source rollout was replaced before copying", { code: "source_changed" });
+    }
     const chunk = Buffer.alloc(Math.max(1, chunkBytes));
     let carry = Buffer.alloc(0);
     for (;;) {
@@ -105,6 +112,7 @@ export function forEachRolloutLine(filePath, onLine, { fsImpl = fs, limitBytes =
       carry = start < buf.length ? Buffer.from(buf.subarray(start)) : Buffer.alloc(0);
     }
     if (carry.length > 0) {
+      complete = false;
       const line = carry.toString("utf8");
       lineNumber += 1;
       if (line.trim()) onLine(line, lineNumber);
@@ -112,7 +120,7 @@ export function forEachRolloutLine(filePath, onLine, { fsImpl = fs, limitBytes =
   } finally {
     fsImpl.closeSync(fd);
   }
-  return { bytesRead, lineNumber };
+  return { bytesRead, lineNumber, complete };
 }
 export const PASSTHROUGH_CREATE_TIME_KEY = "create_time";
 export const LINEAGE_KEYS = [
@@ -641,6 +649,12 @@ function assertSourceSnapshotUnchanged({ plan, scan, fsImpl }) {
 
 const PROGRESS_STEP_BYTES = 100 * 1024 * 1024;
 
+function requireUnusedRollout(targetPath, fsImpl) {
+  if (fsImpl.existsSync(targetPath) || fsImpl.existsSync(`${targetPath}.zst`)) {
+    throw new CodexThreadCopyError(`Refusing to overwrite existing rollout ${targetPath}`, { code: "target_exists" });
+  }
+}
+
 /** Copy the source rollout into a new, scrubbed rollout file, streaming both ends. */
 export function copyThreadRollout({
   plan,
@@ -655,14 +669,13 @@ export function copyThreadRollout({
   randomBytesImpl = randomBytes,
   onProgress,
   chunkBytes,
+  sourceIdentity,
 } = {}) {
   const blobPolicy = policy ?? resolveBlobPolicy({ keepReasoning, dropCompaction, dropServerBlobs });
   const rewriteMap = map ?? buildRewriteMap({ scan, newId: plan.newId, nowMs, randomBytesImpl });
   const snapshot = assertSourceSnapshotUnchanged({ plan, scan, fsImpl });
   fsImpl.mkdirSync(plan.targetDir, { recursive: true, mode: 0o755 });
-  if (fsImpl.existsSync(plan.targetPath) || fsImpl.existsSync(`${plan.targetPath}.zst`)) {
-    throw new CodexThreadCopyError(`Refusing to overwrite existing rollout ${plan.targetPath}`, { code: "target_exists" });
-  }
+  requireUnusedRollout(plan.targetPath, fsImpl);
   const tempPath = `${plan.targetPath}.tmp-${process.pid}`;
   const fd = fsImpl.openSync(tempPath, "w", 0o644);
   let ordinal = 0;
@@ -673,13 +686,14 @@ export function copyThreadRollout({
   let bytes = 0;
   let bytesSeen = 0;
   let nextProgress = PROGRESS_STEP_BYTES;
+  let sourceBoundaryComplete;
   const write = (text) => {
     const buffer = Buffer.from(`${text}\n`, "utf8");
     fsImpl.writeSync(fd, buffer, 0, buffer.length);
     bytes += buffer.length;
   };
   try {
-    forEachRolloutLine(plan.sourcePath, (line) => {
+    const read = forEachRolloutLine(plan.sourcePath, (line) => {
       bytesSeen += Buffer.byteLength(line, "utf8") + 1;
       if (typeof onProgress === "function" && bytesSeen >= nextProgress) {
         onProgress({ bytesSeen, bytesTotal: scan.bytesRead ?? plan.sourceBytes });
@@ -714,7 +728,11 @@ export function copyThreadRollout({
       rewritten.ordinal = ordinal++;
       write(JSON.stringify(rewritten));
       kept += 1;
-    }, { fsImpl, limitBytes: scan.bytesRead ?? plan.sourceBytes, chunkBytes });
+    }, { fsImpl, limitBytes: snapshot.written, chunkBytes, sourceIdentity });
+    if (read.bytesRead !== snapshot.written) {
+      throw new CodexThreadCopyError("Source rollout shrank while being copied", { code: "source_changed" });
+    }
+    sourceBoundaryComplete = read.complete;
     fsImpl.fsyncSync(fd);
   } catch (err) {
     try {
@@ -730,8 +748,13 @@ export function copyThreadRollout({
     throw err;
   }
   fsImpl.closeSync(fd);
-  const afterWrite = assertSourceSnapshotUnchanged({ plan, scan, fsImpl });
-  fsImpl.renameSync(tempPath, plan.targetPath);
+  let afterWrite;
+  try {
+    afterWrite = assertSourceSnapshotUnchanged({ plan, scan, fsImpl });
+    fsImpl.renameSync(tempPath, plan.targetPath);
+  } finally {
+    fsImpl.rmSync(tempPath, { force: true });
+  }
   return {
     targetPath: plan.targetPath,
     lines: kept,
@@ -745,7 +768,45 @@ export function copyThreadRollout({
     sourceGrew: snapshot.grew || afterWrite.grew,
     sourceBytesCopied: afterWrite.written,
     sourceBytesNow: afterWrite.bytes,
+    sourceBoundaryComplete,
   };
+}
+
+export function publishCodexThreadCopy({ homeDir, plan, scan, fsImpl = fs, ...options }) {
+  requireUnusedRollout(plan.targetPath, fsImpl);
+  const source = readUsageOriginSource(homeDir, plan.sourcePath, fsImpl);
+  const tracked = source?.source_path.startsWith(".codex/sessions/");
+  return publishUsageCopy({
+    targetPath: plan.targetPath,
+    fsImpl,
+    writeCopy: (targetPath) => {
+      const staged = { ...plan, targetPath };
+      const copy = copyThreadRollout({
+        ...options, plan: staged, scan, fsImpl, sourceIdentity: source?.source_identity,
+      });
+      if (tracked && !copy.sourceBoundaryComplete) {
+        throw new CodexThreadCopyError("Source rollout ends in an unfinished record. Retry after it is written.", {
+          code: "source_changed",
+        });
+      }
+      const verification = verifyCopiedRollout({ plan: staged, scan, fsImpl, policy: options.policy });
+      if (!verification.ok) {
+        const failures = verification.failures.slice(0, 5).map((failure) => `${failure.check}@${failure.path}`);
+        throw new CodexThreadCopyError(`Residue check failed for the copied thread; nothing was launched (${failures.join(", ")})`, {
+          code: "residue", details: { failures: verification.failures },
+        });
+      }
+      return {
+        copy: { ...copy, targetPath: plan.targetPath }, verification,
+        sourceOffset: tracked ? copy.sourceBytesCopied : 0,
+        copiedOffset: copy.bytes,
+      };
+    },
+    resolveOrigin: ({ sourceOffset, copiedOffset }) => {
+      requireUnusedRollout(plan.targetPath, fsImpl);
+      return { ...source, source_offset: sourceOffset, copied_offset: copiedOffset };
+    },
+  });
 }
 
 function classifyHit({ path: hitPath, exact, inBlobItem, strong }) {

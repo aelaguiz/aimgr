@@ -1,74 +1,17 @@
 import fs from "node:fs";
-import path from "node:path";
-import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { readFileLines } from "../io/file-lines.js";
 
-const USAGE_ORIGIN_SUFFIX = ".usage-origin.json";
+import { usageFileIdentity, usageOriginPath, writeUsageOrigin } from "./usage-origin.js";
+
+export { publishUsageCopy as publishClaudeUsageCopy, readUsageOriginSource, usageOriginPath } from "./usage-origin.js";
+
 const NATIVE_FORK_ZEROED_USAGE = {
   input_tokens: 0,
   cache_creation_input_tokens: 0,
   cache_read_input_tokens: 0,
   output_tokens: 0,
 };
-
-export function usageOriginPath(transcriptPath) {
-  return transcriptPath + USAGE_ORIGIN_SUFFIX;
-}
-
-function usageFileIdentity(stat) {
-  const birthtime = stat.birthtimeNs / 1_000_000_000n * 1_000_000_000n;
-  return `${stat.dev}:${stat.ino}:${birthtime}`;
-}
-
-export function readUsageOriginSource(homeDir, sourcePath) {
-  const stat = fs.lstatSync(sourcePath, { bigint: true, throwIfNoEntry: false });
-  if (!stat?.isFile()) return null;
-  const relative = path.relative(fs.realpathSync(homeDir), fs.realpathSync(sourcePath));
-  if (!relative || relative.startsWith(`..${path.sep}`) || relative === ".." || path.isAbsolute(relative)) return null;
-  return { source_path: relative.split(path.sep).join("/"), source_identity: usageFileIdentity(stat) };
-}
-
-function writeUsageOrigin(targetPath, receipt) {
-  const temporaryPath = `${targetPath}.${randomUUID()}.tmp`;
-  try {
-    const fd = fs.openSync(temporaryPath, "wx", 0o600);
-    try {
-      fs.writeFileSync(fd, `${JSON.stringify(receipt)}\n`);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.linkSync(temporaryPath, targetPath);
-  } finally {
-    fs.rmSync(temporaryPath, { force: true });
-  }
-}
-
-// Publish the receipt before the JSONL filename becomes visible to collectors.
-// Give the copy a temporary sibling on the same filesystem so its final path
-// is created atomically and cannot replace another session's file.
-export function publishClaudeUsageCopy({ targetPath, writeCopy, resolveOrigin }) {
-  const temporaryPath = path.join(path.dirname(targetPath), `.aimgr-copy-${randomUUID()}.tmp`);
-  const receiptPath = usageOriginPath(targetPath);
-  let receiptCreated = false;
-  try {
-    const copy = writeCopy(temporaryPath);
-    const origin = resolveOrigin(copy);
-    if (copy.sourceOffset > 0 && copy.copiedOffset > 0) {
-      const target_identity = usageFileIdentity(fs.lstatSync(temporaryPath, { bigint: true }));
-      writeUsageOrigin(receiptPath, { version: 1, ...(origin ?? { status: "pending" }), target_identity });
-      receiptCreated = true;
-    }
-    fs.linkSync(temporaryPath, targetPath);
-    return copy;
-  } catch (error) {
-    if (receiptCreated) fs.unlinkSync(receiptPath);
-    throw error;
-  } finally {
-    fs.rmSync(temporaryPath, { force: true });
-  }
-}
 
 function* usageRows(transcriptPath, size) {
   let offset = 0;
