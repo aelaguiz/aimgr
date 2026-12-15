@@ -119,3 +119,35 @@ test("each Antigravity window chooses its own host for one account and prefers f
   assert.equal(pool.pace24h.perDay, .17);
   assert.equal(pool.pace4h.partial, false);
 });
+
+test("fresh partial Antigravity rates prefer a longer applicable span before recency", () => {
+  const nowMs = START + 25 * HOUR;
+  const latest = observation(25, .70);
+  const longFourHours = observation(24.90, .72);
+  const longDay = observation(24.85, .75);
+  const stale = observation(24.70, .80);
+  const differentReset = observation(24.99, .95, "Ultra", RESET + HOUR);
+  const addPace = (row, field, hours, fractionPerDay, complete = false) => {
+    row[field] = { fractionPerDay, hours, observedAtMs: row.observedAtMs, complete };
+  };
+  addPace(latest, "weeklyPace", 1, .15, true);
+  addPace(longFourHours, "weeklyPace", 1, .25, true);
+  addPace(latest, "weeklyPace4h", .69, .10);
+  addPace(longFourHours, "weeklyPace4h", 3.79, .20);
+  addPace(longDay, "weeklyPace4h", 3.79, .25);
+  addPace(stale, "weeklyPace4h", 4, .30, true);
+  addPace(differentReset, "weeklyPace4h", 4, .60, true);
+  addPace(latest, "weeklyPace24h", 5, .08);
+  addPace(longFourHours, "weeklyPace24h", 7, .12);
+  addPace(longDay, "weeklyPace24h", 14, .35);
+  const reports = [latest, longFourHours, longDay, stale, differentReset].map((value, index) => ({
+    name: String(index), view: { accounts: [], agy: { runtime: "supported", localState: "available",
+      connections: [{ label: "shared", status: "ready", observation: value }],
+    } },
+  }));
+  const [account] = buildClusterPools(reports, { nowMs }).agy.accountRows;
+  assert.equal(account.observation.observedAtMs, latest.observedAtMs);
+  assert.deepEqual(account.observation.weeklyPace, latest.weeklyPace);
+  assert.deepEqual(account.observation.weeklyPace4h, longFourHours.weeklyPace4h);
+  assert.deepEqual(account.observation.weeklyPace24h, longDay.weeklyPace24h);
+});
