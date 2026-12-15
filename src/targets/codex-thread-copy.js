@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { resolveSqlite3Command } from "../io/process.js";
 import { publishUsageCopy, readUsageOriginSource, usageFileIdentity } from "./usage-origin.js";
 import {
+  CODEX_ARCHIVED_SESSIONS_SUBDIR,
   isCodexSessionId,
   readRolloutMeta,
   resolveCodexGoalsDbPath,
@@ -775,7 +776,8 @@ export function copyThreadRollout({
 export function publishCodexThreadCopy({ homeDir, plan, scan, fsImpl = fs, ...options }) {
   requireUnusedRollout(plan.targetPath, fsImpl);
   const source = readUsageOriginSource(homeDir, plan.sourcePath, fsImpl);
-  const tracked = source?.source_path.startsWith(".codex/sessions/");
+  const tracked = source && (source.source_path.startsWith(".codex/sessions/")
+    || path.posix.dirname(source.source_path) === `.codex/${CODEX_ARCHIVED_SESSIONS_SUBDIR}`);
   return publishUsageCopy({
     targetPath: plan.targetPath,
     fsImpl,

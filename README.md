@@ -761,11 +761,11 @@ identifier left outside literal conversation content deletes the copy and aborts
 without launching. Only sources that are themselves subagent threads or
 paginated fork segments are refused. Copies stream, so multi-GB threads work
 (default cap 4 GiB, `--max-copy-mb`). The copy leaves the source untouched.
-For copies from the active Codex session directory, AIM publishes a private
-local usage receipt before exposing the new rollout. The fleet token collector
-uses the acknowledged source byte range to count the original usage once and
-counts new usage appended to the new thread separately. The receipt lives
-outside the rollout sent to Codex.
+For copies from the standard active or archived Codex session directory, AIM
+publishes a private local usage receipt before exposing the new rollout. The
+fleet token collector uses the acknowledged source byte range to count the
+original usage once and counts new usage appended to the new thread separately.
+The receipt lives outside the rollout sent to Codex.
 `--archive-source` archives it through its creating account after the new session
 exits. If the source has no recorded creator or that account has no usable local
 login, the source is left alone.
