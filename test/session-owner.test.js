@@ -117,7 +117,7 @@ test("session-owner.js CLI hook records stdin SessionStart payload without block
 });
 
 test("helper scope uses only explicit launch IDs with the dashboard record grammar", () => {
-  const base = { PD_OWNER_POD: "example", PD_OWNER_SEAT: "example-writer", PD_LAUNCH_KIND: "helper" };
+  const base = { PD_OWNER_COMPANY: "example", PD_OWNER_POD: "example", PD_OWNER_SEAT: "example-writer", PD_LAUNCH_KIND: "helper" };
   const capture = overrides => captureHelperLaunch({ ...base, ...overrides }, 123);
   for (const kind of ["script", "helper", "helper_subprocess", "scheduled_job", "approvals_cold_read"]) {
     const scoped = capture({ PD_LAUNCH_KIND: kind, PD_FOR: "ST-123", PD_PROCESS: "PV-1" });
@@ -193,11 +193,12 @@ test("a cold read binds its selected company and standalone member at dispatch",
   assert.equal(receipt.work_thing, "ST-123");
   assert.equal(receipt.process_or_timer, "PV-4");
   assert.equal(receipt.launched_at, "2026-12-12T12:29:59.000Z");
-  for (const changes of [{ PD_OWNER_MEMBER: "" }, { PD_OWNER_COMPANY: "" }, { PD_LAUNCH_KIND: "pod_seat" }])
+  for (const changes of [{ PD_OWNER_COMPANY: "" }, { PD_LAUNCH_KIND: "pod_seat" }])
     assert.equal(captureHelperLaunch({ ...env, ...changes }, nowMs), null);
+  assert.equal(captureHelperLaunch({ ...env, PD_OWNER_MEMBER: "" }, nowMs).owner_seat, null);
   const pod = { ...env, PD_OWNER_POD: "area" };
   assert.equal(captureHelperLaunch(pod, nowMs).owner_company, "example");
-  assert.equal(captureHelperLaunch({ ...pod, PD_OWNER_COMPANY: "" }, nowMs).owner_company, undefined);
+  assert.equal(captureHelperLaunch({ ...pod, PD_OWNER_COMPANY: "" }, nowMs), null);
   assert.equal(captureHelperLaunch({ ...pod, PD_LAUNCH_KIND: "helper" }, nowMs).owner_company, "example");
   const mismatch = writeSessionOwner({ homeDir: home, runtime: "claude", sessionId: sid, helperLaunch, claudeStartup: true,
     nowMs, env: { ...env, PD_OWNER_COMPANY: "different" } });
@@ -205,6 +206,27 @@ test("a cold read binds its selected company and standalone member at dispatch",
   assert.equal(conflict.owner_company, undefined);
   assert.equal(conflict.work_thing, undefined);
   assert.equal(conflict.process_or_timer, undefined);
+});
+
+test("an unknown approval workspace records only the native parent link", t => {
+  const homeDir = tmpDir();
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const sessionId = "abcdef12-3456-7890-abcd-ef1234567890";
+  const nowMs = Date.parse("2026-12-12T12:30:00Z");
+  const env = {
+    PD_LAUNCH_KIND: "approvals_cold_read", PD_PARENT_SESSION_ID: "parent-123", PD_PARENT_RUNTIME: "claude",
+    PD_OWNER_MEMBER: "M-195", PD_OWNER_POD: "area", PD_OWNER_SEAT: "area-tech-lead",
+    PD_FOR: "ST-716", PD_PROCESS: "TM-6", POD_DASHBOARD_AGENT_TOKEN_FILE: "/cache/area-tech-lead.txt",
+    AGENT_ID: "area-tech-lead",
+  };
+  assert.equal(captureHelperLaunch(env, nowMs - 1000), null);
+  const written = writeSessionOwner({ homeDir, runtime: "codex", sessionId, env, nowMs,
+    bindingEvidence: "codex_rollout_fd", rolloutStem: "rollout-2026-12-12T12-30-00-" + sessionId });
+  const receipt = JSON.parse(fs.readFileSync(written));
+  assert.equal(receipt.parent_session_id, "parent-123");
+  assert.equal(receipt.parent_runtime, "claude");
+  for (const key of ["owner_pod", "owner_seat", "owner_member"]) assert.equal(receipt[key], null);
+  for (const key of ["owner_company", "work_thing", "process_or_timer"]) assert.equal(receipt[key], undefined);
 });
 
 test("a company-only cold read never claims the caller's seat or work", () => {

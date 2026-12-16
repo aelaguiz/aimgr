@@ -53,12 +53,21 @@ export function resolveSessionOwner(env = process.env, { sessionId = null } = {}
   const ownerMember = clean(source.PD_OWNER_MEMBER);
   let launchKind = clean(source.PD_LAUNCH_KIND);
   const declaredCompany = clean(source.PD_OWNER_COMPANY);
-  const companyOnly = launchKind === "approvals_cold_read" && declaredCompany &&
-    !ownerSeat && !ownerPod && !ownerMember;
-  const ownerCompany = (companyOnly || (ownerSeat && (ownerPod || ownerMember))) && declaredCompany;
   const parent = resolveParentSessionEnvironment(source, { excludeSessionId: sessionId });
+  const parentFields = {
+    parent_session_id: parent.PD_PARENT_SESSION_ID ?? null,
+    ...(parent.PD_PARENT_RUNTIME ? { parent_runtime: parent.PD_PARENT_RUNTIME } : {}),
+  };
+  if (launchKind === "approvals_cold_read" && (!declaredCompany || !ownerSeat || !(ownerPod || ownerMember))) {
+    if (!declaredCompany && !parentFields.parent_session_id) return null;
+    return {
+      ...(declaredCompany ? { owner_company: declaredCompany } : {}),
+      owner_pod: null, owner_seat: null, owner_member: null, launch_kind: launchKind, ...parentFields,
+    };
+  }
+  const ownerCompany = ownerSeat && (ownerPod || ownerMember) && declaredCompany;
 
-  if (!ownerSeat && !companyOnly) {
+  if (!ownerSeat) {
     const tokenFile = clean(source.POD_DASHBOARD_AGENT_TOKEN_FILE);
     if (tokenFile) {
       const base = path.basename(tokenFile, path.extname(tokenFile));
@@ -72,15 +81,14 @@ export function resolveSessionOwner(env = process.env, { sessionId = null } = {}
     }
   }
 
-  if (!companyOnly && !ownerPod && !ownerSeat && !ownerMember) return null;
+  if (!ownerPod && !ownerSeat && !ownerMember) return null;
   return {
     ...(ownerCompany ? { owner_company: ownerCompany } : {}),
     owner_pod: ownerPod,
     owner_seat: ownerSeat,
     owner_member: ownerMember,
     launch_kind: launchKind,
-    parent_session_id: parent.PD_PARENT_SESSION_ID ?? null,
-    ...(parent.PD_PARENT_RUNTIME ? { parent_runtime: parent.PD_PARENT_RUNTIME } : {}),
+    ...parentFields,
   };
 }
 
