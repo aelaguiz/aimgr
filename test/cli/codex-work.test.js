@@ -906,9 +906,16 @@ test("the start-current check records refused, unreachable and timed-out outcome
     { stage: "start_current", reason: "refused",
       start_current: { outcome: "refused", elapsed_ms: 0, limit_ms: 3000, http_status: 200 } });
   const busy = await stagedStart(t, { spawn: assert.fail, fetchWork: async () => ({ ok: false, status: 503 }) });
-  assert.equal(busy.stage.reason, "refused");
+  assert.equal(busy.stage.reason, "http_error");
   assert.equal(busy.stage.start_current.http_status, 503);
   assert.notEqual(busy.unsubmitted, null);
+  // A reply that names another host, or gives no decision, is unverified and never a refusal.
+  for (const answer of [{ allowed: true, company: "fixture", host: "elsewhere" }, { company: "fixture", host: "local" }]) {
+    const unverified = await stagedStart(t, { spawn: assert.fail,
+      fetchWork: async () => ({ ok: true, status: 200, json: async () => answer }) });
+    assert.match(unverified.error.message, /did not confirm this reservation is current/);
+    assert.equal(unverified.stage.reason, "invalid_response");
+  }
   const unreachable = await stagedStart(t, { spawn: assert.fail,
     fetchWork: async () => { throw new TypeError("fetch failed: getaddrinfo fixture.invalid"); } });
   assert.match(unreachable.error.message, /could not confirm the current reservation/);

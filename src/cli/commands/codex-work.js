@@ -110,12 +110,17 @@ async function requireCurrentHostStart(raw, binding, env, fetchImpl, measured) {
     // The time limit covers the response body too.
     failure = error?.name === "TimeoutError" ? "timed_out" : status === undefined ? "unreachable" : "invalid_response";
   }
-  const confirmed = result?.allowed === true && result.company === company && result.host === host;
-  const outcome = failure ?? (confirmed ? "confirmed" : "refused");
+  // Only a verified allowed=false is "refused"; an unverified reply is "invalid_response".
+  const verified = result?.company === company && result.host === host;
+  const outcome = failure ?? (status !== undefined && result === undefined ? "http_error"
+    : verified && result.allowed === true ? "confirmed"
+    : verified && result.allowed === false ? "refused" : "invalid_response");
   measured({ outcome, elapsed_ms: Math.round(performance.now() - started), limit_ms: START_CURRENT_LIMIT_MS,
     ...(status === undefined ? {} : { http_status: status }) });
   if (failure) throw stopAt("start_current", failure, "The Work owner could not confirm the current reservation.");
-  if (!confirmed) throw stopAt("start_current", "refused", "The Work owner did not confirm this reservation is current.");
+  if (outcome !== "confirmed") {
+    throw stopAt("start_current", outcome, "The Work owner did not confirm this reservation is current.");
+  }
   return Object.freeze(assignment);
 }
 
