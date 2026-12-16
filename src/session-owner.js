@@ -233,7 +233,7 @@ export function writeSessionOwner({
   if (!owner) return null;
   // A resume can carry the current seat's environment into an older conversation.
   const directCompany = owner.owner_company && (
-    (owner.launch_kind === "pod_seat" && (verifiedCodex || (runtime === "claude" && claudeStartup))) ||
+    (owner.launch_kind === "pod_seat" && (verifiedCodex || verifiedAgy || (runtime === "claude" && claudeStartup))) ||
     (owner.launch_kind === "approvals_cold_read" && runtime === "claude" && claudeStartup && !helperLaunch) ||
     (owner.launch_kind === "subagent" && verifiedCodex && owner.parent_session_id)
   );
@@ -447,7 +447,9 @@ export function codexSessionsDirSignature(codexHome, now = new Date()) {
   return parts.join("|");
 }
 
-function childWritableJsonlDescriptors(pid) {
+// Current Antigravity keeps its new conversation's brain directory open, not
+// its transcript. A directory proves only which conversation the child holds.
+function childWritableJsonlDescriptors(pid, { directories = false } = {}) {
   const descriptors = [];
   if (process.platform === "linux") {
     const procDir = `/proc/${pid}`;
@@ -459,6 +461,11 @@ function childWritableJsonlDescriptors(pid) {
       try {
         const readPath = path.join(fdDir, fd);
         const filePath = fs.readlinkSync(readPath);
+        if (directories && !filePath.endsWith(".jsonl")) {
+          const found = fs.statSync(readPath, { bigint: true });
+          if (found.isDirectory()) descriptors.push({ filePath, device: found.dev, inode: found.ino, directory: true });
+          continue;
+        }
         if (!filePath.endsWith(".jsonl")) continue;
         const info = fs.readFileSync(path.join(procDir, "fdinfo", fd), "utf8");
         const flags = info.match(/^flags:\s+([0-7]+)$/m)?.[1];
@@ -471,7 +478,7 @@ function childWritableJsonlDescriptors(pid) {
       } catch { /* FD closed concurrently. */ }
     }
   } else if (process.platform === "darwin") {
-    const out = execFileSync("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-F0pRfaDins"], {
+    const out = execFileSync("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-F0pRfatDins"], {
       encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"],
     });
     const [processFields, ...files] = out.split("\0\n");
@@ -479,6 +486,11 @@ function childWritableJsonlDescriptors(pid) {
     if (!processInfo.includes(`p${pid}`) || !processInfo.includes(`R${process.pid}`)) return descriptors;
     for (const fields of files) {
       const file = Object.fromEntries(fields.split("\0").filter(Boolean).map(field => [field[0], field.slice(1)]));
+      if (directories && file.t === "DIR" && /^\d+$/.test(file.f) && file.n
+          && /^0x[0-9a-f]+$/i.test(file.D) && /^\d+$/.test(file.i)) {
+        descriptors.push({ filePath: file.n, device: BigInt(file.D), inode: BigInt(file.i), directory: true });
+        continue;
+      }
       if (!/^\d+$/.test(file.f) || !["w", "u"].includes(file.a) || !file.n?.endsWith(".jsonl")) continue;
       if (!/^0x[0-9a-f]+$/i.test(file.D) || !/^\d+$/.test(file.i)) continue;
       descriptors.push({ filePath: file.n, device: BigInt(file.D), inode: BigInt(file.i),
@@ -511,17 +523,19 @@ export function discoverCodexProcessSessions(pid, codexHome) {
 
 // Only a writable descriptor of our direct child proves which launch produced
 // this conversation. Never inspect the text of an Antigravity conversation.
-export function discoverAgyProcessSessions(pid, accountHome, launchedAtMs, descriptors = childWritableJsonlDescriptors) {
+export function discoverAgyProcessSessions(pid, accountHome, launchedAtMs,
+  descriptors = child => childWritableJsonlDescriptors(child, { directories: true })) {
   if (!Number.isInteger(pid) || pid <= 0 || !accountHome || !Number.isSafeInteger(launchedAtMs)) return [];
   const brain = path.join(accountHome, ".gemini", "antigravity-cli", "brain");
   const sessions = new Set();
-  for (const { filePath, inode, device } of descriptors(pid)) {
+  for (const { filePath, inode, device, directory } of descriptors(pid)) {
     const [sid, generated, logs, file, ...extra] = path.relative(brain, filePath).split(path.sep);
-    if (!THREAD_ID_RE.test(sid) || extra.length || generated !== ".system_generated" ||
-        logs !== "logs" || file !== "transcript.jsonl") continue;
+    if (!THREAD_ID_RE.test(sid) || extra.length || (directory ? generated !== undefined
+      : generated !== ".system_generated" || logs !== "logs" || file !== "transcript.jsonl")) continue;
     try {
       const stat = fs.lstatSync(filePath, { bigint: true });
-      if (!stat.isFile() || stat.ino !== inode || stat.dev !== device || fs.realpathSync(filePath) !== filePath) continue;
+      if (!(directory ? stat.isDirectory() : stat.isFile()) || stat.ino !== inode || stat.dev !== device
+          || fs.realpathSync(filePath) !== filePath) continue;
       // A terminal can also open old conversations. Only new conversations
       // created after this launch can acquire their original owner here.
       const created = fs.lstatSync(path.join(brain, sid), { bigint: true }).birthtimeNs;

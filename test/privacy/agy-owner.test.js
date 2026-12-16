@@ -244,3 +244,64 @@ test("fresh synthetic child holding its own file cannot claim a sibling or read-
       await closed;
     }
   });
+
+// ST-21323: current agy holds its new conversation's brain directory open and
+// never its transcript, so the launch wrote no owner for any Work seat.
+function conversation(home, id) {
+  const dir = path.join(home, ".gemini", "antigravity-cli", "brain", id);
+  fs.mkdirSync(dir, { recursive: true });
+  const stat = fs.statSync(dir, { bigint: true });
+  return { filePath: dir, inode: stat.ino, device: stat.dev, directory: true };
+}
+
+test("a fresh conversation directory held by the child binds only that conversation", t => {
+  const { home, root } = fixture(t);
+  const own = conversation(home, first);
+  const check = (descriptors, since = 1) => discoverAgyProcessSessions(17, home, since, () => descriptors);
+  assert.deepEqual(check([own]), [first]);
+  // An older conversation a terminal reopens cannot take its owner.
+  assert.deepEqual(check([own], Date.now() + 1000), []);
+  // The brain folder itself, a nested folder, another account and a changed inode prove nothing.
+  const brain = path.dirname(own.filePath);
+  const nested = path.join(own.filePath, ".system_generated");
+  fs.mkdirSync(nested);
+  assert.deepEqual(check([
+    { ...own, filePath: brain }, { ...own, filePath: nested }, conversation(path.join(root, "other"), second),
+    { ...own, inode: own.inode + 1n }, { ...own, directory: false },
+  ]), []);
+  // Two fresh conversations are both reported, so the launcher binds neither.
+  assert.deepEqual(check([own, conversation(home, third)]).sort(), [first, third]);
+});
+
+test("a live child holding only its conversation directory is discovered",
+  { skip: !["darwin", "linux"].includes(process.platform) }, async t => {
+    const { home } = fixture(t);
+    const held = conversation(home, first);
+    conversation(home, second);
+    const child = spawn(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      globalThis.held = fs.opendirSync(process.argv[1]);
+      process.stdout.write("ready");
+      process.stdin.resume();
+    `, held.filePath], { env: {}, stdio: ["pipe", "pipe", "ignore"] });
+    const closed = once(child, "close");
+    try {
+      await once(child.stdout, "data");
+      assert.deepEqual(discoverAgyProcessSessions(child.pid, home, 1), [first]);
+    } finally {
+      child.stdin.end();
+      await closed;
+    }
+  });
+
+test("a verified Antigravity seat receipt carries the company its launch was started with", t => {
+  const { root, receipt } = fixture(t);
+  const env = { HOME: root, PD_OWNER_POD: "POD-1562", PD_OWNER_SEAT: "pod-1562-job-eng", PD_OWNER_MEMBER: "M-4271",
+    PD_OWNER_COMPANY: "pokerskill", PD_LAUNCH_KIND: "pod_seat" };
+  writeSessionOwner({ homeDir: root, runtime: "agy", sessionId: first, env, bindingEvidence: "agy_transcript_fd" });
+  assert.equal(receipt(first).owner_company, "pokerskill");
+  assert.equal(receipt(first).owner_member, "M-4271");
+  // Without a verified binding there is no company claim.
+  writeSessionOwner({ homeDir: root, runtime: "agy", sessionId: second, env });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(sessionOwnersDir(root, "agy"), second + ".json"))).owner_company, undefined);
+});
