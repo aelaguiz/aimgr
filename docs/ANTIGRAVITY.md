@@ -31,6 +31,13 @@ work folders. Your other home files keep their existing protections.
 | `aim cluster status` | See which machines have each account, its plan and its latest Gemini quota. |
 | `aim agy logout work` | Ask the native CLI to sign the account out on this machine. |
 
+Pass `--subscription-only` to `aim agy status <label>`, `aim agy run <label>`,
+or `aim agy resume <label> <conversation-id>` before any native arguments.
+These commands use only that label's Google sign-in on this machine. They skip
+the shared Gemini key directory, including keys with the same label. Status
+shows the local sign-in and its own quota. Launch and resume require the sign-in
+to be ready.
+
 Before opening your project or sending a continuation, AI Manager checks the account’s optional interaction-sharing setting with Google’s client in an empty workspace. It switches sharing off if needed and checks the saved choice again. If Google cannot confirm the setting, AIM stops before sending your task.
 
 Older sessions created by running AIM from `~` used `~/workspace/antigravity/<label>` as their project. To resume or transfer one, run the command in that existing folder. For an earlier cross-account handoff, use the original project's folder with the destination account label. Files and conversations stay where they were created.

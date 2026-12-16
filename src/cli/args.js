@@ -168,6 +168,7 @@ export function parseArgs(argv) {
     codexResumeFreshDropCompaction: false,
     codexResumeFreshMaxCopyMb: undefined,
     modelOnly: false,
+    agySubscriptionOnly: false,
     noMcp: false,
     afterDoubleDash: [],
   };
@@ -352,6 +353,13 @@ export function parseArgs(argv) {
       if (opts[option]) throw new Error("Pass --member only once.");
       opts[option] = value;
       i += 1;
+      continue;
+    }
+    if (arg === "--subscription-only") {
+      if (positional[0] !== "agy" || !["status", "run", "resume"].includes(positional[1])) {
+        throw new Error("--subscription-only requires `aim agy status`, `run`, or `resume`.");
+      }
+      opts.agySubscriptionOnly = true;
       continue;
     }
     if (arg === "--model-only") {

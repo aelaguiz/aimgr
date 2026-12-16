@@ -40,6 +40,10 @@ async function publishEnrollment(redis, label, connectRedisStoreImpl = connectRe
 export async function handleAgy(context) {
   const { argv, opts, positional, env, stdout, stderr, setExitCode, cwd = process.cwd(), homeDir, nowMs = Date.now() } = context;
   const [, operation, label, ...extra] = positional;
+  const subscriptionOnly = opts.agySubscriptionOnly;
+  if (subscriptionOnly && label === undefined) {
+    throw new Error("--subscription-only requires an explicit Antigravity subscription label.");
+  }
   const autoSelect = operation === "run" && label === undefined;
   const privacy = operation === "privacy";
   const resume = operation === "resume";
@@ -56,7 +60,10 @@ export async function handleAgy(context) {
     const argument = argv[i];
     if ((argument === "--home" || (fresh && argument === "--to")) && argv[i + 1] && !argv[i + 1].startsWith("-")) {
       i += 1;
-    } else if (argument.startsWith("-") && !(argument === "--json" && (operation === "status" || privacy)) && !(argument === "--model-only" && operation === "run")) {
+    } else if (argument.startsWith("-")
+      && !(argument === "--json" && (operation === "status" || privacy))
+      && !(argument === "--model-only" && operation === "run")
+      && !(argument === "--subscription-only" && subscriptionOnly)) {
       throw new Error("Use `--json` with Antigravity status, `--model-only` with `run`, and put native launch arguments after `--`.");
     }
   }
@@ -77,7 +84,7 @@ export async function handleAgy(context) {
     try { return await use(store); }
     finally { await closeRedisStore(store); }
   }
-  const geminiKeys = config.redis.url
+  const geminiKeys = !subscriptionOnly && config.redis.url
     ? await withStore(async store => {
       const keys = (await readApiBudgetMetadata(store)).filter(record => record.provider === GEMINI_API_PROVIDER);
       const balances = await readGeminiConsoleBalances(store, keys);
@@ -95,13 +102,19 @@ export async function handleAgy(context) {
     const key = keyConnection(label);
     if (key) return key;
     const connection = readAgyConnection(homeDir, label);
-    if (connection.kind === "api-key") throw new Error(`Gemini API key ${label} is not available in shared Redis.`);
+    if (connection.kind === "api-key") {
+      throw new Error(subscriptionOnly
+        ? `Antigravity connection ${label} is a Gemini API key. Choose an enrolled subscription.`
+        : `Gemini API key ${label} is not available in shared Redis.`);
+    }
     return connection;
   };
   const usageOptions = { homeDir, config, env, nowMs, runAgyNativeImpl: context.runAgyNativeImpl,
     readLocalAgyStatusImpl: context.readLocalAgyStatusImpl };
   if (operation === "status") {
-    const report = includeAgyKeys(await collectAgyUsageStatus({ ...usageOptions, label }), geminiKeys, homeDir, label);
+    if (subscriptionOnly) readConnection(label);
+    const local = await collectAgyUsageStatus({ ...usageOptions, label });
+    const report = subscriptionOnly ? local : includeAgyKeys(local, geminiKeys, homeDir, label);
     stdout.write(opts.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderLocalAgyStatusLines(report, nowMs).join("\n")}\n`);
     return;
   }
