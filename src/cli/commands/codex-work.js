@@ -219,7 +219,7 @@ function writeWorkReceipt(file, data) {
 
 export async function runCodexWork(context, { prepare = prepareSubscription } = {}) {
   const [, , label, file, model, effort] = context.positional;
-  if (context.positional.length !== 6 || context.opts.afterDoubleDash?.length || context.opts.codexMember ||
+  if (context.positional.length !== 6 || context.opts.codexMember ||
       context.opts.modelOnly || normalizeLabel(label) !== label || !ID.test(model) || !EFFORTS.has(effort) ||
       !path.isAbsolute(file ?? "") || !RECEIPT.test(path.basename(file))) {
     throw new Error("Invalid managed Codex work launch.");
@@ -275,7 +275,9 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
     recordUnsubmitted();
     throw error;
   }
-  const args = [...skills, "-m", model, "-c", `model_reasoning_effort="${effort}"`,
+  // The seat's own Codex options come from Pod Base after `--`. The reserved
+  // model, effort and subscription login below follow them, so they still win.
+  const args = [...skills, ...(context.opts.afterDoubleDash ?? []), "-m", model, "-c", `model_reasoning_effort="${effort}"`,
     "-c", 'service_tier="default"', "-c", 'model_provider="openai"',
     "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
     "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"', ...taskArgs];

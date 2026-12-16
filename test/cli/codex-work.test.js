@@ -90,6 +90,35 @@ test("a registered Work start uses its assignment without overriding native help
   assert.equal(checks, 1);
 });
 
+test("a Work start keeps the seat's own Codex options ahead of its reserved model and login", async t => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-seat-")));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, randomUUID() + ".json");
+  const selected = { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high" };
+  const seat = ["-p", "yolo", "--disable", "hooks", "--add-dir", "/pod-work", "-m", "gpt-other",
+    "-c", 'model_reasoning_effort="low"', "-c", "project_doc_max_bytes=150000"];
+  const store = claimFixture(home);
+  let launched;
+  await runCodexWork({
+    positional: ["codex", "__work-run", selected.label, file, selected.model, selected.effort],
+    opts: { afterDoubleDash: seat }, homeDir: home, setExitCode: assert.fail,
+    env: { PD_FOR: selected.work, PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "lead",
+      PD_OWNER_MEMBER: selected.actor, PD_LAUNCH_KIND: "pod_seat", ...reservationEnv(file, selected) },
+    connectRedisStoreImpl: async () => store,
+    async runCodexInteractiveImpl({ beforeNativeSpawn, onNativeSession, cwd, args }) {
+      launched = args;
+      await beforeNativeSpawn();
+      assert.equal(onNativeSession({ cwd, sessionId: randomUUID() }), true);
+      return { code: 0 };
+    },
+  }, { prepare: async () => ({ label: selected.label, accountId: "fixture-account" }) });
+  const start = launched.indexOf("-p");
+  assert.deepEqual(launched.slice(start, start + seat.length), seat);
+  assert.equal(launched[launched.lastIndexOf("-m") + 1], selected.model);
+  assert(launched.lastIndexOf('model_reasoning_effort="high"') > launched.indexOf('model_reasoning_effort="low"'));
+  assert(launched.lastIndexOf('forced_login_method="chatgpt"') > start);
+});
+
 test("first maker pickup persists exact non-submission after failed account preparation", async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-maker-first-pickup-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
