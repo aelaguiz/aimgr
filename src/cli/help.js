@@ -132,6 +132,7 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "  --confirm                      Required for Redis label repair commands.",
     "  --auth-file <abs-path>            Required for `aim auth write hermes`; must point at Hermes auth.json.",
     "  --model-only                      For `aim claude|codex|agy run`, launch only the model: no MCP servers, plugins, skills, hooks, or instruction files.",
+    "  --subscription-only               For Antigravity status, run or resume, use the exact named Google sign-in on this machine.",
     "  -- <claude args...>               For `aim claude run`, arguments after -- pass unchanged to Claude.",
     "  --manual-callback-stdio           For Claude/Codex local login: emit auth_url JSONL and read the native callback from stdin.",
     "",
