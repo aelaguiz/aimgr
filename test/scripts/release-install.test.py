@@ -217,6 +217,55 @@ class ChooserTests(unittest.TestCase):
         self.assertIn('gave no runtime report', result.stderr)
 
 
+
+class CloneTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.old = root / ('a' * 40)
+        self.build = root / '.building-new'
+        self.wrapper = root / 'aim'
+        self.wrapper.write_text(f'exec "/bin/node" "{self.old}/bin/aimgr.js" "$@"\n')
+        for folder in [self.old, self.build]:
+            folder.mkdir()
+            for name in ('package.json', 'package-lock.json'):
+                (folder / name).write_text('{}')
+        (self.old / '.aimgr-release').write_text(self.old.name + '\n')
+        self.src = self.old / 'node_modules'
+        self.src.mkdir()
+        (self.src / '.package-lock.json').write_text('{}')
+        (self.src / 'package').write_text('original')
+        (self.src / 'alias').symlink_to('package')
+
+    def run_clone(self, node='/bin/node'):
+        return subprocess.run([sys.executable, '-I', str(REPO / 'scripts/clone-dependencies.py'),
+                               self.build, self.wrapper, node], capture_output=True).returncode
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'APFS directory clone')
+    def test_independent_release(self):
+        self.assertEqual(self.run_clone(), 0)
+        dest = self.build / 'node_modules'
+        self.assertFalse((dest / 'package').samefile(self.src / 'package'))
+        (dest / 'alias').write_text('new')
+        self.assertEqual((dest / 'package').read_text(), 'new')
+        self.assertEqual((self.src / 'package').read_text(), 'original')
+
+    def test_changed_or_incomplete_donor_uses_npm(self):
+        self.assertNotEqual(self.run_clone('/other/node'), 0)
+        for file in ['package-lock.json', 'package.json', '.npmrc']:
+            path = self.build / file
+            path.write_text('different')
+            self.assertNotEqual(self.run_clone(), 0)
+            if file == '.npmrc':
+                path.unlink()
+            else:
+                path.write_text('{}')
+        (self.old / '.aimgr-release').unlink()
+        self.assertNotEqual(self.run_clone(), 0)
+        self.assertFalse((self.build / 'node_modules').exists())
+
+
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -359,6 +408,41 @@ done
         self.assertEqual(repaired.returncode, 0, repaired.stderr)
         self.assertEqual(anchor.read_bytes(), before)
         self.assertEqual((self.home / 'events').read_text().splitlines(), ['claude ensure', 'wrappers', 'services'])
+
+    def test_new_commit_uses_clean_install_after_lock_change(self):
+        # Start the prior release, then archive a new commit in this fake home.
+        self.assertEqual(self.run_install().returncode, 0)
+        (self.release / '.aimgr-release').write_text(self.release.name)
+        modules = self.release / 'node_modules'
+        modules.mkdir()
+        (modules / '.package-lock.json').write_text('{}')
+        (modules / 'sample').write_text('prior')
+        for name in ('package.json', 'package-lock.json'):
+            (self.release / name).write_text('{}')
+        source = self.home / 'source'
+        shutil.copytree(self.release, source, ignore=shutil.ignore_patterns('node_modules', '.aimgr-release'))
+        shutil.copy(REPO / 'scripts/clone-dependencies.py', source / 'scripts')
+        executable(self.bin / 'git', '''#!/bin/sh
+case "$3" in
+  rev-parse) cat "$HOME/commit";;
+  archive) tar -cf "${5#--output=}" -C "$HOME/source" .;;
+esac
+''')
+        executable(self.bin / 'npm', '''#!/bin/sh
+test "$1" = ci || exit 1
+mkdir -p node_modules
+echo '{}' > node_modules/.package-lock.json
+printf fresh > node_modules/sample
+''')
+        for commit, lock in [('b'*40, '{}'), ('c'*40, '{"changed":true}')]:
+            (self.home / 'commit').write_text(commit)
+            (source / 'package-lock.json').write_text(lock)
+            result = self.run_install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            installed = self.data / 'releases' / commit / 'node_modules' / 'sample'
+            cloned = sys.platform == 'darwin' and lock == '{}'
+            self.assertEqual(installed.read_text(), 'prior' if cloned else 'fresh')
+            self.assertEqual((modules / 'sample').read_text(), 'prior')
 
     def test_codex_install_failure_never_replaces_wrappers(self):
         self.env['FAIL_PROVIDER'] = 'codex'

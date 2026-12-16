@@ -6,7 +6,7 @@
 # release built from the checkout's commit, so uncommitted edits never go live and pulling main
 # changes nothing until the new release has installed. The steps:
 #
-#   1. Build ~/.local/share/aimgr/releases/<commit> from the commit, with its own `npm ci`.
+#   1. Build ~/.local/share/aimgr/releases/<commit> from the commit, with its own node_modules.
 #   2. Activate the newest approved Claude, Codex, and available Antigravity runtimes in
 #      ~/.local/share/aimgr/runtime-bundles when the active one is older or this release can't use it.
 #      A Mac keeps its running sessions.
@@ -55,7 +55,11 @@ if [[ ! -f $release/.aimgr-release ]]; then
   git -C "$repo" archive --format=tar --output="$archive" "$commit"
   tar -xf "$archive" -C "$building"
   rm -- "$archive"
-  (cd "$building" && npm ci --no-audit --no-fund --loglevel=error >/dev/null) || fail "npm ci failed in the release for $commit"
+  if [[ $(uname -s) == Darwin ]] && /usr/bin/python3 -I "$building/scripts/clone-dependencies.py" "$building" "$bin_dir/aim" "$node_bin"; then
+    say "Cloned unchanged dependencies"
+  else
+    (cd "$building" && npm ci --no-audit --no-fund --loglevel=error >/dev/null) || fail "npm ci failed in the release for $commit"
+  fi
   printf '%s\n' "$commit" >"$building/.aimgr-release"
   [[ -e $release ]] && mv -- "$release" "$data/releases/.incomplete-$commit-$$"
   mv -- "$building" "$release"

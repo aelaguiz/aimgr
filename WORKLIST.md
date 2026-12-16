@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Reuse unchanged release dependencies on macOS](test/scripts/release-install.test.py).** The release installer uses a private copy-on-write clone of the active release’s dependencies when the inputs match. It falls back to a clean npm install when they change or cloning is unavailable.
+
 - **[Count a weekly usage increase once](test/status/pool-pace.test.js).** A drop and recovery before the weekly reset used to inflate both pace readings. Each window now counts only new cumulative usage, with a fresh baseline when the week resets.
 
 - **[Keep the verified Codex login for assigned Pod Base work](test/cli/codex-work.test.js).** A member signed in before separate member directories existed can use the same local login for assigned and interactive work. A signed-out member stays signed out.
