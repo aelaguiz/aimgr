@@ -89,8 +89,12 @@ executable against the approved hash and Google's signature.
 [Why the compiled launcher was removed](https://github.com/aelaguiz/aimgr/issues/101).
 
 On Linux the release installer activates the reviewed bundle, whose root-owned
-launcher loads the AppArmor policy and must carry `agy-privacy-v6` in its
-approval manifest. The CLI uses a separate local
+launcher loads the AppArmor policy and must carry `agy-privacy-v7` in its
+approval manifest. From v7 the launcher's interactive entry takes `--model`,
+`--effort` and `--mode` (letters, digits, `.`, `_` and `-`, each once) beside
+`--conversation`, so `aim agy run <label> -- --model M --effort E` picks the
+model for that session only, as on a Mac, and `aim agy privacy status --json`
+reports `runtime.terminalModelAndEffort: true`. The CLI uses a separate local
 home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows. If a quota refresh succeeds while the plan is unavailable, status keeps the last verified plan for this enrollment and shows its age once it is five minutes old.
 

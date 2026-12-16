@@ -18,17 +18,28 @@ static void restore_terminal_environment(char **input,int tools) {
     environ=input;
 }
 
-/* The interactive entry accepts an optional exact conversation UUID.
+/* The interactive entry accepts, once each and in any order, an exact
+ * conversation UUID and this session's model, effort and mode names.
  * Other operations keep their own stdio. */
 static void terminal_arguments(char **args) {
-    if (!*args) return;
-    if (args[1] || strncmp(*args, "--conversation=", 15)) fail("terminal arguments");
-    const char *id = *args + 15;
-    if (strlen(id) != 36) fail("conversation ID");
-    for (int i = 0; i < 36; i++) {
-        if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (id[i] != '-') fail("conversation ID");
-        } else if (!strchr("0123456789abcdef", id[i])) fail("conversation ID");
+    const char *flags[] = {"--conversation=", "--model=", "--effort=", "--mode="};
+    int seen[4] = {0};
+    for (; *args; args++) {
+        size_t flag = 0;
+        while (flag < 4 && strncmp(*args, flags[flag], strlen(flags[flag]))) flag++;
+        if (flag == 4 || seen[flag]++) fail("terminal arguments");
+        const char *value = *args + strlen(flags[flag]);
+        if (flag) {
+            if (!*value || value[strspn(value, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-")])
+                fail("terminal arguments");
+            continue;
+        }
+        if (strlen(value) != 36) fail("conversation ID");
+        for (int i = 0; i < 36; i++) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (value[i] != '-') fail("conversation ID");
+            } else if (!strchr("0123456789abcdef", value[i])) fail("conversation ID");
+        }
     }
 }
 

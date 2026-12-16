@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { createArtifactAdmission } from "./artifact-admission.js";
 
 const runtimeRootDefault = "/opt/aimgr-agy-runtime";
-const privacyAbi = "agy-privacy-v6";
+const privacyAbi = "agy-privacy-v7";
 const requiredEntries = [
   { field: "entrypoint", file: "agy", role: "vendor", executable: true, error: "the fixed Antigravity executable is missing" },
   { field: "launcher", file: "launcher", role: "launcher", executable: true, error: "the fixed Antigravity launcher is missing" },
@@ -124,17 +124,20 @@ function inspectAgyMacBundle() {
     runtime: { version: artifact.version, bundle: artifact.bundle } };
 }
 
-export function inspectAgyRuntime() {
-  if (!supportsAgyPlatform()) return { supported: false, runtime: null };
+export function inspectAgyRuntime({ platform = process.platform, arch = process.arch, admitArtifact = admitAgyArtifact } = {}) {
+  if (!supportsAgyPlatform(platform, arch)) return { supported: false, runtime: null };
   try {
-    if (process.platform === "darwin") return inspectAgyMacBundle();
-    const artifact = admitAgyArtifact();
+    if (platform === "darwin") return inspectAgyMacBundle();
+    const artifact = admitArtifact({ platform, arch });
     if (artifact.approvalKind !== "normal-use") {
       return { supported: true, privacyAbi, runtime: null, refusal: "The selected Antigravity runtime is approved for offsite tests only." };
     }
-    return { supported: true, privacyAbi, runtime: { artifactSet: artifact.artifactSet, version: artifact.version } };
+    // From agy-privacy-v7 the Linux launcher passes a terminal session its own
+    // --model, --effort and --mode, so callers need not set the account's saved model.
+    return { supported: true, privacyAbi, resumeFreshModelAndEffort: true,
+      runtime: { artifactSet: artifact.artifactSet, version: artifact.version, privacyAbi, terminalModelAndEffort: true } };
   } catch (error) {
     if (!(error instanceof AgyAdmissionError)) throw error;
-    return { supported: true, ...(process.platform === "darwin" ? { runsFromBundleStore: true } : { privacyAbi }), runtime: null, refusal: error.message.split("\n", 1)[0] };
+    return { supported: true, ...(platform === "darwin" ? { runsFromBundleStore: true } : { privacyAbi }), runtime: null, refusal: error.message.split("\n", 1)[0] };
   }
 }
