@@ -210,9 +210,23 @@ Zero requires observed idle time. A short or stale span is divided by the
 full requested window. Meters older than 15 minutes are stale. Across a
 reset, the calculation sums changes observed on either side. It leaves
 the gap between periods unmeasured. A change of plan starts a new series.
-Only a first sample carrying `verifiedOpening: true` from a confirmed
-subscription start with an observed opening balance establishes that a
-member joined during the interval. First sight alone leaves a short history.
+A member who joined during the window counts from the verified opening
+balance. The rate still divides by the full requested interval. A first
+sighting or a login enrollment date alone leaves a short history.
+
+The usual scheduled capture needs no manual input. If separate provider
+evidence confirms a subscription start and a weekly meter at that instant,
+`aim cluster record-opening FILE` accepts one JSON object with `pool`
+(`claude`, `codex` or `agy`), `label`, `plan`, `verifiedStartedAtMs`,
+`observedAtMs`, `weekUsedPercent` and `weekResetAt`. Use Unix milliseconds
+for all three times. Supply the actual starting percent used, even if it
+was nonzero. The start and observation times must match and fall within
+the retained 25 hours. The command checks the enrolled account, plan and
+reset against its earliest scheduled sample. It can add an earlier reading
+or mark an identical one. A conflicting reading or a later claimed start
+is rejected. Claude and Codex use fleet history. For Antigravity, run the
+import on the enrolled Mac that holds the history. No import updates
+current balances, fills a reset gap or changes launch eligibility.
 
 `historyStatus` is `ok`, `partial` or `unavailable`. Each `paceQuality`
 window separately counts `historyFailedAccounts`, `missingBaselineAccounts`,

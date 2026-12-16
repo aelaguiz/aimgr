@@ -15,6 +15,7 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "  aim status [--json] [--compact] [--accounts] [--all-accounts] [--assignments]  # this machine's logins and usage readings, paid Claude extra usage, and shared API key spend, budgets and provider console readings",
     "  aim cluster status [--json [--refresh-codex HOST/ACCOUNT]]  # every machine's logins, shared usage, paid usage and API budgets. Reads history without saving samples",
     "  aim cluster status --json --record-pace [--refresh-codex HOST/ACCOUNT]  # scheduled capture only. Save fleet history once per account and Antigravity history on enrolled machines",
+    "  aim cluster record-opening FILE  # import one verified subscription opening into existing fleet history (Antigravity on this enrollment)",
     "  aim status --cluster [--json]  # alias for aim cluster status",
     "  aim note set <label> <text> [--provider <provider>] | aim note show|clear <label> [--provider <provider>]",
     "  aim redis configure --url <redis-url> [--key-prefix <prefix>] [--primary-host <host>] [--transport tls]",

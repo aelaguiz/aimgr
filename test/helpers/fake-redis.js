@@ -79,6 +79,11 @@ export class FakeRedisClient {
   async eval(script, { keys = [], arguments: args = [] } = {}) {
     const [key, targetKey] = keys;
     this.expireIfNeeded(key);
+    if (script.includes("AIMGR_WEEKLY_OPENING_V1")) {
+      if (this.values.get(key) !== args[0]) return 0;
+      this.values.set(key, args[1]);
+      return 1;
+    }
     if (script.includes("AIMGR_WEEKLY_USAGE_V2")) {
       const current = JSON.parse(args[0]);
       const now = Number(args[1]);
@@ -284,6 +289,7 @@ export class FakeRedisClient {
         }
         const policy = item.policy ?? {};
         result.push({ label: item.label, accountId: item.identity?.accountId,
+          memberBinding: this.values.get(targetKey)?.[item.label],
           policy: { egress: policy.egress, expect: policy.expect, browser: policy.browser, pool: policy.pool } });
       }
       return JSON.stringify(result);

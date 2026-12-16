@@ -94,12 +94,13 @@ export function readAgyUsageCache(accountHome) {
     const { observedAtMs, plan, tier, planObservedAtMs, buckets } = value;
     const observation = parseAgyObservation({ observedAtMs, plan, tier, planObservedAtMs, buckets });
     const weeklySamples = parseWeeklySamples(value.weeklySamples, observation);
+    const openingAtMs = value.verifiedOpeningAtMs === weeklySamples[0]?.[0] ? value.verifiedOpeningAtMs : undefined;
     for (const [field, window] of Object.entries(AGY_PACE_FIELDS)) {
-      const pace = measuredWeeklyPace(weeklySamples, observation, window);
+      const pace = measuredWeeklyPace(weeklySamples, observation, window, openingAtMs);
       if (pace) observation[field] = pace;
     }
     return {
-      observation, weeklySamples,
+      observation, weeklySamples, ...(openingAtMs ? { verifiedOpeningAtMs: openingAtMs } : {}),
       ...(value.weeklySamples !== undefined && !weeklySamples.length ? { historyFailed: true } : {}),
       lastAttemptAtMs: isTimestamp(value?.lastAttemptAtMs) ? value.lastAttemptAtMs : observation?.observedAtMs,
     };
@@ -123,7 +124,15 @@ export function writeAgyUsageCache(accountHome, observation, lastAttemptAtMs = o
   if (safe && previous?.observation?.observedAtMs > safe.observedAtMs) return;
   if (safe?.plan === "Ultra" && !safe.tier && previous?.observation?.tier) safe.tier = previous.observation.tier;
   const weeklySamples = safe ? weeklyHistory(previous, safe, recordPace) : [];
-  const record = { ...safe, lastAttemptAtMs, ...(weeklySamples.length ? { weeklySamples } : {}) };
+  saveAgyUsageCache(accountHome, { observation: safe, lastAttemptAtMs, weeklySamples,
+    verifiedOpeningAtMs: previous?.verifiedOpeningAtMs });
+}
+
+// Also used under the enrollment lock to restore a verified opening. Keep
+// three-column samples readable by older clients and age out the flag with it.
+export function saveAgyUsageCache(accountHome, { observation, lastAttemptAtMs, weeklySamples, verifiedOpeningAtMs }) {
+  const record = { ...observation, lastAttemptAtMs, ...(weeklySamples.length ? { weeklySamples } : {}) };
+  if (verifiedOpeningAtMs && weeklySamples[0]?.[0] === verifiedOpeningAtMs) record.verifiedOpeningAtMs = verifiedOpeningAtMs;
   for (const field of Object.keys(AGY_PACE_FIELDS)) delete record[field]; // Derived from private samples on read.
   const destination = cachePath(accountHome);
   const directory = fs.mkdtempSync(path.join(path.dirname(destination), ".status-"));

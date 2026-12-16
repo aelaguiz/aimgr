@@ -78,6 +78,14 @@ async function clusterPoolPace(context, pools, nowMs) {
 
 export async function handleCluster(context) {
   const { positional, opts, homeDir, stdout, setExitCode } = context;
+  if (positional[1] === "record-opening") {
+    if (positional.length !== 3 || opts.json || opts.compact || opts.accounts || opts.allAccounts
+        || opts.assignments || opts.afterDoubleDash.length) throw new Error("Usage: aim cluster record-opening FILE");
+    const { recordOpening } = await import("../../status/pool-opening.js");
+    await recordOpening(context, JSON.parse(await readFile(positional[2], "utf8")));
+    stdout.write("Verified subscription opening recorded in the existing weekly history.\n");
+    return;
+  }
   if (positional.length !== 2 || positional[1] !== "status" || opts.compact
       || opts.accounts || opts.allAccounts || opts.assignments || opts.afterDoubleDash.length) {
     throw new Error("Usage: aim cluster status [--json]");

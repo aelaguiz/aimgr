@@ -1,7 +1,7 @@
 export const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 export const SAMPLE_SPACING_MS = 10 * 60_000;
-const HISTORY_MS = DAY_MS + HOUR_MS;
+export const HISTORY_MS = DAY_MS + HOUR_MS;
 // The collectors retry after five minutes. Mark three missed intervals as
 // stale, but retain observed usage and never treat the unobserved tail as idle.
 export const PACE_MAX_AGE_MS = 15 * 60_000;
@@ -174,7 +174,7 @@ export function summarizePoolPaces(pool, rows, measurements, nowMs) {
       // A five-point rise observed over only 90 minutes of a four-hour
       // window contributes 0.3 weeks/day, rather than extrapolating to 0.8.
       // Keep the actual span when reads cover the window with normal polling lag.
-      const rateHours = short || stale ? windowMs / HOUR_MS : point.hours;
+      const rateHours = short || stale || point.joined ? windowMs / HOUR_MS : point.hours;
       used += accountUsed;
       perDay += accountUsed * 24 / rateHours;
       hours = Math.max(hours, point.hours);
@@ -248,6 +248,14 @@ export function nativePlanPaces(rows, measurements, nowMs) {
   });
 }
 
+// Workspace-only histories may alternate between different members.
+// Old Team samples measured its first (5-hour) window, not the week.
+export function weeklyUsageKey(store, name, label, plan, memberBound) {
+  const pool = name === "codex" && memberBound ? "codex-member-week"
+    : name === "codex" && plan === "team" ? "codex-team-week" : name;
+  return store.keys.poolUsage({ pool, label });
+}
+
 export async function readStatusPoolPace(store, pools, nowMs, { recordPace = false } = {}) {
   await Promise.all(Object.entries(pools).map(async ([name, pool]) => {
     const rows = pool.accountRows.filter((row) => row.countsTowardPool !== false);
@@ -261,10 +269,7 @@ export async function readStatusPoolPace(store, pools, nowMs, { recordPace = fal
       const sample = valid ? { observedAtMs, weekUsedPercent, weekResetAt, ...(planName ? { plan: planName } : {}) } : null;
       try {
         const result = await store.client.eval(RECORD_WEEKLY_USAGE, {
-          // Workspace-only histories may alternate between different members.
-          // Old Team samples measured its first (5-hour) window, not the week.
-          keys: [store.keys.poolUsage({ pool: name === "codex" && memberBound ? "codex-member-week"
-            : name === "codex" && plan === "team" ? "codex-team-week" : name, label })],
+          keys: [weeklyUsageKey(store, name, label, plan, memberBound)],
           arguments: [JSON.stringify(sample), String(nowMs), planName, recordPace ? "record" : "read"],
         });
         return Object.fromEntries(Object.keys(PACE_WINDOWS).flatMap((field, index) => {

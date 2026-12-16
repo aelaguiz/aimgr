@@ -52,7 +52,7 @@ export function summarizeAgyPool(accountRows, nowMs) {
       usedFraction: pace.fractionPerDay * pace.hours / 24,
       hours: pace.hours, observedAtMs: pace.observedAtMs,
       complete: pace.complete === true && row.weekResetAt > nowMs,
-      resetGap: pace.resetGap === true,
+      resetGap: pace.resetGap === true, joined: pace.joined === true,
       outsideWindow: pace.observedAtMs <= nowMs - PACE_WINDOWS[field].windowMs,
     }]];
   })));

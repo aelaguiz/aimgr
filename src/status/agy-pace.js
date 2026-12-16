@@ -1,8 +1,7 @@
-import { HOUR_MS, PACE_WINDOWS, SAMPLE_SPACING_MS } from "./pool-pace.js";
+import { HISTORY_MS, HOUR_MS, PACE_WINDOWS, SAMPLE_SPACING_MS } from "./pool-pace.js";
 
 // Samples stay with their enrollment. Only the three rates leave the host.
-const HISTORY_MS = 25 * HOUR_MS;
-const MAX_SAMPLES = HISTORY_MS / SAMPLE_SPACING_MS + 2;
+export const MAX_SAMPLES = HISTORY_MS / SAMPLE_SPACING_MS + 2;
 export const AGY_PACE_FIELDS = {
   weeklyPace: PACE_WINDOWS.pace,
   weeklyPace4h: PACE_WINDOWS.pace4h,
@@ -23,6 +22,7 @@ export function parseWeeklyPace(pace, observedAtMs, { windowMs }) {
       || (!legacy && typeof pace.complete !== "boolean")) return null;
   const { fractionPerDay, hours } = pace;
   return { fractionPerDay, hours, observedAtMs: pace.observedAtMs, ...(legacy ? {} : { complete: pace.complete }),
+    ...(pace.joined === true ? { joined: true } : {}),
     ...(pace.resetGap === true ? { resetGap: true, complete: false } : {}) };
 }
 
@@ -65,11 +65,12 @@ export function parseWeeklySamples(samples, observation) {
   return result;
 }
 
-export function measuredWeeklyPace(samples, observation, { windowMs }) {
+export function measuredWeeklyPace(samples, observation, { windowMs }, openingAtMs) {
   if (!samples.length || !validWeeklyMeter(observation)) return null;
   const { observedAtMs } = observation;
   const week = weeklyWindow(observation);
   const from = observedAtMs - windowMs;
+  const joined = openingAtMs === samples[0][0] && openingAtMs >= from;
   const points = [...samples.filter(([at]) => at < observedAtMs), [observedAtMs, week.remainingFraction, week.resetAtMs]];
   let start, segmentLeft;
   let used = 0;
@@ -96,7 +97,8 @@ export function measuredWeeklyPace(samples, observation, { windowMs }) {
   const hours = (observedAtMs - start) / HOUR_MS;
   return {
     fractionPerDay: used * 24 / hours, hours, observedAtMs,
-    complete: !resetGap && !partial && start - from <= SAMPLE_SPACING_MS,
+    complete: !resetGap && !partial && (joined || start - from <= SAMPLE_SPACING_MS),
+    ...(joined ? { joined: true } : {}),
     ...(resetGap ? { resetGap: true } : {}),
   };
 }
