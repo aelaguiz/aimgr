@@ -261,37 +261,52 @@ test("managed launch pins OAuth, Work and exact fresh PID-bound native session",
   const connectRedisStoreImpl = async () => store;
   const store = claimFixture(root);
   let nativeCalls = 0;
-  await runCodexWork({ positional, opts, env, homeDir: root, setExitCode: assert.fail, connectRedisStoreImpl,
-    runCodexInteractiveImpl: async options => {
-      assert.equal(options.env.PD_FOR, "ST-19");
-      for (const key of ["CODEX_THREAD_ID", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME", "PD_PARENT_SESSION_ID"]) {
-        assert.equal(options.env[key], undefined);
-      }
-      assert.ok(options.args.includes('forced_login_method="chatgpt"'));
-      assert.ok(options.args.includes('service_tier="default"'));
-      assert.ok(options.args.includes(model));
-      return runCodexInteractive({ ...options, ownerFlushIntervalMs: 1,
-        prepareInvocation: async () => ({ command: "never-executed", args: [], entries: [],
-          cwd: options.cwd, closeEnvironment() {}, close() {} }),
-        spawnImpl() {
-          nativeCalls++;
-          const child = new EventEmitter();
-          child.pid = 728;
-          setTimeout(() => fs.appendFileSync(nativeRollout, "usage\n"), 25);
-          setTimeout(() => child.emit("close", 0), 45);
-          return child;
-        },
-        discoverProcessSessions(pid) {
-          assert.equal(pid, 728);
-          createdAtMs ??= Date.now();
-          const stat = fs.statSync(nativeRollout);
-          return { sessions: [{ sessionId: nativeId, parentThreadId: null, createdAtMs,
-            rolloutStem: "rollout-2026-12-13T00-00-00-" + nativeId, cwd: options.cwd,
-            nativeFile: { path: nativeRollout, fileId: `${stat.dev}:${stat.ino}`, bytes: stat.size } }] };
-        },
-      });
-    },
-  }, { prepare: async (context, label) => ({ label, accountId: "opaque-account" }) });
+  let appended = false;
+  let closeAfterGrowth;
+  let closeFallback;
+  const initialRolloutSize = fs.statSync(nativeRollout).size;
+  try {
+    await runCodexWork({ positional, opts, env, homeDir: root, setExitCode: assert.fail, connectRedisStoreImpl,
+      runCodexInteractiveImpl: async options => {
+        assert.equal(options.env.PD_FOR, "ST-19");
+        for (const key of ["CODEX_THREAD_ID", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME", "PD_PARENT_SESSION_ID"]) {
+          assert.equal(options.env[key], undefined);
+        }
+        assert.ok(options.args.includes('forced_login_method="chatgpt"'));
+        assert.ok(options.args.includes('service_tier="default"'));
+        assert.ok(options.args.includes(model));
+        return runCodexInteractive({ ...options, ownerFlushIntervalMs: 1,
+          prepareInvocation: async () => ({ command: "never-executed", args: [], entries: [],
+            cwd: options.cwd, closeEnvironment() {}, close() {} }),
+          spawnImpl() {
+            nativeCalls++;
+            const child = new EventEmitter();
+            child.pid = 728;
+            closeFallback = setTimeout(() => child.emit("error", new Error("Timed out waiting for rollout growth")), 2_000);
+            closeAfterGrowth = () => {
+              closeAfterGrowth = null;
+              queueMicrotask(() => child.emit("close", 0));
+            };
+            return child;
+          },
+          discoverProcessSessions(pid) {
+            assert.equal(pid, 728);
+            createdAtMs ??= Date.now();
+            const stat = fs.statSync(nativeRollout);
+            if (!appended) {
+              appended = true;
+              queueMicrotask(() => fs.appendFileSync(nativeRollout, "usage\n"));
+            } else if (stat.size > initialRolloutSize) {
+              closeAfterGrowth?.();
+            }
+            return { sessions: [{ sessionId: nativeId, parentThreadId: null, createdAtMs,
+              rolloutStem: "rollout-2026-12-13T00-00-00-" + nativeId, cwd: options.cwd,
+              nativeFile: { path: nativeRollout, fileId: `${stat.dev}:${stat.ino}`, bytes: stat.size } }] };
+          },
+        });
+      },
+    }, { prepare: async (context, label) => ({ label, accountId: "opaque-account" }) });
+  } finally { clearTimeout(closeFallback); }
   assert.equal(nativeCalls, 1);
   const scope = path.join(root, ".aimgr", "session-scopes", "codex", nativeId + ".jsonl");
   assert.equal(fs.statSync(scope).mode & 0o077, 0);
