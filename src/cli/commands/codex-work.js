@@ -137,6 +137,7 @@ export function workTaskArguments(taskFile, receiptFile, { work, actor, cwd, rev
   let task;
   let document_budget;
   let mcp_config_sha256;
+  let codex_options = [];
   try {
     const file = fs.fstatSync(fd);
     if (!file.isFile() || file.uid !== process.getuid() || (file.mode & 0o077) !== 0 || file.size > 1_900_000) {
@@ -146,7 +147,7 @@ export function workTaskArguments(taskFile, receiptFile, { work, actor, cwd, rev
     if (createHash("sha256").update(body).digest("hex") !== expectedHash) {
       throw new Error("The Work task does not match its reserved contents.");
     }
-    ({ task, document_budget, mcp_config_sha256 } = JSON.parse(body));
+    ({ task, document_budget, mcp_config_sha256, codex_options = [] } = JSON.parse(body));
   } finally {
     fs.closeSync(fd);
   }
@@ -164,11 +165,18 @@ export function workTaskArguments(taskFile, receiptFile, { work, actor, cwd, rev
   if (requireMcp !== (mcp_config_sha256 !== undefined)) {
     throw new Error("Work task tool settings do not match the reservation format.");
   }
+  // The seat's ordinary profile, disabled features and directories. Model,
+  // effort, login, tools and the prompt stay with this launcher.
+  if (!Array.isArray(codex_options) || codex_options.length % 2 || codex_options.some((value, i) =>
+    typeof value !== "string" || !value || value.includes("\0") ||
+    (i % 2 ? value.startsWith("-") : !["-p", "--disable", "--add-dir"].includes(value)))) {
+    throw new Error("Invalid Work seat options.");
+  }
   const brief = assignment.terms?.brief;
   const prompt = typeof brief === "string" && brief.trim() && !brief.includes("\0") ? brief : task.request.words;
   if (prompt.includes("\0")) throw new Error("The Work request contains a NUL character.");
   // Reserved seats run unattended. This startup plugin expects an interactive operator.
-  return [...roleMcpArguments(cwd, mcp_config_sha256), "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false",
+  return [...codex_options, ...roleMcpArguments(cwd, mcp_config_sha256), "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false",
     "-c", `project_doc_max_bytes=${document_budget}`, "--", prompt];
 }
 
@@ -219,7 +227,7 @@ function writeWorkReceipt(file, data) {
 
 export async function runCodexWork(context, { prepare = prepareSubscription } = {}) {
   const [, , label, file, model, effort] = context.positional;
-  if (context.positional.length !== 6 || context.opts.codexMember ||
+  if (context.positional.length !== 6 || context.opts.afterDoubleDash?.length || context.opts.codexMember ||
       context.opts.modelOnly || normalizeLabel(label) !== label || !ID.test(model) || !EFFORTS.has(effort) ||
       !path.isAbsolute(file ?? "") || !RECEIPT.test(path.basename(file))) {
     throw new Error("Invalid managed Codex work launch.");
@@ -275,9 +283,7 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
     recordUnsubmitted();
     throw error;
   }
-  // The seat's own Codex options come from Pod Base after `--`. The reserved
-  // model, effort and subscription login below follow them, so they still win.
-  const args = [...skills, ...(context.opts.afterDoubleDash ?? []), "-m", model, "-c", `model_reasoning_effort="${effort}"`,
+  const args = [...skills, "-m", model, "-c", `model_reasoning_effort="${effort}"`,
     "-c", 'service_tier="default"', "-c", 'model_provider="openai"',
     "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
     "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"', ...taskArgs];

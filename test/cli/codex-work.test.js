@@ -11,7 +11,7 @@ import { OPENAI_API_PROVIDER } from "../../src/core/constants.js";
 import { ensureCodexAccountMetadata } from "../../src/coordination/codex-metadata.js";
 import { claimWorkLaunch, releaseUnsubmittedWorkLaunch } from "../../src/coordination/work-launch.js";
 import { buildRedisKeys, createApiCredential } from "../../src/coordination/redis-store.js";
-import { requireSubscriptionAllowance, runCodexWork, workSubscription } from "../../src/cli/commands/codex-work.js";
+import { requireSubscriptionAllowance, runCodexWork, workSubscription, workTaskArguments } from "../../src/cli/commands/codex-work.js";
 import { codexMemberDigest } from "../../src/credentials/jwt.js";
 import { logoutLocalCodexCredential, saveLocalCodexLogin } from "../../src/credentials/codex-local.js";
 import { codexAccountPaths } from "../../src/privacy/codex-account-state.js";
@@ -90,33 +90,30 @@ test("a registered Work start uses its assignment without overriding native help
   assert.equal(checks, 1);
 });
 
-test("a Work start keeps the seat's own Codex options ahead of its reserved model and login", async t => {
+test("a Work task carries the seat's own Codex options once, inside its verified contents", t => {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-seat-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const file = path.join(home, randomUUID() + ".json");
-  const selected = { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3", effort: "high" };
-  const seat = ["-p", "yolo", "--disable", "hooks", "--add-dir", "/pod-work", "-m", "gpt-other",
-    "-c", 'model_reasoning_effort="low"', "-c", "project_doc_max_bytes=150000"];
-  const store = claimFixture(home);
-  let launched;
-  await runCodexWork({
-    positional: ["codex", "__work-run", selected.label, file, selected.model, selected.effort],
-    opts: { afterDoubleDash: seat }, homeDir: home, setExitCode: assert.fail,
-    env: { PD_FOR: selected.work, PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "lead",
-      PD_OWNER_MEMBER: selected.actor, PD_LAUNCH_KIND: "pod_seat", ...reservationEnv(file, selected) },
-    connectRedisStoreImpl: async () => store,
-    async runCodexInteractiveImpl({ beforeNativeSpawn, onNativeSession, cwd, args }) {
-      launched = args;
-      await beforeNativeSpawn();
-      assert.equal(onNativeSession({ cwd, sessionId: randomUUID() }), true);
-      return { code: 0 };
-    },
-  }, { prepare: async () => ({ label: selected.label, accountId: "fixture-account" }) });
-  const start = launched.indexOf("-p");
-  assert.deepEqual(launched.slice(start, start + seat.length), seat);
-  assert.equal(launched[launched.lastIndexOf("-m") + 1], selected.model);
-  assert(launched.lastIndexOf('model_reasoning_effort="high"') > launched.indexOf('model_reasoning_effort="low"'));
-  assert(launched.lastIndexOf('forced_login_method="chatgpt"') > start);
+  const receipt = path.join(home, randomUUID() + ".json");
+  const taskFile = receipt.replace(/\.json$/, ".task.json");
+  const read = codex_options => {
+    fs.rmSync(taskFile, { force: true });
+    const body = JSON.stringify({ task: { assignment: { work: "W-19", seat: "M-9", step: "PL-19:1:1", revision: 2 },
+      request: { words: "Check the first two clips" } }, document_budget: 150_000,
+      ...(codex_options ? { codex_options } : {}) });
+    fs.writeFileSync(taskFile, body, { mode: 0o600 });
+    return workTaskArguments(taskFile, receipt, { work: "W-19", actor: "M-9", cwd: home, revision: 2 },
+      createHash("sha256").update(body).digest("hex"));
+  };
+  const seat = ["-p", "yolo", "--disable", "hooks", "--add-dir", "/pod-work"];
+  const args = read(seat);
+  assert.deepEqual(args.slice(0, seat.length), seat);
+  assert.deepEqual(args.slice(-2), ["--", "Check the first two clips"]);
+  assert.equal(args.filter(arg => arg.startsWith("project_doc_max_bytes=")).length, 1);
+  assert(!args.includes("-m"));
+  assert.deepEqual(read(undefined).slice(0, 2), ["-c", "plugins.i-have-adhd@i-have-adhd.enabled=false"]);
+  for (const bad of [["-m", "gpt-other"], ["-c", "model_provider=\"x\""], ["-p", "--", "x"], ["-p"], ["--add-dir", "-c"], "yolo"]) {
+    assert.throws(() => read(bad), /Invalid Work seat options/);
+  }
 });
 
 test("first maker pickup persists exact non-submission after failed account preparation", async t => {
