@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { agyGrantOwner, assertAgyRouteMatches, listAgyConnections, readAgyConnection, validateAgyLabel, withAgyHandoffLock } from "../../credentials/agy-local.js";
 import { agyProfileRef } from "../../network/agy-native-route.js";
+import { parseAgyLaunchArguments } from "../../privacy/agy-native-invocation.js";
 
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -50,8 +51,11 @@ function writeReceipt(file, value) {
 
 // Both accounts keep running their other sessions. Only the move of this one
 // conversation is serialized, so a retry reuses the first move's receipt.
-export async function resumeFreshAgy({ label, sessionId, destination, runNative, invocation, isInteractive, readConnection, listConnections }) {
+export async function resumeFreshAgy({ label, sessionId, destination, args = [], runNative, invocation, isInteractive, readConnection, listConnections }) {
   if (!isInteractive) throw new Error("Antigravity resume-fresh requires an interactive terminal.");
+  // The new conversation's terminal takes this session's own model and level.
+  // Refuse anything else before the history leaves its account.
+  parseAgyLaunchArguments(args, "resume", { interactive: true });
   if (!uuid.test(sessionId)) throw new Error("Antigravity resume-fresh needs a native conversation UUID.");
   if (destination) validateAgyLabel(destination);
   if (destination === label) throw new Error("Choose a different Google account for Antigravity resume-fresh.");
@@ -114,5 +118,5 @@ export async function resumeFreshAgy({ label, sessionId, destination, runNative,
   const target = readConnection(handoff.label);
   if (owner(target, config) !== handoff.owner) throw new Error("The destination label has been enrolled to a different Google account.");
   stderr.write(`Continuing on Antigravity account ${target.label} in new conversation ${handoff.id}.\n`);
-  return native(target, { operation: "resume", sessionId: handoff.id });
+  return native(target, { operation: "resume", sessionId: handoff.id, args });
 }

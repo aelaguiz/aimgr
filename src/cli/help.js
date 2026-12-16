@@ -44,7 +44,7 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "  aim agy run [label]  # start on an available sign-in or Gemini key, or choose one by label",
     "  aim agy run [label] -- --print <prompt> [<agy flags...>]  # run Antigravity headlessly",
     "  aim agy resume <label> <conversation-id> [-- --print <prompt>]  # continue in the same account and workspace",
-    "  aim agy resume-fresh <source-label> <conversation-id> [--to <destination-label>]  # carry working history into a new Google conversation",
+    "  aim agy resume-fresh <source-label> <conversation-id> [--to <destination-label>] [-- --model <model> --effort <level>]  # carry working history into a new Google conversation",
     "  aim agy logout <label>  # sign out the named local connection",
     "  aim codex login <label> [--manual-callback-stdio] # authorize Codex on this machine with a manual callback",
     "  aim codex logout <label> # remove this machine's Codex login",

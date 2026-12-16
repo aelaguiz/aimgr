@@ -26,7 +26,7 @@ function hasPrintArgument(args) {
   return (args || []).some(arg => arg === "--print" || arg.startsWith("--print="));
 }
 
-function parseAgyLaunchArguments(args, operation, { interactive = false } = {}) {
+export function parseAgyLaunchArguments(args, operation, { interactive = false } = {}) {
   if (!args?.length) return [];
   const resume = operation === "resume";
   const allowed = interactive ? interactiveFlags : (resume ? resumeFlags : valueFlags);

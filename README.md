@@ -285,7 +285,7 @@ aim agy refresh <label>
 aim agy run [label]
 aim agy run [label] -- --print <prompt>
 aim agy resume <label> <conversation-id> [-- --print <prompt>]
-aim agy resume-fresh <source-label> <conversation-id> [--to <destination-label>]
+aim agy resume-fresh <source-label> <conversation-id> [--to <destination-label>] [-- --model <model> --effort <level>]
 aim agy logout <label>
 aim pi use
 # Explicit provider bindings; omitted providers remain unchanged

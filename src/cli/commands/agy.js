@@ -52,7 +52,7 @@ export async function handleAgy(context) {
   if (privacy && label !== "status") throw new Error("Usage: aim agy privacy status [--json]");
   if (!["login", "status", "refresh", "run", "resume", "resume-fresh", "logout", "privacy"].includes(operation)
       || (label === undefined && operation !== "status" && !autoSelect) || extra.length !== Number(resume || fresh)) {
-    throw new Error("Use `aim agy login <label>`, `aim agy status [<label>] [--json]`, `aim agy refresh <label>`, `aim agy run [label] [-- --print <prompt>]`, `aim agy resume <label> <conversation-id> [-- --print <prompt>]`, `aim agy resume-fresh <label> <conversation-id> [--to <label>]`, or `aim agy logout <label>`.");
+    throw new Error("Use `aim agy login <label>`, `aim agy status [<label>] [--json]`, `aim agy refresh <label>`, `aim agy run [label] [-- --print <prompt>]`, `aim agy resume <label> <conversation-id> [-- --print <prompt>]`, `aim agy resume-fresh <label> <conversation-id> [--to <label>] [-- --model <model> --effort <level>]`, or `aim agy logout <label>`.");
   }
   const [sessionId] = extra;
   if ((resume || fresh) && !conversationId.test(sessionId)) throw new Error("Antigravity resume needs the native conversation UUID.");
@@ -67,8 +67,8 @@ export async function handleAgy(context) {
       throw new Error("Use `--json` with Antigravity status, `--model-only` with `run`, and put native launch arguments after `--`.");
     }
   }
-  if (operation !== "run" && !resume && opts.afterDoubleDash.length) {
-    throw new Error("Put native Antigravity arguments after `--` on `aim agy run` or `aim agy resume`.");
+  if (operation !== "run" && !resume && !fresh && opts.afterDoubleDash.length) {
+    throw new Error("Put native Antigravity arguments after `--` on `aim agy run`, `aim agy resume` or `aim agy resume-fresh`.");
   }
   if (privacy) {
     const report = inspectAgyRuntime();
@@ -133,7 +133,7 @@ export async function handleAgy(context) {
   };
   const invocation = { operation, cwd, homeDir, config, env, stdout, stderr };
   if (fresh) {
-    const result = await resumeFreshAgy({ label, sessionId, destination: opts.agyDestination, runNative, invocation,
+    const result = await resumeFreshAgy({ label, sessionId, destination: opts.agyDestination, args: opts.afterDoubleDash, runNative, invocation,
       readConnection, listConnections: () => [
         ...listAgyConnections(homeDir).filter(connection => connection.kind !== "api-key"),
         ...includeAgyKeys({ connections: [] }, geminiKeys, homeDir).connections.filter(key => key.availability === "ready"),

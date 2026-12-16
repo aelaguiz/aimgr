@@ -119,7 +119,9 @@ function inspectAgyMacBundle() {
     throw new AgyAdmissionError(`the Antigravity executable in bundle ${artifact.bundle} lacks Google's Developer ID signature`);
   }
   // runsFromBundleStore tells the release installer there is nothing to activate.
-  return { supported: true, runsFromBundleStore: true, runtime: { version: artifact.version, bundle: artifact.bundle } };
+  // resumeFreshModelAndEffort: `aim agy resume-fresh ... -- --model <m> --effort <e>` starts the moved conversation on them.
+  return { supported: true, runsFromBundleStore: true, resumeFreshModelAndEffort: true,
+    runtime: { version: artifact.version, bundle: artifact.bundle } };
 }
 
 export function inspectAgyRuntime() {

@@ -656,9 +656,9 @@ for (const fromHome of [false, true]) test(`resume-fresh from ${fromHome ? "home
   }
   const seen = [];
   const options = { label: "a", sessionId: source, invocation: { cwd, homeDir, config: {}, stderr: deps.stderr, env: deps.env }, isInteractive: true,
-    async runNative({ operation, sessionId, label, history, onCreated, cwd: project, accountHome }) {
+    async runNative({ operation, sessionId, label, history, onCreated, cwd: project, accountHome, args }) {
       assert.equal(accountHome, path.join(deps.root, label, "home"));
-      seen.push([operation, label, sessionId]);
+      seen.push([operation, label, sessionId, args]);
       assert.equal(project, cwd);
       if (operation === "export") return { exitCode: 0, history: [{ type: "text", text: "Use teal. Fix the footer next." }] };
       if (operation === "import") {
@@ -674,6 +674,11 @@ for (const fromHome of [false, true]) test(`resume-fresh from ${fromHome ? "home
     },
   };
   await assert.rejects(resumeFreshAgy({ ...options, destination: "alias" }), /same Google account/);
+  // Only the session's own model, level and mode pass, and a refusal comes before the history leaves its account.
+  const before = seen.length;
+  await assert.rejects(resumeFreshAgy({ ...options, args: ["--print", "hello"] }), /Unsupported managed Antigravity argument/);
+  await assert.rejects(resumeFreshAgy({ ...options, args: ["--model"] }), /--model requires a value/);
+  assert.equal(seen.length, before);
   // Running sessions on either account do not block a move. A second move of
   // the same conversation waits for the first one's receipt.
   let seeding, seeded;
@@ -695,6 +700,16 @@ for (const fromHome of [false, true]) test(`resume-fresh from ${fromHome ? "home
   assert.equal(seen.filter(([op]) => op === "import").length, 1);
   assert.equal(seen.filter(([op]) => op === "resume").length, 3);
   assert.equal(fs.existsSync(path.join(homeDir, "workspace", "antigravity")), false);
+  // The moved conversation opens on this session's own model and level. Export and import take none.
+  const choice = ["--model", "gemini-4-neon", "--effort", "xhigh"];
+  seen.length = 0;
+  assert.deepEqual(await resumeFreshAgy({ ...options, destination: "b", args: choice }), { exitCode: 0 });
+  assert.deepEqual(seen.map(([op, , , args]) => [op, args]), [["export", []], ["resume", choice]]);
+  seen.length = 0;
+  await runCli(["agy", "resume-fresh", "a", source, "--to", "b", "--", ...choice], {
+    ...deps, cwd, isInteractive: true, runAgyNativeImpl: options.runNative,
+  });
+  assert.deepEqual(seen.at(-1), ["resume", "b", target, choice]);
   let attempts = 0;
   const interrupted = { ...options, sessionId: "49705f31-a6a0-4eb0-9f2f-a20c504d61bd", destination: "b", async runNative(args) {
     if (args.operation === "import") { attempts++; args.onCreated(target); return { exitCode: 1 }; }
