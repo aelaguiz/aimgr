@@ -2,7 +2,7 @@ import { projectGeminiReading } from "../pool/console-balance.js";
 import { GEMINI_API_PROVIDER } from "../core/constants.js";
 import { agyKeyAccountHome, isAgyLabel, listAgyConnections, readAgyConnection, validateAgyLabel } from "../credentials/agy-local.js";
 import { checkAgyNativeRouteConfiguration } from "../network/agy-native-route.js";
-import { hasAgyRuntime, supportsAgyPlatform } from "../privacy/agy-artifacts.js";
+import { agyBundleStore, hasAgyRuntime, supportsAgyPlatform } from "../privacy/agy-artifacts.js";
 import { parseAgyObservation, readAgyObservation } from "./agy-observation.js";
 
 export const AGY_STATUS_STALE_MS = 5 * 60 * 1000;
@@ -45,12 +45,13 @@ export function readLocalAgyStatus(homeDir, {
   platform = process.platform,
   arch = process.arch,
   runtimeRoot,
+  bundleStore = agyBundleStore({ homeDir }),
   checkRoute = checkAgyNativeRouteConfiguration,
 } = {}) {
   if (label !== undefined) validateAgyLabel(label);
   const supported = supportsAgyPlatform(platform, arch);
   const localRuntime = supported
-    ? { runtime: "supported", runtimeInstalled: hasAgyRuntime({ runtimeRoot }) }
+    ? { runtime: "supported", runtimeInstalled: hasAgyRuntime({ runtimeRoot, platform, store: bundleStore }) }
     : { runtime: "unsupported" };
   let localConnections;
   try {

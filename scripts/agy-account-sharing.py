@@ -60,7 +60,10 @@ def check(command, log, console, plan_screen=False, api_key=False):
     if pid == 0:
         try:
             fcntl.ioctl(0, termios.TIOCSWINSZ, size)
-            os.set_inheritable(3, True)
+            try:
+                os.set_inheritable(3, True)  # The Linux launcher reads its environment here.
+            except OSError:
+                pass
             os.execv(command[0], command)
         finally:
             os._exit(125)

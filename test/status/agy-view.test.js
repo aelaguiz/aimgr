@@ -25,6 +25,12 @@ function fixture(t) {
   for (const name of ["agy", "launcher", "policy.json"]) {
     fs.writeFileSync(path.join(bundle, name), "synthetic installation file");
   }
+  // A Mac runs the bundle where it is; Linux uses the administrator's runtime above.
+  const macBundle = path.join(home, ".local/share/aimgr/runtime-bundles/reviewed");
+  fs.mkdirSync(macBundle, { recursive: true });
+  fs.writeFileSync(path.join(macBundle, "agy"), "synthetic", { mode: 0o755 });
+  fs.writeFileSync(path.join(macBundle, "approval.json"), JSON.stringify({ platform: "darwin", arch: "arm64", version: "1.5.18", entrypoint: "agy",
+    files: { agy: { size: 9, sha256: "0".repeat(64) } }, approval: { kind: "normal-use", approvedAt: "2026-12-01T00:00:00Z" } }));
   const stateRoot = path.join(home, ".aimgr", "agy");
   const grantPath = (label) => path.join(stateRoot, label, "home", ".gemini", "antigravity-cli", "antigravity-oauth-token");
   const enroll = (label, profileRef) => enrollAgyConnection(home, label, (accountHome) => {
@@ -32,11 +38,11 @@ function fixture(t) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(directory, "antigravity-oauth-token"), "private-grant-canary", { mode: 0o600 });
   }, { profileRef });
-  return { home, stateRoot, bundle, runtimeRoot, grantPath, enroll };
+  return { home, stateRoot, bundle, macBundle, runtimeRoot, grantPath, enroll };
 }
 
 test("Antigravity readiness distinguishes grant state, runtime presence, and unsupported platforms", async (t) => {
-  const { home, stateRoot, runtimeRoot, bundle, grantPath, enroll } = fixture(t);
+  const { home, stateRoot, runtimeRoot, bundle, macBundle, grantPath, enroll } = fixture(t);
   for (const label of ["work", "signed-out", "unsafe"]) await enroll(label);
   fs.unlinkSync(grantPath("signed-out"));
   fs.chmodSync(grantPath("unsafe"), 0o644);
@@ -53,14 +59,18 @@ test("Antigravity readiness distinguishes grant state, runtime presence, and uns
   assert.doesNotMatch(JSON.stringify(combined), /private-grant-canary|accountHome|artifactSet/);
   const label = "work";
   fs.writeFileSync(path.join(bundle, "approval.json"), JSON.stringify({ privacyAbi: "agy-privacy-v1" }));
-  const legacy = readLocalAgyStatus(home, { ...mac, runtimeRoot, label });
+  const legacy = readLocalAgyStatus(home, { ...linux, runtimeRoot, label });
   assert.equal(legacy.runtimeInstalled, false);
   assert.deepEqual(legacy.connections, [{ ...work, availability: "runtime-missing" }]);
   fs.writeFileSync(path.join(bundle, "approval.json"), JSON.stringify({ privacyAbi: "agy-privacy-v6" }));
   fs.unlinkSync(path.join(bundle, "launcher"));
-  const missing = readLocalAgyStatus(home, { ...mac, runtimeRoot, label });
+  const missing = readLocalAgyStatus(home, { ...linux, runtimeRoot, label });
   assert.equal(missing.runtimeInstalled, false);
   assert.deepEqual(missing.connections, [{ ...work, availability: "runtime-missing" }]);
+  assert.equal(readLocalAgyStatus(home, { ...mac, label }).runtimeInstalled, true);
+  fs.unlinkSync(path.join(macBundle, "agy"));
+  assert.deepEqual(readLocalAgyStatus(home, { ...mac, label }).connections, [{ ...work, availability: "runtime-missing" }]);
+  fs.writeFileSync(path.join(macBundle, "agy"), "synthetic", { mode: 0o755 });
   const unsupported = readLocalAgyStatus(home, { platform: "darwin", arch: "x64", runtimeRoot, label });
   assert.deepEqual(unsupported, {
     runtime: "unsupported", localState: "available", connections: [{ ...work, availability: "unsupported" }],

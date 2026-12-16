@@ -77,9 +77,20 @@ refreshes Google's spend and eligible credits on a schedule. `aim keys balance
 gemini` reads them, but it opens BrowserOS windows on the M5, so run it only
 when Amir asks.
 
-The supported runtimes are macOS arm64 and Linux x64. The release installer
-activates the matching reviewed bundle from `~/.local/share/aimgr/runtime-bundles/`.
-The native-terminal integration requires `agy-privacy-v6` in its approval manifest. The CLI uses a separate local
+The supported runtimes are macOS arm64 and Linux x64.
+
+On a Mac, AI Manager runs Google's client straight from the newest approved
+bundle in `~/.local/share/aimgr/runtime-bundles/`: a folder holding `agy` and its
+`approval.json`. It starts the client with the system's `sandbox-exec` under a
+Seatbelt policy that ships with AI Manager, so a policy change needs no new
+bundle. A new Google release reaches a Mac when its bundle is copied into that
+folder, with no install step and no sudo. `aim agy privacy status` checks the
+executable against the approved hash and Google's signature.
+[Why the compiled launcher was removed](https://github.com/aelaguiz/aimgr/issues/101).
+
+On Linux the release installer activates the reviewed bundle, whose root-owned
+launcher loads the AppArmor policy and must carry `agy-privacy-v6` in its
+approval manifest. The CLI uses a separate local
 home for each account. The shared account roster holds labels. Google supplies
 the model catalog, entitlement and quota windows. If a quota refresh succeeds while the plan is unavailable, status keeps the last verified plan for this enrollment and shows its age once it is five minutes old.
 

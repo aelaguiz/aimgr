@@ -7,8 +7,9 @@
 # changes nothing until the new release has installed. The steps:
 #
 #   1. Build ~/.local/share/aimgr/releases/<commit> from the commit, with its own node_modules.
-#   2. Activate the newest approved Claude, Codex, and available Antigravity runtimes in
+#   2. Activate the newest approved Claude, Codex, and (on Linux) Antigravity runtimes in
 #      ~/.local/share/aimgr/runtime-bundles when the active one is older or this release can't use it.
+#      A Mac runs Antigravity straight from that folder with no activation.
 #      A Mac keeps its running sessions.
 #      Linux refuses while any Claude session runs, and nothing here stops one.
 #      Provision a missing Claude environment identity even when activation is unnecessary.

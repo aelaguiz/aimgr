@@ -20,6 +20,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 - **[Codex on the Mac panics when started outside its -C folder if a provider auth table has no cwd — #70](https://github.com/aelaguiz/aimgr/issues/70).** The shared settings fix covers today's `refuseless` provider; a durable launcher or AIM fix keeps a later provider from bringing the panic back.
 
+- **[Run Antigravity on Macs without a compiled, root-installed launcher — #101](https://github.com/aelaguiz/aimgr/issues/101).** AI Manager generates the same Seatbelt policy and applies it with `sandbox-exec`; a Mac runs the approved bundle where it is, with no sudo install. Linux keeps its root launcher.
+
 - **[Give Antigravity the same full access as Claude and Codex](https://github.com/aelaguiz/aimgr/issues/66).** Terminal commands and local MCP servers use the caller's environment and access while Google's executable uses its account's privacy policy.
 
 - **[Measure Antigravity weekly usage per account](https://github.com/aelaguiz/aimgr/issues/63).** A private rolling history supplies a Gemini usage rate to local and fleet JSON status after two hours of same-plan, same-window readings.

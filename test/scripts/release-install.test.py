@@ -211,6 +211,11 @@ class ChooserTests(unittest.TestCase):
         matching = self.choose('agy', dict(supported=True, privacyAbi='agy-privacy-v6', runtime=None))
         self.assertEqual(matching.stdout.strip(), str(self.store / 'agy'))
 
+    def test_agy_on_a_mac_runs_from_the_bundle_folder_with_nothing_to_activate(self):
+        write_json(self.store / 'agy' / 'approval.json', manifest('agy'))
+        result = self.choose('agy', dict(supported=True, runsFromBundleStore=True, runtime=None))
+        self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+
     def test_agy_rejects_a_missing_runtime_report(self):
         result = self.choose('agy', {})
         self.assertNotEqual(result.returncode, 0)

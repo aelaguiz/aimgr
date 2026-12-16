@@ -8,7 +8,8 @@ administrator-owned runtime (/opt/aimgr-<provider>-runtime).
 Prints nothing when the active runtime is usable by this release and no bundle here was approved
 after it. Prints a bundle folder when one should be activated: the newest normal-use approval for
 this platform. Claude and Codex must have a usable active runtime or an approved bundle to activate.
-Antigravity is optional when there is no approved bundle for the platform.
+Antigravity is optional when there is no approved bundle for the platform. A Mac runs Antigravity
+straight from the bundle folder, so there is never one to activate.
 Approval comes from each bundle's own reviewed approval.json; the installer re-verifies it.
 """
 
@@ -55,7 +56,7 @@ def main():
         if not isinstance(status, dict) or type(status.get("supported")) is not bool or "runtime" not in status:
             print("aim agy privacy status gave no runtime report", file=sys.stderr)
             return 1
-        if not status["supported"]:
+        if not status["supported"] or status.get("runsFromBundleStore"):
             return 0
         active = (status["runtime"] or {}).get("artifactSet")
         usable = bool(active) and not status.get("refusal")

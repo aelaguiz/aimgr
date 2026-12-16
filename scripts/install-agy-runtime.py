@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Install a previously reviewed Antigravity bundle on Linux x64 or macOS arm64.
+"""Install a previously reviewed Antigravity bundle on Linux x64.
+
+A Mac needs no install: AI Manager runs the newest approved bundle in
+~/.local/share/aimgr/runtime-bundles under a Seatbelt policy it generates.
 
 The bundle must contain its existing normal-use approval and all approved
 files. Stage by default. --activate selects the bundle for future launches.
@@ -11,17 +14,12 @@ import os
 from pathlib import Path
 import platform
 import pwd
-import struct
-import subprocess
 
 REPO = Path(__file__).resolve().parent.parent
 RUNTIME = Path('/opt/aimgr-agy-runtime')
 spec = importlib.util.spec_from_file_location('aimgr_runtime_installer', REPO / 'scripts/install-claude-runtime.py')
 common = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(common)
-signature_spec = importlib.util.spec_from_file_location('aimgr_agy_signature', REPO / 'scripts/agy_macos_signature.py')
-signature = importlib.util.module_from_spec(signature_spec)
-signature_spec.loader.exec_module(signature)
 
 
 def activate_agy(_user, target, runtime, published):
@@ -31,25 +29,10 @@ def activate_agy(_user, target, runtime, published):
     common.write_atomic(runtime / 'active.json', (json.dumps(selector) + '\n').encode(), published)
 
 
-def validate_macos_bundle(bundle):
-    for name in ('launcher', 'agy'):
-        with (bundle / name).open('rb') as executable:
-            header = executable.read(16)
-        # Thin 64-bit Mach-O header with CPU_TYPE_ARM64 and MH_EXECUTE.
-        common.require(len(header) == 16, f'the Mac {name} is not an arm64 Mach-O executable')
-        magic, cpu_type, _, file_type = struct.unpack('<IIII', header)
-        common.require((magic, cpu_type, file_type) == (0xfeedfacf, 0x0100000c, 2),
-                       f'the Mac {name} is not an arm64 Mach-O executable')
-    verified = subprocess.run(signature.verify_google_cli_command(bundle / 'agy'), capture_output=True)
-    common.require(verified.returncode == 0, 'the Mac agy executable lacks the Google Developer ID signature')
-
-
 def install(bundle, node, user, activate=False, runtime=RUNTIME):
-    target = (platform.system(), platform.machine())
-    common.require(target in (('Linux', 'x86_64'), ('Darwin', 'arm64')),
-                   'Antigravity runtime installation requires Linux x64 or macOS arm64')
-    return common.install(bundle, node, user, activate, runtime, provider='agy', activate_bundle=activate_agy,
-                          validate_bundle=validate_macos_bundle if target[0] == 'Darwin' else None)
+    common.require((platform.system(), platform.machine()) == ('Linux', 'x86_64'),
+                   'Antigravity runtime installation is for Linux x64; a Mac runs the bundle where it is')
+    return common.install(bundle, node, user, activate, runtime, provider='agy', activate_bundle=activate_agy)
 
 
 if __name__ == '__main__':

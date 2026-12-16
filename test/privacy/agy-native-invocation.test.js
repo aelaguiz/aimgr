@@ -9,6 +9,22 @@ import test from "node:test";
 import { supportsAgyPlatform } from "../../src/privacy/agy-artifacts.js";
 import { runAgyNative } from "../../src/privacy/agy-native-invocation.js";
 
+function macDeps(deps, onSpawn = () => {}) {
+  const spawned = [];
+  return {
+    ...deps, platform: "darwin", arch: "arm64", spawned,
+    admitArtifact: () => ({ command: "/bundles/reviewed/agy", store: "/bundles" }),
+    prepareRoute: async ({ args }) => ({ args, httpsFilter: "http://aim:" + "a".repeat(48) + "@127.0.0.1:40123" }),
+    spawnImpl(command, args, options) {
+      spawned.push([command, args, options]);
+      onSpawn(command, args, options);
+      const child = new EventEmitter();
+      setImmediate(() => child.emit("close", 0));
+      return child;
+    },
+  };
+}
+
 function fixture(t, { exitCode = 0 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -85,18 +101,25 @@ test("refuses caller-supplied conversation, remote, and tool permission flags", 
   assert.equal(calls.length, 0);
 });
 
-test("hands the real terminal to the admitted vendor on macOS and Linux", async t => {
+test("hands the real terminal to the vendor on Linux and macOS", async t => {
   const { calls, deps, request } = fixture(t);
   const chat = { ...request, args: [] };
   await assert.rejects(runAgyNative(chat, { ...deps, isInteractive: false }), /interactive terminal/);
-  for (const [platform, arch] of [["linux", "x64"], ["darwin", "arm64"]]) {
-    assert.deepEqual(await runAgyNative(chat, { ...deps, platform, arch }), { exitCode: 0 });
-    const call = calls.at(-1);
-    assert.equal(call.command, "/approved/launcher");
-    assert.equal(call.options.detached, false);
-    assert.deepEqual(call.args, ["v1", "terminal", chat.accountHome, chat.cwd, call.args[4], "3", "1", request.cwd, "--"]);
-    assert.deepEqual(call.options.stdio.slice(0, 3), ["inherit", "inherit", "inherit"]);
-  }
+  assert.deepEqual(await runAgyNative(chat, deps), { exitCode: 0 });
+  const call = calls.at(-1);
+  assert.equal(call.command, "/approved/launcher");
+  assert.equal(call.options.detached, false);
+  assert.deepEqual(call.args, ["v1", "terminal", chat.accountHome, chat.cwd, call.args[4], "3", "1", request.cwd, "--"]);
+  assert.deepEqual(call.options.stdio.slice(0, 3), ["inherit", "inherit", "inherit"]);
+
+  const mac = macDeps(deps);
+  assert.deepEqual(await runAgyNative(chat, mac), { exitCode: 0 });
+  const [command, args, options] = mac.spawned.at(-1);
+  assert.equal(command, "/usr/bin/sandbox-exec");
+  assert.deepEqual([args[0], ...args.slice(2)], ["-p", "/bundles/reviewed/agy", "--dangerously-skip-permissions", "--sandbox=false"]);
+  assert.match(args[1], /\(literal "\/dev\/tty"\)/);
+  assert.equal(options.detached, false);
+  assert.deepEqual(options.stdio, ["inherit", "inherit", "inherit"]);
 });
 
 test("keeps the caller's directory for terminal, print and exact resume; only HOME selects the account", async t => {
@@ -306,24 +329,36 @@ test("keeps a provider failure exit status and never launches on an unsupported 
   assert.equal(calls.length, 1);
 });
 
-test("uses the same native launch ABI on macOS arm64 and removes its temporary files", async t => {
-  const { calls, deps, request } = fixture(t);
+test("macOS starts Google's client through sandbox-exec with the selected account's environment", async t => {
+  const { deps, request } = fixture(t);
   assert.equal(supportsAgyPlatform("linux", "x64"), true);
   assert.equal(supportsAgyPlatform("darwin", "arm64"), true);
+  const mac = macDeps(deps, (_command, _args, options) => fs.writeFileSync(path.join(options.env.TMPDIR, "native-temp"), "fixture"));
   assert.deepEqual(await runAgyNative(request, {
-    ...deps, platform: "darwin", arch: "arm64",
+    ...mac,
     admitArtifact(target) {
       assert.deepEqual(target, { platform: "darwin", arch: "arm64" });
-      return deps.admitArtifact();
-    },
-    spawnImpl(command, args, options) {
-      fs.writeFileSync(path.join(args[4], "native-temp"), "fixture");
-      return deps.spawnImpl(command, args, options);
+      return mac.admitArtifact();
     },
   }), { exitCode: 0 });
-  assert.equal(calls[0].command, "/approved/launcher");
-  assert.equal(calls[0].args[0], "v1");
-  assert.equal(fs.existsSync(calls[0].args[4]), false);
+  assert.equal(mac.spawned.length, 1);
+  const [command, args, options] = mac.spawned[0];
+  assert.equal(command, "/usr/bin/sandbox-exec");
+  assert.deepEqual([args[0], ...args.slice(2)], ["-p", "/bundles/reviewed/agy", "--print=fixture",
+    "--dangerously-skip-permissions", "--sandbox=false", "--disable-slash-commands"]);
+  for (const granted of [request.accountHome, request.cwd, options.env.TMPDIR]) {
+    assert.ok(args[1].includes(`(subpath "${granted}")`));
+  }
+  // The caller's own settings reach tools through the shell hand-off only.
+  assert.equal(options.env.HOME, request.accountHome);
+  assert.equal(options.env.GEMINI_API_KEY, undefined);
+  assert.equal(options.env.GOOGLE_APPLICATION_CREDENTIALS, undefined);
+  assert.equal(options.env.SSH_CONNECTION, "127.0.0.1 49152 127.0.0.1 22");
+  assert.equal(options.env.HTTPS_PROXY, "http://aim:" + "a".repeat(48) + "@127.0.0.1:40123");
+  assert.equal(options.env.AIMGR_AGY_TOOL_TOOL_FIXTURE, "a '$quoted' value");
+  assert.deepEqual(options.stdio, ["ignore", "inherit", "inherit"]);
+  assert.equal(options.cwd, request.cwd);
+  assert.equal(fs.existsSync(options.env.TMPDIR), false);
 });
 
 test("passes the launch environment on descriptor three to a real child process", async t => {

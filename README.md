@@ -29,7 +29,8 @@ last commit that passed if either fails. The installer:
    live, and pulling `main` changes nothing until the new release has installed.
 2. Activates the newest normal-use approved bundle for Claude, Codex and Antigravity in
    `~/.local/share/aimgr/runtime-bundles/` when its active runtime is older or unavailable.
-   Antigravity is available on Linux x64 and macOS arm64 with the platform's reviewed bundle.
+   Antigravity on Linux x64 is activated the same way. A Mac runs Antigravity straight from
+   that folder with no activation ([Antigravity](docs/ANTIGRAVITY.md)).
    Codex activation also installs its administrator privacy policy. Claude's machine-local
    environment identity is created if missing and preserved on subsequent installs, including
    when its bundle does not need activation. A Mac keeps its running sessions. Linux Claude

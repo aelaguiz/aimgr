@@ -494,6 +494,11 @@ test("ordinary and cluster status refresh Antigravity quota on demand with a sha
   fs.writeFileSync(path.join(runtimeRoot, "active.json"), JSON.stringify({ schema: 1, artifactSet }));
   fs.writeFileSync(path.join(bundle, "approval.json"), JSON.stringify({ privacyAbi: "agy-privacy-v6" }));
   for (const name of ["agy", "launcher", "policy.json"]) fs.writeFileSync(path.join(bundle, name), "");
+  const macBundle = path.join(home, ".local/share/aimgr/runtime-bundles/reviewed");
+  fs.mkdirSync(macBundle, { recursive: true });
+  fs.writeFileSync(path.join(macBundle, "agy"), "synthetic", { mode: 0o755 });
+  fs.writeFileSync(path.join(macBundle, "approval.json"), JSON.stringify({ platform: "darwin", arch: "arm64", version: "1.5.18", entrypoint: "agy",
+    files: { agy: { size: 9, sha256: "0".repeat(64) } }, approval: { kind: "normal-use", approvedAt: "2026-12-01T00:00:00Z" } }));
 
   const connection = path.join(home, ".aimgr", "agy", "workspace");
   const accountHome = path.join(connection, "home");
