@@ -118,7 +118,7 @@ export async function runCodexInteractive({
           continue;
         }
         const ownerEnv = parentThreadId
-          ? { ...effectiveEnv, PD_PARENT_SESSION_ID: parentThreadId, PD_LAUNCH_KIND: "subagent" }
+          ? { ...effectiveEnv, PD_PARENT_SESSION_ID: parentThreadId, PD_PARENT_RUNTIME: "codex", PD_LAUNCH_KIND: "subagent" }
           : effectiveEnv;
         const managedWorkRoot = managedLaunchId && nativeFile && !parentThreadId && !requestedResume &&
           nativeCwd === invocation.cwd && (!nativeSessionRecorded || extendsAccount);
@@ -158,7 +158,8 @@ export async function runCodexInteractive({
               !relatedToWork(session.parentThreadId, observed, workThreads)) continue;
           const receipt = writeSessionOwner({
             homeDir: homeDir ?? os.homedir(), runtime: "codex", sessionId: session.sessionId,
-            env: { ...effectiveEnv, PD_PARENT_SESSION_ID: session.parentThreadId, PD_LAUNCH_KIND: "subagent" },
+            env: { ...effectiveEnv, PD_PARENT_SESSION_ID: session.parentThreadId, PD_PARENT_RUNTIME: "codex",
+              PD_LAUNCH_KIND: "subagent" },
             cwd: session.cwd ?? invocation.cwd, bindingEvidence: "codex_rollout_fd", rolloutStem: session.rolloutStem,
             workAssignment: { ...workAssignment, root_session_id: workRoot.sessionId,
               process_launch_id: managedLaunchId, root_file_id: workRoot.fileId, file_id: session.nativeFile.fileId },

@@ -117,8 +117,10 @@ test("concurrent Codex launches sharing a home keep separate proven identities w
   const threadB = "01a26800-bbbb-7000-8000-000000000002";
   const parentA = "11111111-1111-1111-1111-111111111111";
   const parentB = "22222222-2222-2222-2222-222222222222";
-  const a = start(fx, { seat: "seat-a", member: "M-10", parent: parentA, args: ["exec", "first"] });
-  const b = start(fx, { seat: "seat-b", member: "M-20", parent: parentB });
+  const a = start(fx, { seat: "seat-a", member: "M-10", parent: parentA, args: ["exec", "first"],
+    scope: { PD_LAUNCH_KIND: "approvals_cold_read", PD_OWNER_COMPANY: "example" } });
+  const b = start(fx, { seat: "seat-b", member: "M-20", parent: parentB,
+    scope: { PD_LAUNCH_KIND: "pod_seat", PD_OWNER_POD: "area", PD_OWNER_COMPANY: "second" } });
   const [childA, childB] = await Promise.all([a.ready, b.ready]);
   const oldEnv = { PD_OWNER_SEAT: "seat-a", PD_OWNER_MEMBER: "M-10", PD_PARENT_SESSION_ID: parentA };
   // Older write-once scanner creates the wrong first receipt for B.
@@ -131,6 +133,9 @@ test("concurrent Codex launches sharing a home keep separate proven identities w
   const receiptA = JSON.parse(await waitForFile(fx.receipt(threadA)));
   const receiptB = await waitForFile(fx.receipt(threadB));
   assert.equal(receiptA.owner_member, "M-10");
+  assert.equal(receiptA.owner_company, "example");
+  assert.equal(receiptA.owner_pod, null);
+  assert.equal(JSON.parse(receiptB).owner_company, "second");
   assert.equal(receiptA.parent_session_id, parentA);
   assert.equal(JSON.parse(receiptB).owner_member, "M-20");
   assert.equal(JSON.parse(receiptB).parent_session_id, parentB);
@@ -156,7 +161,8 @@ test("late Codex headers are retried after the process already owns a thread", a
   const nestedId = "01a26810-bbbb-7000-8000-000000000002";
   const before = Date.now();
   const session = start(fx, { seat: "seat-a", member: "M-10", args: ["exec", "launch agents"],
-    scope: { PD_OWNER_POD: "example", PD_LAUNCH_KIND: "helper_subprocess", PD_FOR: "ST-123", PD_PROCESS: "PV-1" } });
+    scope: { PD_OWNER_POD: "example", PD_OWNER_COMPANY: "first", PD_LAUNCH_KIND: "helper_subprocess",
+      PD_FOR: "ST-123", PD_PROCESS: "PV-1" } });
   const child = await session.ready;
   const spawned = Date.now();
   await openRollout(child, { file: fx.rollout(rootId), payload: { id: rootId, session_id: rootId, source: "exec" } });
@@ -165,6 +171,7 @@ test("late Codex headers are retried after the process already owns a thread", a
   assert.equal(receipt.work_thing, "ST-123");
   assert.equal(receipt.process_or_timer, "PV-1");
   assert.equal(receipt.launch_kind, "helper_subprocess");
+  assert.equal(receipt.owner_company, "first");
   await openRollout(child, { file: fx.rollout(nestedId) });
   await delay(170);
   assert.equal(fs.existsSync(fx.receipt(nestedId)), false);
@@ -176,6 +183,7 @@ test("late Codex headers are retried after the process already owns a thread", a
   assert.equal(nested.session_id, nestedId);
   assert.equal(nested.parent_session_id, rootId);
   assert.equal(nested.launch_kind, "subagent");
+  assert.equal(nested.owner_company, "first");
   assert.equal(nested.launched_at, undefined);
   assert.equal(nested.work_thing, undefined);
   assert.equal(nested.process_or_timer, undefined);

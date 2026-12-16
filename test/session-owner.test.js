@@ -175,6 +175,95 @@ test("a helper cannot borrow a stale workspace, changed owner or later receipt t
   }
 });
 
+test("a cold read binds its selected company and standalone member at dispatch", () => {
+  const home = tmpDir();
+  const env = { PD_OWNER_COMPANY: "example", PD_OWNER_SEAT: "area-editor", PD_OWNER_MEMBER: "M-4",
+    PD_LAUNCH_KIND: "approvals_cold_read", PD_PARENT_SESSION_ID: "parent-123", PD_FOR: "ST-123", PD_PROCESS: "PV-4" };
+  const nowMs = Date.parse("2026-12-12T12:30:00Z");
+  const helperLaunch = captureHelperLaunch(env, nowMs - 1000);
+  const sid = "abcdef12-3456-7890-abcd-ef1234567890";
+  const written = writeSessionOwner({ homeDir: home, runtime: "codex", env, sessionId: sid, helperLaunch,
+    nowMs, bindingEvidence: "codex_rollout_fd", rolloutStem: "rollout-2026-12-12T12-30-00-" + sid });
+  const receipt = JSON.parse(fs.readFileSync(written));
+  assert.equal(receipt.owner_company, "example");
+  assert.equal(receipt.owner_pod, null);
+  assert.equal(receipt.owner_seat, "area-editor");
+  assert.equal(receipt.owner_member, "M-4");
+  assert.equal(receipt.parent_session_id, "parent-123");
+  assert.equal(receipt.work_thing, "ST-123");
+  assert.equal(receipt.process_or_timer, "PV-4");
+  assert.equal(receipt.launched_at, "2026-12-12T12:29:59.000Z");
+  for (const changes of [{ PD_OWNER_MEMBER: "" }, { PD_OWNER_COMPANY: "" }, { PD_LAUNCH_KIND: "pod_seat" }])
+    assert.equal(captureHelperLaunch({ ...env, ...changes }, nowMs), null);
+  const pod = { ...env, PD_OWNER_POD: "area" };
+  assert.equal(captureHelperLaunch(pod, nowMs).owner_company, "example");
+  assert.equal(captureHelperLaunch({ ...pod, PD_OWNER_COMPANY: "" }, nowMs).owner_company, undefined);
+  assert.equal(captureHelperLaunch({ ...pod, PD_LAUNCH_KIND: "helper" }, nowMs).owner_company, "example");
+  const mismatch = writeSessionOwner({ homeDir: home, runtime: "claude", sessionId: sid, helperLaunch, claudeStartup: true,
+    nowMs, env: { ...env, PD_OWNER_COMPANY: "different" } });
+  const conflict = JSON.parse(fs.readFileSync(mismatch));
+  assert.equal(conflict.owner_company, undefined);
+  assert.equal(conflict.work_thing, undefined);
+  assert.equal(conflict.process_or_timer, undefined);
+});
+
+test("a company-only cold read never claims the caller's seat or work", () => {
+  const env = {
+    PD_OWNER_COMPANY: "example", PD_LAUNCH_KIND: "approvals_cold_read",
+    PD_FOR: "ST-4", PD_PROCESS: "PV-3", POD_DASHBOARD_AGENT_TOKEN_FILE: "/cache/other-seat.txt",
+  };
+  const sid = "abcdef12-3456-7890-abcd-ef1234567890";
+  const nowMs = Date.parse("2026-12-12T12:30:00Z");
+  const helperLaunch = captureHelperLaunch(env, nowMs - 1000);
+  for (const runtime of ["claude", "codex"]) {
+    const options = runtime === "claude" ? { claudeStartup: true } : {
+      bindingEvidence: "codex_rollout_fd", rolloutStem: "rollout-2026-12-12T12-30-00-" + sid,
+    };
+    const file = writeSessionOwner({
+      homeDir: tmpDir(), runtime, env, sessionId: sid, nowMs, helperLaunch, ...options,
+    });
+    const receipt = JSON.parse(fs.readFileSync(file));
+    assert.equal(receipt.owner_company, "example");
+    assert.equal(receipt.owner_pod, null);
+    assert.equal(receipt.owner_member, null);
+    assert.equal(receipt.owner_seat, null);
+    assert.equal(receipt.work_thing, undefined);
+    assert.equal(receipt.process_or_timer, undefined);
+  }
+});
+
+test("a subsequent account observation cannot relabel a verified seat or extend a different company's receipt", () => {
+  const homeDir = tmpDir(), sessionId = "abcdef12-3456-7890-abcd-ef1234567890";
+  const env = { PD_OWNER_COMPANY: "first", PD_OWNER_SEAT: "area-editor", PD_OWNER_MEMBER: "M-4",
+    PD_LAUNCH_KIND: "pod_seat" };
+  const workAccount = { label: "fixture", createdAtMs: Date.now(), fileId: "3:4", bytes: 10, launchId: sessionId };
+  const options = { homeDir, runtime: "codex", sessionId, env, workAccount,
+    bindingEvidence: "codex_rollout_fd", rolloutStem: "rollout-2026-12-12T12-30-00-" + sessionId };
+  const file = writeSessionOwner(options);
+  const before = fs.readFileSync(file, "utf8");
+  assert.equal(JSON.parse(before).owner_company, "first");
+  workAccount.bytes = 20;
+  writeSessionOwner({ ...options, env: { ...env, PD_OWNER_COMPANY: "second" } });
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  writeSessionOwner(options);
+  assert.equal(JSON.parse(fs.readFileSync(file)).work_account.observed_bytes, 20);
+});
+
+test("a nested Codex assignment can supply Work only for the launching company", () => {
+  const sessionId = "abcdef12-3456-7890-abcd-ef1234567890";
+  const env = { PD_OWNER_COMPANY: "first", PD_OWNER_SEAT: "area-editor", PD_OWNER_MEMBER: "M-4",
+    PD_LAUNCH_KIND: "subagent", PD_PARENT_SESSION_ID: "parent-123" };
+  for (const company of ["first", "second"]) {
+    const workAssignment = { company, actor: "M-4", work: "ST-123" };
+    const file = writeSessionOwner({ homeDir: tmpDir(), runtime: "codex", sessionId, env, workAssignment,
+      bindingEvidence: "codex_rollout_fd", rolloutStem: "rollout-2026-12-12T12-30-00-" + sessionId });
+    const receipt = JSON.parse(fs.readFileSync(file));
+    assert.equal(receipt.owner_company, "first");
+    assert.equal(receipt.work_thing, company === "first" ? "ST-123" : undefined);
+    assert.deepEqual(receipt.work_assignment, company === "first" ? workAssignment : undefined);
+  }
+});
+
 test("mergeSessionStartHook is idempotent and snapshots detect AGY brains", () => {
   const once = mergeSessionStartHook(null, "claude");
   const twice = mergeSessionStartHook(once, "claude");

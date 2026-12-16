@@ -40,7 +40,7 @@ test("only a new Claude session takes the exact helper scope staged for this lau
   const f = fixture(t);
   Object.assign(f.options.env, {
     PD_OWNER_POD: "example", PD_OWNER_SEAT: "example-reader", PD_OWNER_MEMBER: "M-10",
-    PD_LAUNCH_KIND: "approvals_cold_read", PD_FOR: "AP-23", PD_PROCESS: "PV-4",
+    PD_LAUNCH_KIND: "approvals_cold_read", PD_OWNER_COMPANY: "example", PD_FOR: "AP-23", PD_PROCESS: "PV-4",
     AIMGR_CLAUDE_LAUNCH_SCOPE: "stale",
   });
   const before = Date.now();
@@ -57,10 +57,22 @@ test("only a new Claude session takes the exact helper scope staged for this lau
     };
     const receipt = hook("new-1", "startup");
     assert.equal(receipt.launch_kind, "approvals_cold_read");
+    assert.equal(receipt.owner_company, "example");
     assert.equal(receipt.work_thing, "AP-23");
     assert.equal(receipt.process_or_timer, "PV-4");
     assert.ok(before <= Date.parse(receipt.launched_at) && Date.parse(receipt.launched_at) <= after);
-    assert.equal(hook("resume-1", "resume").launched_at, undefined);
+    const resumed = hook("resume-1", "resume");
+    assert.equal(resumed.launched_at, undefined);
+    assert.equal(resumed.owner_company, undefined);
+    const native = hook("native-1", "startup", { AIMGR_CLAUDE_LAUNCH_SCOPE: "" });
+    assert.equal(native.owner_company, "example");
+    assert.equal(native.work_thing, undefined);
+    assert.equal(native.process_or_timer, undefined);
+    const seat = { PD_LAUNCH_KIND: "pod_seat", AIMGR_CLAUDE_LAUNCH_SCOPE: "" };
+    assert.equal(hook("seat-1", "startup", seat).owner_company, "example");
+    assert.equal(hook("seat-2", "resume", seat).owner_company, undefined);
+    assert.equal(hook("seat-3", "startup", seat, { agent_id: "child" }).owner_company, undefined);
+    assert.equal(hook("seat-4", "startup", { ...seat, PD_OWNER_COMPANY: "" }).owner_company, undefined);
     assert.equal(hook("nested-1", "startup", {}, { agent_id: "child" }).launched_at, undefined);
     assert.equal(hook("conflict-1", "startup", { PD_OWNER_MEMBER: "M-20" }).work_thing, undefined);
     assert.equal(hook("corrupt-1", "startup", { AIMGR_CLAUDE_LAUNCH_SCOPE: "broken" }).work_thing, undefined);

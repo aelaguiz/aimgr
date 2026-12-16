@@ -244,7 +244,7 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
   if (!env.PD_FOR || !env.PD_OWNER_POD || !env.PD_OWNER_SEAT || !env.PD_OWNER_MEMBER ||
       env.PD_LAUNCH_KIND !== "pod_seat") throw new Error("Managed Codex work requires an assigned seat.");
   for (const name of ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
-    "CODEX_HOME", "CODEX_SQLITE_HOME", "CODEX_THREAD_ID", "PD_PARENT_SESSION_ID"]) delete env[name];
+    "CODEX_HOME", "CODEX_SQLITE_HOME", "CODEX_THREAD_ID", "PD_PARENT_SESSION_ID", "PD_PARENT_RUNTIME"]) delete env[name];
   const nonce = path.basename(file, ".json");
   const recordUnsubmitted = () => {
     if (startCheck === undefined) return;

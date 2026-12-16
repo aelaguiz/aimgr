@@ -22,21 +22,28 @@ function clean(value) {
 }
 
 const PARENT_SESSION_ENV_VARS = [
-  "PD_PARENT_SESSION_ID",
-  "CLAUDE_CODE_SESSION_ID",
-  "CLAUDE_SESSION_ID",
-  "CODEX_THREAD_ID",
-  "ANTIGRAVITY_CONVERSATION_ID",
+  ["CLAUDE_CODE_SESSION_ID", "claude"],
+  ["CLAUDE_SESSION_ID", "claude"],
+  ["CODEX_THREAD_ID", "codex"],
+  ["ANTIGRAVITY_CONVERSATION_ID", "agy"],
 ];
 
-export function resolveParentSessionId(env = process.env, { excludeSessionId = null } = {}) {
+export function resolveParentSessionEnvironment(env = process.env, { excludeSessionId = null } = {}) {
   const source = env && typeof env === "object" ? env : {};
   const excluded = clean(excludeSessionId);
-  for (const key of PARENT_SESSION_ENV_VARS) {
-    const candidate = clean(source[key]);
-    if (candidate && (!excluded || candidate !== excluded)) return candidate;
-  }
-  return null;
+  const explicit = clean(source.PD_PARENT_SESSION_ID);
+  const native = PARENT_SESSION_ENV_VARS.map(([key, runtime]) => [clean(source[key]), runtime]);
+  const session = explicit && explicit !== excluded ? explicit : native.find(([id]) => id && id !== excluded)?.[0];
+  if (!session) return {};
+  const declared = explicit === session ? clean(source.PD_PARENT_RUNTIME) : null;
+  const matches = new Set(native.filter(([id]) => id === session).map(([, runtime]) => runtime));
+  const runtime = VALID_RUNTIMES.has(declared) && (matches.size === 0 || matches.has(declared))
+    ? declared : !declared && matches.size === 1 ? [...matches][0] : null;
+  return { PD_PARENT_SESSION_ID: session, ...(runtime ? { PD_PARENT_RUNTIME: runtime } : {}) };
+}
+
+export function resolveParentSessionId(env = process.env, options) {
+  return resolveParentSessionEnvironment(env, options).PD_PARENT_SESSION_ID ?? null;
 }
 
 export function resolveSessionOwner(env = process.env, { sessionId = null } = {}) {
@@ -45,9 +52,13 @@ export function resolveSessionOwner(env = process.env, { sessionId = null } = {}
   let ownerSeat = clean(source.PD_OWNER_SEAT);
   const ownerMember = clean(source.PD_OWNER_MEMBER);
   let launchKind = clean(source.PD_LAUNCH_KIND);
-  const parentSessionId = resolveParentSessionId(source, { excludeSessionId: sessionId });
+  const declaredCompany = clean(source.PD_OWNER_COMPANY);
+  const companyOnly = launchKind === "approvals_cold_read" && declaredCompany &&
+    !ownerSeat && !ownerPod && !ownerMember;
+  const ownerCompany = (companyOnly || (ownerSeat && (ownerPod || ownerMember))) && declaredCompany;
+  const parent = resolveParentSessionEnvironment(source, { excludeSessionId: sessionId });
 
-  if (!ownerSeat) {
+  if (!ownerSeat && !companyOnly) {
     const tokenFile = clean(source.POD_DASHBOARD_AGENT_TOKEN_FILE);
     if (tokenFile) {
       const base = path.basename(tokenFile, path.extname(tokenFile));
@@ -61,13 +72,15 @@ export function resolveSessionOwner(env = process.env, { sessionId = null } = {}
     }
   }
 
-  if (!ownerPod && !ownerSeat && !ownerMember) return null;
+  if (!companyOnly && !ownerPod && !ownerSeat && !ownerMember) return null;
   return {
+    ...(ownerCompany ? { owner_company: ownerCompany } : {}),
     owner_pod: ownerPod,
     owner_seat: ownerSeat,
     owner_member: ownerMember,
     launch_kind: launchKind,
-    parent_session_id: parentSessionId,
+    parent_session_id: parent.PD_PARENT_SESSION_ID ?? null,
+    ...(parent.PD_PARENT_RUNTIME ? { parent_runtime: parent.PD_PARENT_RUNTIME } : {}),
   };
 }
 
@@ -98,24 +111,29 @@ function scopeIds(work, processId, approvalPrefix) {
 // Capture before spawn. A later hook, descriptor poll or native subagent can
 // observe a different task in the same process tree.
 export function captureHelperLaunch(env, launchedAtMs) {
-  if (!HELPER_KINDS.has(env?.PD_LAUNCH_KIND) || !clean(env.PD_OWNER_POD) || !clean(env.PD_OWNER_SEAT)) return null;
+  if (!HELPER_KINDS.has(env?.PD_LAUNCH_KIND)) return null;
+  const owner = resolveSessionOwner(env);
+  if (!owner) return null;
+  const { owner_company, owner_pod, owner_seat, owner_member, launch_kind } = owner;
+  const hasOwner = clean(env.PD_OWNER_SEAT) && (owner_pod || (owner_company && owner_member));
+  if (!hasOwner && !(launch_kind === "approvals_cold_read" && owner_company && !owner_seat)) return null;
   return Object.freeze({
-    launchedAtMs,
-    owner_pod: clean(env.PD_OWNER_POD),
-    owner_seat: clean(env.PD_OWNER_SEAT),
-    owner_member: clean(env.PD_OWNER_MEMBER),
-    launch_kind: env.PD_LAUNCH_KIND,
-    ...scopeIds(env.PD_FOR, env.PD_PROCESS, env.POD_DASHBOARD_APPROVAL_PREFIX),
+    launchedAtMs, ...(owner_company ? { owner_company } : {}), owner_pod, owner_seat, owner_member, launch_kind,
+    ...(hasOwner ? scopeIds(env.PD_FOR, env.PD_PROCESS, env.POD_DASHBOARD_APPROVAL_PREFIX) : {}),
   });
 }
 
 function launchFields(launch, owner, env, nowMs) {
-  if (!launch || !HELPER_KINDS.has(launch.launch_kind) || !launch.owner_pod || !launch.owner_seat ||
+  const hasOwner = launch?.owner_seat && (launch.owner_pod || (launch.owner_company && launch.owner_member));
+  const companyOnly = launch?.launch_kind === "approvals_cold_read" && launch.owner_company &&
+    !launch.owner_seat && !launch.owner_pod && !launch.owner_member;
+  if (!launch || !HELPER_KINDS.has(launch.launch_kind) || !(hasOwner || companyOnly) ||
       !Number.isSafeInteger(launch.launchedAtMs) || launch.launchedAtMs <= 0 || launch.launchedAtMs > nowMs ||
-      ["owner_pod", "owner_seat", "owner_member", "launch_kind"].some(key => launch[key] !== owner[key])) return {};
+      ["owner_company", "owner_pod", "owner_seat", "owner_member", "launch_kind"].some(key => launch[key] !== owner[key])) return {};
   return {
     launched_at: new Date(launch.launchedAtMs).toISOString(),
-    ...scopeIds(launch.work_thing, launch.process_or_timer, env.POD_DASHBOARD_APPROVAL_PREFIX),
+    ...(launch.owner_company ? { owner_company: launch.owner_company } : {}),
+    ...(launch.owner_seat ? scopeIds(launch.work_thing, launch.process_or_timer, env.POD_DASHBOARD_APPROVAL_PREFIX) : {}),
   };
 }
 
@@ -188,6 +206,7 @@ export function writeSessionOwner({
   nowMs = Date.now(),
   ttlMs = DEFAULT_TTL_MS,
   helperLaunch = null,
+  claudeStartup = false,
   bindingEvidence = null,
   rolloutStem = null,
   workAccount = null,
@@ -204,8 +223,15 @@ export function writeSessionOwner({
       || codexThreadId((rolloutStem + ".jsonl").match(CODEX_ROLLOUT_RE)?.[1]) !== sid)) return null;
   const owner = resolveSessionOwner(env, { sessionId: sid });
   if (!owner) return null;
+  // A resume can carry the current seat's environment into an older conversation.
+  const directCompany = owner.owner_company && (
+    (owner.launch_kind === "pod_seat" && (verifiedCodex || (runtime === "claude" && claudeStartup))) ||
+    (owner.launch_kind === "approvals_cold_read" && runtime === "claude" && claudeStartup && !helperLaunch) ||
+    (owner.launch_kind === "subagent" && verifiedCodex && owner.parent_session_id)
+  );
   const assignedHelper = verifiedCodex && workAssignment && owner.launch_kind === "subagent" &&
-    owner.parent_session_id && workAssignment.actor === owner.owner_member;
+    owner.parent_session_id && workAssignment.actor === owner.owner_member &&
+    (!owner.owner_company || workAssignment.company === owner.owner_company);
   const accountBound = verifiedCodex && workAccount &&
     ((owner.launch_kind === "pod_seat" && !owner.parent_session_id) ||
       (assignedHelper && workAssignment.file_id === workAccount.fileId &&
@@ -239,7 +265,7 @@ export function writeSessionOwner({
       if (info.isFile() && info.uid === process.getuid() && (info.mode & 0o077) === 0 && info.size <= 4096) {
         const current = JSON.parse(fs.readFileSync(fd, "utf8"));
         const bound = current.work_account;
-        if (current.parent_session_id === owner.parent_session_id &&
+        if (current.parent_session_id === owner.parent_session_id && current.owner_company === owner.owner_company &&
             bound?.launch_id === account.launch_id && bound.file_id === account.file_id &&
             bound.label === account.label && bound.native_created_at === account.native_created_at &&
             bound.observed_bytes < account.observed_bytes) previous = current;
@@ -255,11 +281,13 @@ export function writeSessionOwner({
   const record = previous ? { ...previous, work_account: account } : {
     session_id: sid,
     runtime,
+    ...(directCompany ? { owner_company: owner.owner_company } : {}),
     owner_pod: owner.owner_pod,
     owner_seat: owner.owner_seat,
     owner_member: owner.owner_member,
     launch_kind: owner.launch_kind,
     parent_session_id: owner.parent_session_id,
+    ...((verifiedCodex || claudeStartup) && owner.parent_runtime ? { parent_runtime: owner.parent_runtime } : {}),
     cwd: clean(cwd),
     recorded_at: new Date(nowMs).toISOString(),
     ...launchFields(helperLaunch, owner, env, nowMs),
@@ -523,12 +551,13 @@ async function main() {
     const sessionId = payload.session_id || payload.sessionId || payload.conversation_id || payload.thread_id;
     const cwd = payload.cwd || process.cwd();
     let helperLaunch = null;
-    if (runtime === "claude" && payload.source === "startup" && !payload.agent_id &&
-        !payload.parent_session_id && process.env.AIMGR_CLAUDE_LAUNCH_SCOPE) {
+    const claudeStartup = runtime === "claude" && payload.source === "startup" && !payload.agent_id &&
+      !payload.parent_session_id;
+    if (claudeStartup && process.env.AIMGR_CLAUDE_LAUNCH_SCOPE) {
       try { helperLaunch = JSON.parse(process.env.AIMGR_CLAUDE_LAUNCH_SCOPE); }
       catch { /* A malformed launch marker must not interfere with the ordinary owner hook. */ }
     }
-    writeSessionOwner({ runtime, sessionId, cwd, env: process.env, helperLaunch });
+    writeSessionOwner({ runtime, sessionId, cwd, env: process.env, helperLaunch, claudeStartup });
   } catch {
     // Observer only: never fail or block a session start.
   }
