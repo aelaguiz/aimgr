@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isCodexWorkSubscriptionPlan } from "../../core/codex-plan.js";
 import { normalizeLabel } from "../../core/normalize.js";
 import { CODEX_LOCAL_AUTHORITY, readLocalCodexCredential } from "../../credentials/codex-local.js";
 import { getRedisConfig } from "../../config/aimgr-config.js";
@@ -16,7 +17,6 @@ import { runPodSkillsRenderer } from "./pod-skills.js";
 
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 const RECEIPT = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/;
-const PLANS = new Set(["promax", "pro", "team", "self_serve_business_prolite"]);
 const EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
 const SHA256 = /^[0-9a-f]{64}$/;
 
@@ -110,7 +110,7 @@ export function requireSubscriptionAllowance(usage) {
   const shortOK = weekOnly === true
     ? short === null && usage.limitReached === false && usage.rateLimitReachedType == null
     : Number.isFinite(short) && short >= 0 && short < 100;
-  if (usage.ok !== true || !PLANS.has(usage.plan) || usage.allowed !== true || usage.limitReached ||
+  if (usage.ok !== true || !isCodexWorkSubscriptionPlan(usage.plan) || usage.allowed !== true || usage.limitReached ||
       !shortOK || !Number.isFinite(week) || week < 0 || week >= 100 ||
       usage.creditsExplicitlyOff !== true) {
     throw new Error("The reserved account lacks verified subscription allowance with credits off.");

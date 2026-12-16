@@ -41,6 +41,14 @@ export class FakeRedisClient {
     return "OK";
   }
 
+  async hGetAll(key) {
+    return { ...this.values.get(key) };
+  }
+
+  async hSet(key, values) {
+    this.values.set(key, { ...this.values.get(key), ...values });
+  }
+
   async sAdd(key, member) {
     const set = this.sets.get(key) ?? new Set();
     const had = set.has(member);
@@ -75,6 +83,7 @@ export class FakeRedisClient {
       const current = JSON.parse(args[0]);
       const now = Number(args[1]);
       const plan = args[2];
+      const record = args[3] === "record";
       const cutoff = now - 25 * HOUR_MS;
       const history = JSON.parse(this.values.get(key) ?? "[]");
       const recent = [];
@@ -85,14 +94,16 @@ export class FakeRedisClient {
       }
       const newest = recent.at(-1);
       let changed = recent.length !== history.length;
-      if (current && (!newest || current.observedAtMs - newest.observedAtMs >= SAMPLE_SPACING_MS)) {
+      if (current && (!newest || current.observedAtMs > newest.observedAtMs &&
+          (current.observedAtMs - newest.observedAtMs >= SAMPLE_SPACING_MS ||
+            current.plan !== newest.plan || Math.abs(current.weekResetAt - newest.weekResetAt) > HOUR_MS))) {
         recent.push(current);
         changed = true;
       }
-      if (changed && recent.length === 0) {
+      if (record && changed && recent.length === 0) {
         this.values.delete(key);
         this.expirations.delete(key);
-      } else if (changed) {
+      } else if (record && changed) {
         this.values.set(key, JSON.stringify(recent));
         this.expirations.set(key, this.nowMs + Math.max(1, recent.at(-1).observedAtMs - cutoff));
       }
@@ -106,6 +117,8 @@ export class FakeRedisClient {
         let start;
         let partial = false;
         let previous = samples[0];
+        let joined = previous.verifiedOpening === true && previous.observedAtMs >= from;
+        let resetGap = false;
         let peak = previous.weekUsedPercent;
         for (const entry of samples.slice(1)) {
           const shift = entry.weekResetAt - previous.weekResetAt;
@@ -114,21 +127,11 @@ export class FakeRedisClient {
           if ((entry.plan && previous.plan && entry.plan !== previous.plan) || shift < -HOUR_MS) {
             start = undefined;
             used = 0;
-            partial = false;
+            partial = resetGap = false;
+            joined = entry.verifiedOpening === true && at >= from;
             peak = entry.weekUsedPercent;
           } else if (shift > HOUR_MS) {
-            if (at > from) {
-              partial ||= at - before > 2 * SAMPLE_SPACING_MS;
-              if (before >= from) {
-                start ??= before;
-                used += entry.weekUsedPercent;
-              } else if (previous.weekResetAt >= from && previous.weekResetAt <= at) {
-                start = previous.weekResetAt;
-                used += entry.weekUsedPercent;
-              } else {
-                start = at;
-              }
-            }
+            if (at > from) resetGap = true;
             peak = entry.weekUsedPercent;
           } else {
             if (at > from) {
@@ -143,8 +146,8 @@ export class FakeRedisClient {
         }
         const elapsed = sample.observedAtMs - start;
         if (!(elapsed > 0)) return [];
-        const complete = current && !outside && !partial && start - from <= SAMPLE_SPACING_MS && sample.weekResetAt > now;
-        return [String(used), elapsed, complete ? 1 : 0, sample.observedAtMs, outside ? 1 : 0];
+        const complete = current && !outside && !partial && !resetGap && (joined || start - from <= SAMPLE_SPACING_MS) && sample.weekResetAt > now;
+        return [String(used), elapsed, complete ? 1 : 0, sample.observedAtMs, outside ? 1 : 0, resetGap ? 1 : 0, joined ? 1 : 0];
       };
       return Object.values(PACE_WINDOWS).map(measure);
     }

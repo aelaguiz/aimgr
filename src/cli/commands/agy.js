@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { withAgyAccountFacts } from "../../status/agy-pool.js";
 import {
   assertAgyRouteMatches,
   prepareAgyKeyHome,
@@ -12,7 +14,7 @@ import { runWithAgyPodSkills } from "./pod-skills.js";
 import { inspectAgyRuntime } from "../../privacy/agy-artifacts.js";
 import { runAgyNative } from "../../privacy/agy-native-invocation.js";
 import { readAimgrConfig } from "../../config/aimgr-config.js";
-import { ensureAgyAccountMetadata } from "../../coordination/agy-metadata.js";
+import { ensureAgyAccountMetadata, readAgyAccountMetadata, setAgyPlanTiers } from "../../coordination/agy-metadata.js";
 import { GEMINI_API_PROVIDER } from "../../core/constants.js";
 import { closeRedisStore, connectRedisStore, readApiBudgetMetadata, readApiCredentialRecord } from "../../coordination/redis-store.js";
 import { agyProfileRef } from "../../network/agy-native-route.js";
@@ -50,7 +52,7 @@ export async function handleAgy(context) {
   const logout = operation === "logout";
   const fresh = operation === "resume-fresh";
   if (privacy && label !== "status") throw new Error("Usage: aim agy privacy status [--json]");
-  if (!["login", "status", "refresh", "run", "resume", "resume-fresh", "logout", "privacy"].includes(operation)
+  if (!["login", "status", "refresh", "run", "resume", "resume-fresh", "logout", "privacy", "set-plans"].includes(operation)
       || (label === undefined && operation !== "status" && !autoSelect) || extra.length !== Number(resume || fresh)) {
     throw new Error("Use `aim agy login <label>`, `aim agy status [<label>] [--json]`, `aim agy refresh <label>`, `aim agy run [label] [-- --print <prompt>]`, `aim agy resume <label> <conversation-id> [-- --print <prompt>]`, `aim agy resume-fresh <label> <conversation-id> [--to <label>] [-- --model <model> --effort <level>]`, or `aim agy logout <label>`.");
   }
@@ -78,14 +80,22 @@ export async function handleAgy(context) {
     return;
   }
   const { config } = readAimgrConfig({ homeDir });
+  if (operation === "set-plans") {
+    const tiers = JSON.parse(await readFile(label, "utf8"));
+    const count = await withStore(store => setAgyPlanTiers(store, tiers));
+    stdout.write(`Verified Antigravity tiers for ${count} enrolled subscriptions.\n`);
+    return;
+  }
   if (label !== undefined) validateAgyLabel(label);
   async function withStore(use) {
     const store = await (context.connectRedisStoreImpl ?? connectRedisStore)(config.redis);
     try { return await use(store); }
     finally { await closeRedisStore(store); }
   }
+  let roster = [];
   const geminiKeys = !subscriptionOnly && config.redis.url
     ? await withStore(async store => {
+      if (operation === "status") roster = await readAgyAccountMetadata(store).catch(() => []);
       const keys = (await readApiBudgetMetadata(store)).filter(record => record.provider === GEMINI_API_PROVIDER);
       const balances = await readGeminiConsoleBalances(store, keys);
       return keys.map(key => ({ ...key, reading: balances[key.gemini.billingAccount] }));
@@ -113,7 +123,8 @@ export async function handleAgy(context) {
     readLocalAgyStatusImpl: context.readLocalAgyStatusImpl };
   if (operation === "status") {
     if (subscriptionOnly) readConnection(label);
-    const local = await collectAgyUsageStatus({ ...usageOptions, label });
+    const local = await collectAgyUsageStatus({ ...usageOptions, label, roster });
+    local.connections = local.connections.map(row => withAgyAccountFacts(row, nowMs));
     const report = subscriptionOnly ? local : includeAgyKeys(local, geminiKeys, homeDir, label);
     stdout.write(opts.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderLocalAgyStatusLines(report, nowMs).join("\n")}\n`);
     return;

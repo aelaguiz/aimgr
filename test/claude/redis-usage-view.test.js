@@ -863,7 +863,7 @@ test("failed refresh keeps last-known usage and caches provider backoff without 
   assert.equal(offlineInventory.accounts[0].usage.ok, true);
   assert.equal(offlineInventory.accounts[0].stale, true);
 
-  // Past the five-hour reset the window reads 0%; the weekly reading still holds.
+  // A missed refill retains the dated meter, while the local hold expires.
   const afterReset = await collectClaudeRedisAccountUsageStatus({
     homeDir,
     selectedLabels: ["ready"],
@@ -879,7 +879,7 @@ test("failed refresh keeps last-known usage and caches provider backoff without 
     window.usedPercent,
     window.resetAt ?? null,
   ]), [
-    ["5h", 0, null],
+    ["5h", 12, NOW_MS + 60 * 60_000],
     ["Week", 31, NOW_MS + 24 * 60 * 60_000],
   ]);
 
@@ -1740,7 +1740,7 @@ test("idle accounts keep last-known usage for days and read LIMITED until the fu
   assert.equal(limited.accounts[0].ageMs, 2 * DAY_MS);
   const limitedText = renderClaudeRedisAccountUsageStatus(limited);
   assert.match(limitedText, /^CLAUDE: 0 ready · 1 limited · 0 in use · 0 needs you · 0 unknown$/m);
-  assert.match(limitedText, /idle\s+LIMITED\s+max\/max_20x\s+0%\s+--\s+100%\s+24\.0h\s.*2\.0d\s+none\s+--\s+free in 24\.0h/);
+  assert.match(limitedText, /idle\s+LIMITED\s+max\/max_20x\s+40%\s+due\s+100%\s+24\.0h\s.*2\.0d\s+none\s+--\s+free in 24\.0h/);
   assert.equal(selectLeastUsedUnlockedClaudeAccount(limited, { preset: "opus" }), null);
 
   // After the weekly reset the account is free again.
@@ -1752,7 +1752,7 @@ test("idle accounts keep last-known usage for days and read LIMITED until the fu
   });
   assert.equal(free.requestCount, 0);
   assert.equal(free.accounts[0].authState, "usage_readable");
-  assert.match(renderClaudeRedisAccountUsageStatus(free), /idle\s+READY\s+max\/max_20x\s+0%\s+--\s+0%\s+--\s.*use now/);
+  assert.match(renderClaudeRedisAccountUsageStatus(free), /idle\s+READY\s+max\/max_20x\s+40%\s+due\s+100%\s+due\s.*use now/);
   assert.deepEqual(selectLeastUsedUnlockedClaudeAccount(free, { preset: "opus" }), { label: "idle", usedPercent: 0 });
 });
 

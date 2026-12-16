@@ -47,30 +47,43 @@ function shouldRefresh(cache, nowMs) {
 }
 
 export async function collectAgyUsageStatus({
-  homeDir, config, env, label, nowMs = Date.now(), runAgyNativeImpl, readLocalAgyStatusImpl = readLocalAgyStatus,
+  homeDir, config, env, label, roster = [], recordPace = false, nowMs = Date.now(), runAgyNativeImpl, readLocalAgyStatusImpl = readLocalAgyStatus,
 }) {
   const report = readLocalAgyStatusImpl(homeDir, { config, label });
   const ready = report.connections.filter((connection) => connection.availability === "ready"
     && connection.kind !== "api-key"
-    && (!connection.observation || shouldRefresh({
+    && (recordPace || !connection.observation || shouldRefresh({
       observation: connection.observation, lastAttemptAtMs: connection.observation.observedAtMs,
     }, nowMs)));
+  const failed = new Set();
   async function refresh({ label: accountLabel }) {
     try {
       await withAgyConnection(homeDir, accountLabel, async (connection) => {
         if (connection.status !== "ready" || connection.kind === "api-key") return;
         const old = readAgyUsageCache(connection.accountHome);
-        if (!shouldRefresh(old, nowMs)) return;
+        if (old?.historyFailed) failed.add(accountLabel);
+        const due = shouldRefresh(old, nowMs);
+        if (!due && !recordPace) return;
         let observation = old?.observation;
-        try { observation = await refreshAgyUsage(connection, { homeDir, config, env, nowMs, runAgyNativeImpl }); }
-        catch { /* Retain the last reading and back off, as with other providers. */ }
-        writeAgyUsageCache(connection.accountHome, observation, nowMs);
+        if (due) {
+          try { observation = await refreshAgyUsage(connection, { homeDir, config, env, nowMs, runAgyNativeImpl }); }
+          catch { /* Keep the provider timestamp unchanged on a failed refresh. */ }
+        }
+        const tier = roster.find(row => row.label === accountLabel)?.tier;
+        if (observation?.plan === "Ultra" && tier) observation = { ...observation, tier };
+        try { writeAgyUsageCache(connection.accountHome, observation, due ? nowMs : old.lastAttemptAtMs, recordPace); }
+        catch { failed.add(accountLabel); }
       });
     } catch { /* Busy or inaccessible connections still get a local status row. */ }
   }
-  if (ready.length === 0) return report;
   for (let offset = 0; offset < ready.length; offset += 3) {
     await Promise.all(ready.slice(offset, offset + 3).map(refresh));
   }
-  return readLocalAgyStatusImpl(homeDir, { config, label });
+  const result = ready.length ? readLocalAgyStatusImpl(homeDir, { config, label }) : report;
+  for (const row of result.connections) {
+    if (failed.has(row.label)) row.historyFailed = true;
+    const tier = roster.find(entry => entry.label === row.label)?.tier;
+    if (tier && row.observation?.plan === "Ultra") row.observation = { ...row.observation, tier };
+  }
+  return result;
 }

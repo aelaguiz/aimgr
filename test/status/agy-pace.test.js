@@ -10,7 +10,7 @@ const HOUR = 3_600_000;
 const START = Date.UTC(2026, 10, 28);
 const RESET = START + 7 * 24 * HOUR;
 
-function observation(at, left, plan = "Ultra", resetAtMs = RESET) {
+function observation(at, left, plan = "Ultra 20x", resetAtMs = RESET) {
   return { observedAtMs: START + at * HOUR, plan, buckets: [{ id: "gemini-weekly", resetAtMs, remainingFraction: left }] };
 }
 
@@ -22,9 +22,9 @@ function enrollment(t) {
   return home;
 }
 
-test("account pace measures the first positive span, survives a retry and starts over after a reset or plan change", t => {
+test("account pace measures the first positive span, survives a retry and keeps reset gaps and restarts after a plan change", t => {
   const home = enrollment(t);
-  const put = reading => { writeAgyUsageCache(home, reading); return readAgyObservation(home); };
+  const put = reading => { writeAgyUsageCache(home, reading, reading.observedAtMs, true); return readAgyObservation(home); };
   assert.equal(put(observation(0, .75)).weeklyPace, undefined);
   const short = put(observation(.25, .74)).weeklyPace4h;
   assert.equal(short.hours, .25);
@@ -48,7 +48,7 @@ test("account pace measures the first positive span, survives a retry and starts
 
 test("a small rise in the weekly allowance between readings keeps the measurement going", t => {
   const home = enrollment(t);
-  const put = reading => { writeAgyUsageCache(home, reading); return readAgyObservation(home); };
+  const put = reading => { writeAgyUsageCache(home, reading, reading.observedAtMs, true); return readAgyObservation(home); };
   // iPhone SE 2, Dec 2: 76.06%, 75.44%, then 75.84% left as Google gave a little back, then down again.
   for (const [at, left] of [[0, .7606], [.25, .7544], [.5, .7584], [.75, .7534], [1, .7480], [1.25, .7431]]) put(observation(at, left));
   const pace = readAgyObservation(home).weeklyPace;
@@ -58,11 +58,11 @@ test("a small rise in the weekly allowance between readings keeps the measuremen
 
 test("only a bounded day of weekly percentages is retained and only normalized pace leaves the host", t => {
   const home = enrollment(t);
-  for (let i = 0; i <= 30 * 12; i++) writeAgyUsageCache(home, observation(i / 12, 1 - i / 1000));
+  for (let i = 0; i <= 30 * 12; i++) writeAgyUsageCache(home, observation(i / 12, 1 - i / 1000), undefined, true);
   const cache = JSON.parse(fs.readFileSync(path.join(path.dirname(home), "status.json")));
-  assert.ok(cache.weeklySamples.length <= 150);
+  assert.ok(cache.weeklySamples.length <= 151);
   assert.ok(cache.weeklySamples[0][0] >= cache.observedAtMs - 25 * HOUR);
-  for (const sample of cache.weeklySamples) assert.equal(sample.length, 2);
+  for (const sample of cache.weeklySamples) assert.equal(sample.length, 3);
   const row = readAgyObservation(home);
   assert.equal(row.weeklyPace.hours, 1);
   assert.equal(row.weeklyPace4h.hours, 4);
@@ -87,7 +87,7 @@ test("a second machine can supply fresh pace for the same plan and window withou
   assert.deepEqual(result(), { ...newest, weeklyPace: source.weeklyPace });
   newest.plan = "Starter";
   assert.equal(result().weeklyPace, undefined);
-  newest.plan = "Ultra";
+  newest.plan = "Ultra 20x";
   newest.buckets[0].resetAtMs += HOUR;
   assert.equal(result().weeklyPace, undefined);
 });
@@ -126,7 +126,7 @@ test("fresh partial Antigravity rates prefer a longer applicable span before rec
   const longFourHours = observation(24.90, .72);
   const longDay = observation(24.85, .75);
   const stale = observation(24.70, .80);
-  const differentReset = observation(24.99, .95, "Ultra", RESET + HOUR);
+  const differentReset = observation(24.99, .95, "Ultra 20x", RESET + HOUR);
   const addPace = (row, field, hours, fractionPerDay, complete = false) => {
     row[field] = { fractionPerDay, hours, observedAtMs: row.observedAtMs, complete };
   };
@@ -150,4 +150,58 @@ test("fresh partial Antigravity rates prefer a longer applicable span before rec
   assert.deepEqual(account.observation.weeklyPace, latest.weeklyPace);
   assert.deepEqual(account.observation.weeklyPace4h, longFourHours.weeklyPace4h);
   assert.deepEqual(account.observation.weeklyPace24h, longDay.weeklyPace24h);
+});
+
+test("only a scheduled Antigravity sample extends history, preserving both measured reset segments", t => {
+  const home = enrollment(t);
+  const save = reading => writeAgyUsageCache(home, reading, undefined, true);
+  const samples = () => JSON.parse(fs.readFileSync(path.join(path.dirname(home), "status.json"))).weeklySamples;
+  const reset = START + 2 * HOUR;
+  const old = (at, left) => observation(at, left, "Ultra 20x", reset);
+  save(old(0, .65));
+  writeAgyUsageCache(home, old(.5, .6));
+  assert.deepEqual(samples(), [[START, .65, reset]]);
+  save(old(1, .55));
+  save(observation(2.1, .73));
+  save(observation(4, .68));
+  const before = samples();
+  const result = readAgyObservation(home);
+  assert.equal(result.weeklyPace4h.complete, false);
+  assert.equal(result.weeklyPace4h.resetGap, true);
+  assert.ok(Math.abs(result.weeklyPace4h.fractionPerDay - (.10 + .05) * 6) < 1e-9);
+  save(observation(4, .68));
+  assert.deepEqual(samples(), before);
+  save(observation(4.1, .20, "Ultra 5x"));
+  assert.equal(readAgyObservation(home).weeklyPace4h, undefined);
+  assert.equal(samples().length, 1);
+});
+
+test("a two-column enrollment history remains usable at its original time", t => {
+  const home = enrollment(t);
+  const file = path.join(path.dirname(home), "status.json");
+  fs.writeFileSync(file, JSON.stringify({ ...observation(4, .6), weeklySamples: [[START, .8]] }), { mode: 0o600 });
+  assert.ok(Math.abs(readAgyObservation(home).weeklyPace4h.fractionPerDay - 1.2) < 1e-9);
+  writeAgyUsageCache(home, observation(5, .55), undefined, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).weeklySamples[0], [START, .8, RESET]);
+});
+
+test("an unreadable Antigravity history is distinct from an empty baseline", async t => {
+  const { readAgyUsageCache } = await import("../../src/status/agy-observation.js");
+  const home = enrollment(t);
+  const file = path.join(path.dirname(home), "status.json");
+  const meter = observation(4, .6);
+  fs.writeFileSync(file, JSON.stringify({ ...meter, weeklySamples: [["bad"]] }), { mode: 0o600 });
+  const cache = readAgyUsageCache(home);
+  assert.equal(cache.historyFailed, true);
+  const { agy } = buildClusterPools([{
+    name: "host", view: { accounts: [], agy: { runtime: "supported", localState: "available", connections: [
+      { label: "bad", status: "ready", observation: cache.observation, historyFailed: cache.historyFailed },
+      { label: "new", status: "ready", observation: meter },
+    ] } },
+  }], { nowMs: meter.observedAtMs });
+  assert.equal(agy.historyStatus, "partial");
+  assert.equal(agy.paceQuality.pace4h.historyFailedAccounts, 1);
+  assert.equal(agy.paceQuality.pace4h.missingBaselineAccounts, 1);
+  assert.equal(agy.left, 1.2);
+  assert.equal(agy.pace4h, null);
 });

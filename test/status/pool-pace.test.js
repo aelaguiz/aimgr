@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { connectRedisStore } from "../../src/coordination/redis-store.js";
-import { projectLastsUntil, recordStatusPoolPace } from "../../src/status/pool-pace.js";
+import { projectLastsUntil, readStatusPoolPace } from "../../src/status/pool-pace.js";
 import { formatPoolPaceLines } from "../../src/status/table.js";
 import { FakeRedisClient } from "../helpers/fake-redis.js";
 
@@ -28,7 +28,7 @@ async function reporter() {
     seed: (samples, pool = "claude", label = "seat") => client.set(store.keys.poolUsage({ pool, label }), JSON.stringify(samples)),
     async report(rows, name = "claude", nowMs = NOW, left = 1) {
       const pool = { left, accountRows: rows };
-      await recordStatusPoolPace(store, { [name]: pool }, nowMs);
+      await readStatusPoolPace(store, { [name]: pool }, nowMs, { recordPace: true });
       return pool;
     },
   };
@@ -88,7 +88,8 @@ test("cumulative peaks and resets count once, without interpolating a reset jump
   const crossing = await report([seat(reading(0, 10, RESET + DAY))]);
   near(crossing.pace.used, .1);
   near(crossing.pace.hours, .9);
-  assert.equal(crossing.pace.partial, false);
+  assert.equal(crossing.pace.partial, true);
+  assert.equal(crossing.pace.resetGapAccounts, 1);
 });
 
 test("idle is an observed zero; stale, short, invalid and excluded meters have explicit coverage", async () => {
@@ -117,7 +118,7 @@ test("idle is an observed zero; stale, short, invalid and excluded meters have e
   assert.equal(pool.pace4h.partial, true);
   assert.equal(pool.pace4h.lastsUntilMs, NOW + 40 * HOUR);
   const missing = await report([rows[1]], "claude", NOW, .5);
-  assert.equal(missing.pace4h.lastsUntilMs, NOW + 40 * HOUR);
+  assert.equal(missing.pace4h.lastsUntilMs, null);
   assert.equal(missing.paceQuality.pace4h.staleAccounts, 1);
   const mixed = await report([seat(reading(0, 70)), rows[1]]);
   assert.equal(mixed.pace.partial, true);
@@ -158,8 +159,8 @@ test("a last-known pace is returned with its timestamp only when no observations
   assert.equal(fallback.pace4h.outsideWindowAccounts, 1);
   assert.equal(fallback.pace4h.partial, true);
   assert.equal(fallback.pace4h.newestObservedAtMs, NOW - 5 * HOUR);
-  assert.equal(fallback.pace4h.lastsUntilMs, NOW + 40 * HOUR);
-  assert.match(formatPoolPaceLines(fallback, NOW).join("\n"), /Runs out at the 4-hour pace: .*last known.*5\.0h ago/);
+  assert.equal(fallback.pace4h.lastsUntilMs, null);
+  assert.match(formatPoolPaceLines(fallback, NOW).join("\n"), /4h pace: .*last known.*5\.0h ago/);
   await seed([reading(.1, 8)]);
   const mixed = await report([seat(reading(0, 9)), stale]);
   near(mixed.pace4h.perDay, .06);
@@ -190,7 +191,8 @@ test("per-plan rates and dates use that plan's own weeks, independent of provisi
   const changed = await report(plans, "codex", NOW, .95);
   near(changed.pace4h.perDay, 2.55);
   assert.notEqual(changed.pace4h.lastsUntilMs, pooled.pace4h.lastsUntilMs);
-  assert.deepEqual(changed.planPaces, pooled.planPaces);
+  assert.equal(changed.planPaces.find(plan => plan.plan === plans[1].plan).weight, .5);
+  for (const [i, plan] of changed.planPaces.entries()) assert.deepEqual(plan.pace4h, pooled.planPaces[i].pace4h);
 });
 
 test("a plan change or an incompatible reset starts a new history; team uses its weekly key", async () => {
@@ -228,4 +230,28 @@ test("forecast checks exhaustion before crediting snapshot-spent units, within s
   assert.equal(projectLastsUntil(rows, .5, 0, NOW), null);
   assert.equal(projectLastsUntil(rows, 0, 0, NOW), NOW);
   assert.equal(projectLastsUntil(rows, 5, .1, NOW), null);
+});
+
+test("only a verified opening establishes the full window when a new member joins", async () => {
+  const { seed, report } = await reporter();
+  await seed([{ ...reading(1.5, 10), verifiedOpening: true }]);
+  const fresh = await report([seat(reading(0, 15))]);
+  near(fresh.pace4h.perDay, .3);
+  assert.equal(fresh.pace4h.joinedAccounts, 1);
+  assert.equal(fresh.pace4h.partial, false);
+  await seed([reading(1.5, 10)]);
+  const unknown = await report([seat(reading(0, 15))]);
+  assert.equal(unknown.pace4h.joinedAccounts, 0);
+  assert.equal(unknown.pace4h.shortAccounts, 1);
+  assert.equal(unknown.pace4h.partial, true);
+});
+
+test("a reset retains measured usage on both sides without inventing boundary use", async () => {
+  const { seed, report } = await reporter();
+  await seed([reading(4, 30, NOW - 2 * HOUR), reading(3, 41, NOW - 2 * HOUR), reading(1, 14)]);
+  const pool = await report([seat(reading(0, 20))]);
+  near(pool.pace4h.used, .17);
+  assert.equal(pool.pace4h.partial, true);
+  assert.equal(pool.pace4h.resetGapAccounts, 1);
+  assert.equal(pool.pace4h.daysWithoutRefills, 1 / pool.pace4h.perDay);
 });

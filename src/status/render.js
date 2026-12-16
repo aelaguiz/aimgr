@@ -1,7 +1,8 @@
 import { isObject } from "../core/normalize.js";
 import { renderAccountNotes } from "./account-notes.js";
 import { ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../core/constants.js";
-import { findCodexSessionWindow, findCodexWeekWindow, projectClaudeUsageMoney, resolveAccountMoney } from "../pool/money.js";
+import { isCodexWorkSubscriptionPlan } from "../core/codex-plan.js";
+import { isCodexPlanLimitReached, findCodexSessionWindow, findCodexWeekWindow, projectClaudeUsageMoney, resolveAccountMoney } from "../pool/money.js";
 import { buildClaudeStatusAccountTable, renderClaudeStatusAccountTable } from "./claude-redis-view.js";
 import { formatClaudeEgress, formatClaudeProxyHealth, hasNoLocalClaudeRoute } from "./claude-egress.js";
 import {
@@ -59,7 +60,18 @@ export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
       freeAtMs: codex && account.operator?.status === "limited" ? codexFreeAt(entries[index]) : null,
       resetCredits: codex && isCodexSignedIn(account.operator?.status) ? readStatusAccountResetCredits(account.usage) : null,
     }),
-    ...(codex && account.memberBinding ? { memberBound: true } : {}),
+    ...(codex ? {
+      ...(account.memberBinding ? { memberBound: true } : {}),
+      subscriptionVerified: isCodexWorkSubscriptionPlan(account.plan),
+      providerAllowed: typeof account.usage?.allowed === "boolean" ? account.usage.allowed : null,
+      weeklyOnly: account.usage?.weeklyOnly === true,
+      exclusionReason: isCodexPlanLimitReached(account.usage, 100) ? "provider_limit"
+        : isCodexPlanLimitReached(account.usage) ? "local_reserve" : null,
+    } : {
+      subscriptionVerified: entries[index].knownPlan,
+      providerAllowed: null,
+      exclusionReason: money[index].state === "limited" ? "provider_limit" : null,
+    }),
     money: structuredClone(money[index]),
     ...(!codex && account.provider === ANTHROPIC_PROVIDER ? { usage: projectClaudeUsageMoney(account.usage) } : {}),
     ...(entries[index].countsTowardPool === false ? { countsTowardPool: false } : {}),

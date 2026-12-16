@@ -9,7 +9,7 @@ const NOW = Date.parse("2026-12-06T13:00:00Z");
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
-function row(label, { plan = "Ultra", remainingFraction = .5, resetAtMs = NOW + 3 * DAY,
+function row(label, { plan = "Ultra 20x", remainingFraction = .5, resetAtMs = NOW + 3 * DAY,
   observedAtMs = NOW, fractionPerDay = .5, hours = 4, complete = true } = {}) {
   return { label, observation: {
     observedAtMs, plan, buckets: [{ id: "gemini-weekly", remainingFraction, resetAtMs }],
@@ -54,8 +54,8 @@ test("Antigravity distinguishes a stale rate, future reading, unknown plan and o
   assert.equal(mixed.pace4h.lastsUntilMs, NOW + 2 * DAY);
   const old = summarizeAgyPool([row("ultra", { observedAtMs: NOW - 5 * HOUR })], NOW).pace4h;
   assert.equal(old.outsideWindowAccounts, 1);
-  assert.equal(old.forecastComputed, true);
-  assert.equal(old.lastsUntilMs, NOW + DAY);
+  assert.equal(old.forecastComputed, false);
+  assert.equal(old.lastsUntilMs, null);
 });
 
 test("Antigravity counts a Pro week as a twentieth of an Ultra week", () => {
@@ -76,4 +76,27 @@ test("Antigravity keeps short rates and projects four hours from use actually me
   assert.equal(pool.pace4h.shortAccounts, 1);
   assert.equal(pool.pace4h.forecastComputed, true);
   assert.equal(pool.pace4h.lastsUntilMs, NOW + 8 * HOUR);
+});
+
+test("a generic Ultra subscription keeps native windows without inventing a multiplier", async () => {
+  const { withAgyPoolSummary } = await import("../../src/status/agy-pool.js");
+  const { parseAgyObservation } = await import("../../src/status/agy-observation.js");
+  const subscription = (plan, tier) => {
+    const seat = row(plan, { plan });
+    return { ...seat, observation: parseAgyObservation({ ...seat.observation, tier }) };
+  };
+  const pool = withAgyPoolSummary([
+    subscription("Google AI Ultra (20×)"), subscription("Ultra 5x"), subscription("Pro"),
+    subscription("Google AI Ultra", "Ultra 20x"), subscription("Ultra"), subscription("Free"),
+  ], NOW);
+  assert.deepEqual(pool.accountRows.map(row => row.weight), [1, .25, .05, 1, null, null]);
+  assert.deepEqual(pool.accountRows.map(row => row.subscriptionVerified), [true, true, true, true, true, false]);
+  assert.deepEqual(pool.accountRows.map(row => row.weekUsedPercent), [50, 50, 50, 50, 50, 50]);
+  assert.equal(pool.left, 1.15);
+  assert.equal(pool.measured, 4);
+  assert.equal(pool.pace4h.coveredAccounts, 4);
+  assert.equal(pool.pace4h.partial, true);
+  const unknown = pool.planPaces.find(row => row.plan === "Ultra");
+  assert.equal(unknown.left, .5);
+  assert.equal(unknown.pace4h.perDay, .5);
 });

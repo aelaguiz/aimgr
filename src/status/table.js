@@ -2,7 +2,7 @@ import { normalizeBrowserBindingMode, normalizeInteractiveOAuthMode } from "../b
 import { ANTHROPIC_API_PROVIDER, GEMINI_API_PROVIDER, BROWSER_MODE_AGENT_BROWSER, BROWSER_MODE_AIM_PROFILE, BROWSER_MODE_CHROME_PROFILE, OPENAI_CODEX_PROVIDER, REAUTH_MODE_BROWSER_MANAGED, REAUTH_MODE_MANUAL_CALLBACK, REAUTH_MODE_NATIVE_CLAUDE } from "../core/constants.js";
 import { normalizeLabel } from "../core/normalize.js";
 import { formatDurationRough, parseExpiresAtToMs } from "../core/time.js";
-import { findCodexSessionWindow, findCodexWeekWindow } from "../pool/money.js";
+import { findCodexSessionWindow, findCodexWeekWindow, isCodexPlanLimitReached } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_GRANT_STATE_TEXT, AGY_STATUS_STALE_MS } from "./agy-view.js";
 import { summarizePoolPaces } from "./pool-pace.js";
@@ -154,6 +154,7 @@ export function summarizePoolCapacity(entries, now) {
   let open = 0;
   let nextOpenMs = null;
   let stale = 0;
+  let awaitingResetReading = 0;
   let oldestAgeMs = 0;
   const unknownPlans = new Set();
   const resets = [];
@@ -161,12 +162,16 @@ export function summarizePoolCapacity(entries, now) {
   for (const { weight, planKey, knownPlan, week, session, observedAtMs, countsTowardPool } of entries) {
     if (countsTowardPool === false) continue;
     if (!knownPlan && planKey) unknownPlans.add(planKey);
-    if (!Number.isFinite(week?.usedPercent)) continue;
+    if (!Number.isFinite(week?.usedPercent) || !Number.isFinite(weight)) continue;
     measured += 1;
     capacity += weight;
 
     const resetInMs = Number.isFinite(week.resetAt) ? week.resetAt - now : null;
-    const usedPercent = resetInMs !== null && resetInMs <= 0 ? 0 : week.usedPercent;
+    // A scheduled refill is a projection. Keep the last observed balance
+    // until the provider supplies a reading in the new period.
+    const usedPercent = week.usedPercent;
+    const expired = resetInMs !== null && resetInMs <= 0;
+    if (expired) awaitingResetReading += 1;
     const accountUsed = weight * (usedPercent / 100);
     const accountLeft = weight - accountUsed;
     used += accountUsed;
@@ -174,13 +179,13 @@ export function summarizePoolCapacity(entries, now) {
       resets.push({ resetInMs, accountUsed });
     }
 
-    if (usedPercent >= 95) {
+    if (usedPercent >= 95 && !expired) {
       nearlyFull += accountLeft;
-    } else if (session?.usedPercent >= 100 && session.resetAt > now) {
+    } else if (!expired && session?.usedPercent >= 100 && session.resetAt > now) {
       held += accountLeft;
       const opensInMs = session.resetAt - now;
       nextOpenMs = nextOpenMs === null ? opensInMs : Math.min(nextOpenMs, opensInMs);
-    } else {
+    } else if (!expired) {
       open += accountLeft;
     }
 
@@ -220,6 +225,7 @@ export function summarizePoolCapacity(entries, now) {
     halfBackMs,
     stale,
     oldestAgeMs,
+    ...(awaitingResetReading ? { awaitingResetReading } : {}),
     unknownPlans: [...unknownPlans],
   };
 }
@@ -293,6 +299,9 @@ export function formatPoolCapacityLines(summary, {
     `Comes back: ${returns.join(" · ")}`,
   ];
   lines.push(...formatPoolPaceLines(summary, now));
+  if (summary.awaitingResetReading) {
+    lines.push(`Last balance shown pending a reading after reset on ${summary.awaitingResetReading} of ${summary.measured} accounts.`);
+  }
   if (summary.stale > 0) {
     lines.push(`Readings: ${summary.stale} of ${summary.measured} are over an hour old (oldest ${formatStatusDeltaMsCell(summary.oldestAgeMs)}), so the pool is at least this used; aim cluster status reads every machine.`);
   }
@@ -313,17 +322,26 @@ export function formatPoolPaceLines(summary, now) {
   const coverage = (pace) => [
     pace.outsideWindowAccounts > 0 && `last known · latest observation ${formatStatusDeltaMsCell(now - pace.newestObservedAtMs)} ago`,
     pace.partial && `incomplete (${pace.coveredAccounts}/${pace.totalAccounts} measured, ${pace.incompleteAccounts} incomplete)`,
+    pace.joinedAccounts > 0 && `${pace.joinedAccounts} joined`,
+    pace.resetGapAccounts > 0 && `${pace.resetGapAccounts} unobserved resets`,
     pace.shortAccounts > 0 && `${pace.shortAccounts} short`,
     pace.staleAccounts > 0 && `${pace.staleAccounts} stale (oldest ${formatStatusDeltaMsCell(now - pace.oldestStaleObservedAtMs)} ago)`,
     pace.estimatedWeights && "estimated plan weights",
   ].filter(Boolean).map(label => ` · ${label}`).join("");
   for (const [field, hours] of [["pace", 1], ["pace4h", 4], ["pace24h", 24]]) {
     const pace = summary[field];
-    if (!pace) continue;
+    if (!pace) {
+      const previous = summary.lastKnownPace?.[field];
+      if (previous) lines.push(`${hours}h pace unavailable · last measured ${previous.perDay.toFixed(2)} a day ${formatStatusDeltaMsCell(now - previous.newestObservedAtMs)} ago`);
+      continue;
+    }
     lines.push(`${hours}h pace: ${pace.perDay.toFixed(2)} a day${coverage(pace)}`);
   }
+  if (summary.historyStatus === "unavailable" || summary.historyStatus === "partial") {
+    lines.push(`Pace history unavailable for ${summary.paceQuality.pace4h.historyFailedAccounts} accounts.`);
+  }
   const forecast = (pace) => {
-    if (!pace || (pace.lastsUntilMs === null && pace.partial && !pace.forecastComputed)) return "unavailable";
+    if (!pace || pace.forecastComputed === false) return "unavailable";
     const date = pace.lastsUntilMs === null ? "at least 7 days"
       : `in ${formatStatusDeltaMsCell(pace.lastsUntilMs - now)} at the earliest`;
     return `${date}${pace.partial ? " at measured use" : ""}${coverage(pace)}`;
@@ -331,8 +349,11 @@ export function formatPoolPaceLines(summary, now) {
   // Other window projections remain in JSON for compatibility. The forecast
   // shown in status always uses the unrounded four-hour rate.
   if (lines.length) lines.push(`Runs out at the 4-hour pace: ${forecast(summary.pace4h)}`);
+  if (Number.isFinite(summary.pace4h?.daysWithoutRefills)) {
+    lines.push(`Without refills at the same pace: ${summary.pace4h.daysWithoutRefills.toFixed(1)} days`);
+  }
   for (const plan of summary.planPaces ?? []) {
-    if (plan.pace4h) lines.push(`  ${plan.plan}: ${forecast(plan.pace4h)}`);
+    if (plan.pace4h) lines.push(`  ${plan.plan}: ${plan.left.toFixed(2)} plan weeks left · ${plan.pace4h.perDay.toFixed(2)} a day · ${forecast(plan.pace4h)}`);
   }
   return lines;
 }
@@ -352,6 +373,7 @@ export function buildStatusAccountFlags(account) {
   if (account?.usage?.ok === true) {
     const windows = Array.isArray(account.usage.windows) ? account.usage.windows : [];
     if (account?.provider === OPENAI_CODEX_PROVIDER) {
+      if (isCodexPlanLimitReached(account.usage) && !isCodexPlanLimitReached(account.usage, 100)) flags.push("local_reserve");
       if (Number(findCodexSessionWindow(windows)?.usedPercent) >= 100) flags.push("5h_full");
       if (Number(findCodexWeekWindow(windows)?.usedPercent) >= 100) {
         flags.push("week_full");

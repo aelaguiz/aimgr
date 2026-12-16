@@ -188,15 +188,14 @@ function filterUnexpiredUsage(value, nowMs) {
   return { ...normalized, ok: windows.length > 0, windows };
 }
 
-// Last-known usage projected to now: a window whose reset time has passed has
-// started over at zero, so it reads 0% with no pending reset.
+// Expiry releases a local hold. Only another observation can establish
+// what is left after reset. Keep the dated meter for display and history.
 function projectLastKnownUsage(value, nowMs) {
   const normalized = normalizeUsage(value);
   const windows = normalized.windows.map((window) => {
     const resetAt = Number(window.resetAt);
     if (!Number.isFinite(resetAt) || resetAt > nowMs) return window;
-    const { resetAt: _resetAt, severity: _severity, ...rest } = window;
-    return { ...rest, usedPercent: 0, active: false };
+    return { ...window, active: false, expired: true };
   });
   return { ...normalized, ok: windows.length > 0, windows };
 }
@@ -1222,6 +1221,12 @@ export function assertClaudeUsageRoutes(result) {
   }
 }
 
+// Keep the existing launch preference for elapsed windows separate from
+// the last balance reported by the provider.
+function selectionUsed(window) {
+  return window?.expired ? 0 : window?.usedPercent;
+}
+
 export function selectLeastUsedUnlockedClaudeAccount(result, { preset, requireIndividualOAuth = false } = {}) {
   assertClaudeUsageRoutes(result);
   if (!isClaudeModelPreset(preset)) {
@@ -1249,8 +1254,8 @@ export function selectLeastUsedUnlockedClaudeAccount(result, { preset, requireIn
     ))
     .map((account) => {
       const fiveHourWindow = findFiveHourWindow(account?.usage);
-      const fiveHourUsed = fiveHourWindow ? Number(fiveHourWindow.usedPercent) : Number.NaN;
-      const weeklyUsedPercent = findOverallWeeklyWindow(account?.usage)?.usedPercent;
+      const fiveHourUsed = fiveHourWindow ? Number(selectionUsed(fiveHourWindow)) : Number.NaN;
+      const weeklyUsedPercent = selectionUsed(findOverallWeeklyWindow(account?.usage));
       let label;
       try {
         label = normalizeLabel(account?.label);
@@ -1307,7 +1312,7 @@ export function selectClaudeAccountForSession(result, { preset } = {}) {
         accounts: [{ ...account, locked: false }],
       }, { preset, requireIndividualOAuth: true });
       if (!eligible) return null;
-      const weeklyUsedPercent = Number(findOverallWeeklyWindow(account?.usage)?.usedPercent);
+      const weeklyUsedPercent = Number(selectionUsed(findOverallWeeklyWindow(account?.usage)));
       const knownWeekly = Number.isFinite(weeklyUsedPercent) && weeklyUsedPercent >= 0;
       const remaining = Math.min(
         eligible.usedPercent === null ? 100 : 100 - eligible.usedPercent,
@@ -1344,7 +1349,7 @@ function formatReset(window, nowMs) {
   const resetAt = Number(window?.resetAt);
   if (!Number.isFinite(resetAt)) return "--";
   const deltaMs = resetAt - nowMs;
-  if (deltaMs <= 0) return "now";
+  if (deltaMs <= 0) return "due";
   const hours = deltaMs / 3_600_000;
   return hours >= 48 ? `${(hours / 24).toFixed(1)}d` : `${hours.toFixed(1)}h`;
 }
@@ -1597,6 +1602,9 @@ export function buildClaudeStatusAccountTable(result) {
         plan: formatClaudePlan(account),
         freeAtMs: operator.freeAtMs,
       }),
+      subscriptionVerified: CLAUDE_ADMITTED_PLANS.includes(account.subscriptionType),
+      providerAllowed: null,
+      exclusionReason: hasExhaustedActiveWindow(account.usage) ? "provider_limit" : null,
       opusUsedPercent: Number.isFinite(activeOpus?.usedPercent) ? activeOpus.usedPercent : null,
       opusResetAt: Number.isFinite(activeOpus?.resetAt) ? activeOpus.resetAt : null,
       opusObservedAtMs: activeOpus ? opusObservedAtMs : null,

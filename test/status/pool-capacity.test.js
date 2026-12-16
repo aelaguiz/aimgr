@@ -40,9 +40,9 @@ test("pool capacity weights usage, separates room by limits, and counts resets a
 
   assert.equal(summary.measured, 8);
   assert.equal(summary.capacity.toFixed(2), "6.92");
-  assert.equal(summary.used.toFixed(2), "3.83");
-  assert.equal(summary.left.toFixed(2), "3.09");
-  assert.equal(summary.open.toFixed(2), "2.06");
+  assert.equal(summary.used.toFixed(2), "4.29");
+  assert.equal(summary.left.toFixed(2), "2.63");
+  assert.equal(summary.open.toFixed(2), "1.60");
   assert.equal(summary.held.toFixed(2), "0.98");
   assert.equal(summary.nearlyFull.toFixed(2), "0.05");
   assert.equal(summary.nextOpenMs, 0.7 * HOUR);
@@ -54,9 +54,10 @@ test("pool capacity weights usage, separates room by limits, and counts resets a
   assert.deepEqual(formatPoolCapacityLines(summary, {
     unit: "Max 20x weeks", weightNote: "a team account counts 0.46", excluded: "3 blocked accounts",
   }), [
-    "Pool: 6.9 Max 20x weeks (a team account counts 0.46) · 3.8 used (55%) · 3.1 left (45%)",
-    "Left: 2.1 open now · 1.0 behind a 5-hour limit (next opens in 0.7h) · 0.1 on accounts 95% or more used",
+    "Pool: 6.9 Max 20x weeks (a team account counts 0.46) · 4.3 used (62%) · 2.6 left (38%)",
+    "Left: 1.6 open now · 1.0 behind a 5-hour limit (next opens in 0.7h) · 0.1 on accounts 95% or more used",
     "Comes back: 1.0 in 6h · 1.2 in 12h · 1.5 in 24h · 2.4 in 2d · 2.8 in 3d · 3.6 in 5d · half of what's used within 2.0d",
+    "Last balance shown pending a reading after reset on 1 of 8 accounts.",
     "Readings: 2 of 8 are over an hour old (oldest 6.1d), so the pool is at least this used; aim cluster status reads every machine.",
     "Not counted: 2 accounts without a reading, 3 blocked accounts",
     "Plans with no measured size, counted as 1: max_5x, plus",
@@ -78,13 +79,14 @@ test("pending resets may return less than half and room rounded to zero is omitt
   ]);
 });
 
-test("an expired week counts as empty and a missing reading contributes no capacity", () => {
+test("an expired week retains its observed balance and a missing reading contributes no capacity", () => {
   const expired = entry("codex", "pro", 100, 0);
   const missing = { ...entry("codex", "promax"), week: null };
   const summary = summarizePoolCapacity([expired, missing], NOW);
   assert.equal(summary.capacity, 0.46);
-  assert.equal(summary.used, 0);
-  assert.equal(summary.open, 0.46);
+  assert.equal(summary.used, 0.46);
+  assert.equal(summary.open, 0);
+  assert.equal(summary.awaitingResetReading, 1);
   assert.equal(summary.halfBackMs, null);
   assert.ok(Object.values(summary.returns).every((count) => count === 0));
   assert.deepEqual(formatPoolCapacityLines(summarizePoolCapacity([missing], NOW), { unit: "Pro Max weeks" }), [

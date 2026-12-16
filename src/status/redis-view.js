@@ -41,7 +41,7 @@ import { supportsAgyPlatform } from "../privacy/agy-artifacts.js";
 import { readClaudeProxyHealth } from "./claude-proxy-health.js";
 import { claudeBindingRequiresProxy, readClaudeOfflineBinding } from "../network/claude-offline-binding.js";
 import { CLAUDE_ROUTE_ERROR_CODES } from "../network/claude-egress-policy.js";
-import { recordStatusPoolPace } from "./pool-pace.js";
+import { readStatusPoolPace } from "./pool-pace.js";
 import { withAgyPoolSummary } from "./agy-pool.js";
 import { buildStatusAccountTables } from "./render.js";
 import { buildApiBudgetPool, isCodexSignedIn, previousCodexCreditBalance, readCodexCreditBalance, withCodexCreditSpend } from "./table.js";
@@ -520,12 +520,16 @@ export async function buildRedisStatusView({
   readCodexEnvironmentImpl = readCodexEnvironment,
   readClaudeEnvironmentImpl,
   includeBlocked = false,
+  forCluster = false,
+  recordPace = false,
   refreshCodexLabel,
   runAgyNativeImpl,
   readLocalAgyStatusImpl,
 } = {}) {
   const configRead = readAimgrConfig({ homeDir });
-  const localAgyStatus = collectAgyUsageStatus({
+  let agyStatus;
+  const localAgyStatus = roster => agyStatus ??= collectAgyUsageStatus({
+    roster, recordPace,
     homeDir, config: configRead.config, env, nowMs, runAgyNativeImpl, readLocalAgyStatusImpl,
   }).catch(() => ({
     runtime: supportsAgyPlatform() ? "supported" : "unsupported",
@@ -553,11 +557,20 @@ export async function buildRedisStatusView({
         })) ?? [], nowMs),
       },
     };
+    if (view.redis?.status !== "live") {
+      for (const pool of [pools.claude, pools.codex]) {
+        pool.historyStatus = "unavailable";
+        for (const quality of Object.values(pool.paceQuality)) {
+          quality.historyFailedAccounts = quality.totalAccounts;
+          quality.missingBaselineAccounts = 0;
+        }
+      }
+    }
     return { used: true, view: { ...statusView, pools }, claudeUsageStatus, tables };
   };
   if (!redisConfig.url) {
     return withPools(
-      buildLocalOnlyView({ configRead, homeDir, env, nowMs, cachePath, status: "unconfigured", agy: await localAgyStatus }),
+      buildLocalOnlyView({ configRead, homeDir, env, nowMs, cachePath, status: "unconfigured", agy: await localAgyStatus() }),
       null,
     );
   }
@@ -575,6 +588,7 @@ export async function buildRedisStatusView({
     snapshot.credentials.push(...await localCodexRecords({ store, homeDir, env, environment }));
     snapshot.credentials.push(...await readClaudeAccountMetadata(store));
     const agyRoster = await readAgyAccountMetadata(store).catch(() => []);
+    localAgyStatus(agyRoster);
     const notes = await readAccountNotes(store).catch(() => null);
     const localState = loadLocalState({ homeDir });
     const state = buildCoordinationView(snapshot, { localState });
@@ -670,7 +684,7 @@ export async function buildRedisStatusView({
       ...buildClaudeAccounts(claudeUsageStatus),
       ...apiBudgetAccounts.filter(Boolean),
     ].sort((left, right) => left.label.localeCompare(right.label));
-    const agy = includeAgyKeys(includeAgyRoster(await localAgyStatus, agyRoster), apiBudgetMetadata ?? [], homeDir);
+    const agy = includeAgyKeys(includeAgyRoster(await localAgyStatus(), agyRoster), apiBudgetMetadata ?? [], homeDir);
     const knownAccounts = new Set(snapshot.credentials.map((record) => `${record.provider}:${record.label}`));
     for (const { label } of agy.connections) knownAccounts.add(`antigravity:${label}`);
     const accountNotes = notes?.filter((record) => knownAccounts.has(`${record.provider}:${record.label}`))
@@ -706,9 +720,7 @@ export async function buildRedisStatusView({
     }
     const status = withPools(view, claudeUsageStatus);
     const { claude, codex } = status.view.pools;
-    await recordStatusPoolPace(store, { claude, codex }, nowMs).catch(() => {
-      // A failed history read or write leaves the current readings available.
-    });
+    if (!forCluster) await readStatusPoolPace(store, { claude, codex }, nowMs);
     return status;
   } catch {
     const localFallback = buildLocalOnlyView({
@@ -719,7 +731,7 @@ export async function buildRedisStatusView({
       cachePath,
       status: "unavailable",
       error: "unavailable",
-      agy: await localAgyStatus,
+      agy: await localAgyStatus(),
     });
     const cachedRaw = readCachedRedisStatusView({ homeDir, cachePath }).view;
     const cached = cachedRaw ? buildRedisDiagnosticCacheView(cachedRaw) : null;

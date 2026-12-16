@@ -184,33 +184,61 @@ totals unused reset credits when reported. Machines that do not answer are named
 `machines`, and cause a nonzero exit. `aim status --json`
 retains all accounts in `accounts`. Its `pools.claude` and `pools.codex` entries
 use the text tables' account rows, counts, weekly capacity, and reset schedule.
-For subscription pace, `aim cluster status --json` reports `pace`,
-`pace4h` and `pace24h` for the trailing 1, 4 and 24 hours ending at
-`checkedAtMs`. `pace` remains the one-hour field for existing readers. Each
-window reports the weighted plan weeks used, the longest observed span in
-hours and the sum of unrounded account rates in plan weeks per day. With
-ordinary polling lag, rates divide by the time observed. Status keeps 25
-hours of Claude and Codex readings in Redis, at least ten minutes
-apart, and includes a newer observation in the calculation even when it is
-too early to save. A reading older than 15 minutes is marked stale.
 
-`paceQuality` reports account coverage, staleness, estimated plan weights,
-the requested window boundaries and the oldest and newest endpoints used.
-A null rate means there was no measurable span with compatible readings.
-A zero rate means the observed meters reported no usage. Status shows
-partial and stale rates. It divides substantially short or stale spans by
-the requested window length so a brief burst does not stand in for the
-whole window. If there are no observations within the requested window,
-status can show a separately labeled last known rate and its age.
+**Fleet sampling.** Ordinary status commands can refresh an eligible local
+provider cache. They read pace history without adding or trimming samples.
+Only the scheduled fleet capture uses `aim cluster status --json --record-pace`.
+It can include `--refresh-codex HOST/ACCOUNT` to refresh one stale meter. Each
+Mac returns the local status and the full Claude collector response together.
+During an upgrade, only a Mac returning the older general report needs the
+separate Claude command. The remote wait is bounded within the capture's 45 seconds.
 
-Use `pace4h.lastsUntilMs` for the run-out date. It counts the capacity already
-spent on accounts that reset within seven days and gives the earliest
-depletion under that assumption. A null date with `forecastComputed: true`
-means at least seven days at measured use. Partial forecasts include the
-coverage of the observed usage used for the projection. The pooled date
-assumes work can move between accounts. Codex `planPaces` in mixed pools
-project depletion independently in each plan's own weeks. The pooled Business
-Premium conversion is provisional until the relative plan capacity is measured.
+The collector saves the newest valid provider reading per account, including
+each workspace member's own meter. Claude and Codex keep their 25-hour
+histories under existing Redis keys. Antigravity keeps its samples beside
+each enrollment. Normal spacing is ten minutes, with a new sample on a
+change of plan or reset period. A newer reading still contributes to the
+current estimate inside that spacing. `checkedAtMs` dates the fleet capture.
+`accountRows[].observedAtMs` is the original provider observation time, in
+Unix milliseconds. A passed reset keeps its dated balance until a new
+reading arrives. `awaitingResetReading` counts these weekly balances.
+
+`pace`, `pace4h` and `pace24h` cover the trailing 1, 4 and 24 hours. Each
+reports weighted plan weeks used, the longest measured span in hours and
+the sum of unrounded per-account rates per day. Missing rates are null.
+Zero requires observed idle time. A short or stale span is divided by the
+full requested window. Meters older than 15 minutes are stale. Across a
+reset, the calculation sums changes observed on either side. It leaves
+the gap between periods unmeasured. A change of plan starts a new series.
+Only a first sample carrying `verifiedOpening: true` from a confirmed
+subscription start with an observed opening balance establishes that a
+member joined during the interval. First sight alone leaves a short history.
+
+`historyStatus` is `ok`, `partial` or `unavailable`. Each `paceQuality`
+window separately counts `historyFailedAccounts`, `missingBaselineAccounts`,
+`shortAccounts`, `staleAccounts`, `resetGapAccounts` and `joinedAccounts`.
+On the scheduled collector, the private `~/.aimgr/cluster-status.json` cache
+retains the last supported rates and dated meters, without local grants.
+`lastKnownPace` holds previous rates under the original window names and
+timestamps. A missing host's `lastKnown` account row stays out of current
+totals and cannot establish local access.
+
+`pace4h.daysWithoutRefills` divides the observed balance by the measured rate.
+`pace4h.lastsUntilMs` also projects the return of spent capacity at scheduled
+resets over seven days, assuming work can move between eligible accounts.
+A null date with `forecastComputed: true` means no projected depletion during
+those seven days. No fresh rate, a zero rate or no current balance leaves
+`forecastComputed: false`. Mixed pools report `planPaces` in each plan's own
+weeks. The aggregate keeps Claude Team at 0.46 Max 20x weeks and the provisional
+Codex Business comparison at one Pro Max week, marked by `estimatedWeights`.
+
+Subscription rows keep `weight` separate from `subscriptionVerified`.
+`providerAllowed` carries explicit permission when reported, otherwise null.
+`exclusionReason` distinguishes `provider_limit` from Codex's `local_reserve`
+at 95% use. A missing five-hour reading is unknown. Codex `weeklyOnly` is true
+only with explicit provider evidence of a weekly-only contract. A local launch
+still checks the assigned account, provider permission, required windows and
+credits independently.
 
 In Codex status, **on credits** means the account has hit a plan limit and OpenAI
 is letting it continue on paid workspace credits. The row shows the remaining
@@ -310,6 +338,20 @@ the last successful reading and its timestamp if a refresh fails.
 `aim status --cluster` (also `aim cluster status`) uses the same refresh policy
 on each host and shows where each connection can run alongside its newest quota
 reading. Run `aim agy refresh <label>` to force a quota read for one account.
+
+The `Ultra weeks` unit means an Ultra 20x week. AI Manager weights Ultra 20x
+at 1, Ultra 5x at 0.25 and Pro at 0.05. The native `observation.plan` may
+say only `Ultra`. That establishes a paid plan while leaving its weight null
+until the purchase inventory supplies the tier. Its native weekly and
+five-hour quotas remain available. Explicit provider tiers take precedence.
+
+To apply a verified purchase or plan change, use `aim agy set-plans tiers.json`
+with a JSON object such as `{"example-seat":"Ultra 5x"}`. The command accepts
+only enrolled subscription labels and the two named Ultra tiers. It updates
+the supplied labels in the shared roster and reads them back. It changes no
+credentials. The enrolled machine retains the matching tier with the local
+observation so `aim agy status LABEL --subscription-only --json` can report
+the same plan, weight and subscription evidence independently of Redis.
 [Using Antigravity with AI Manager](docs/ANTIGRAVITY.md).
 
 Run `aim claude resume` in a terminal to choose a local managed Claude session.

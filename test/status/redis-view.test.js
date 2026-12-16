@@ -194,6 +194,7 @@ test("status JSON and text share pool capacity, counts, account details, and pac
   assert.deepEqual(claude.fable, { usedPercent: 100, atLimit: 1 });
   assert.equal(claude.resetCredits, null);
   assert.deepEqual(claude.accountRows, [{
+    subscriptionVerified: true, providerAllowed: null, exclusionReason: "provider_limit",
     label: "claude", status: "limited", plan: "max/max_20x", weight: 1,
     weekUsedPercent: 50, weekResetAt, sessionUsedPercent: null, sessionResetAt: null,
     fableUsedPercent: 100, fableResetAt, freeAtMs: fableResetAt, observedAtMs: nowMs, resetCredits: null,
@@ -210,6 +211,16 @@ test("status JSON and text share pool capacity, counts, account details, and pac
   assert.equal(claudeRequests, 2);
   assert.equal(codexRequests, 2);
 
+  // Both calls read a warm provider cache. Compare every Claude field,
+  // including a real scoped limit and paid usage.
+  const general = JSON.parse(await runCli([...args, "--all-accounts", "--json"], {
+    ...deps, env: { HOME: homeDir, AIM_CLUSTER_STATUS: "read" },
+  }));
+  const dedicated = JSON.parse(await runCli(["claude", "status", "--json", "--home", homeDir], deps));
+  assert.deepEqual(general.claude, dedicated);
+  for (const [name, label] of [["claude", "claude"], ["codex", "boss"]]) {
+    assert.deepEqual(JSON.parse(await client.get(store.keys.poolUsage({ pool: name, label }))), history);
+  }
   const redisEval = client.eval.bind(client);
   client.eval = (script, options) => {
     if (script.includes("AIMGR_WEEKLY_USAGE_V2")) throw new Error("history unavailable");
@@ -217,10 +228,12 @@ test("status JSON and text share pool capacity, counts, account details, and pac
   };
   const unavailable = JSON.parse(await runCli([...args, "--json"], deps));
   assert.equal(unavailable.redis.status, "live");
-  const withoutPace = ({ pace, pace4h, pace24h, paceQuality, ...balance }) => balance;
+  const withoutPace = ({ pace, pace4h, pace24h, paceQuality, historyStatus, ...balance }) => balance;
   const { claude: unavailableClaude, codex: unavailableCodex, ...otherPools } = unavailable.pools;
   for (const [current, missed] of [[claude, unavailableClaude], [codex, unavailableCodex]]) {
     assert.deepEqual(withoutPace(current), withoutPace(missed));
+    assert.equal(missed.historyStatus, "unavailable");
+    assert.equal(missed.paceQuality.pace4h.historyFailedAccounts, 1);
     assert.equal(missed.pace, null);
     assert.equal(missed.pace4h, null);
     assert.equal(missed.pace24h, null);

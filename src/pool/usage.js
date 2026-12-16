@@ -134,23 +134,25 @@ export async function fetchCodexUsageSnapshot({
   };
 
   const money = extractCodexUsageMoney(data);
+  // A missing five-hour window only establishes weekly-only entitlement
+  // with a sole seven-day primary and an explicitly empty secondary.
+  const weeklyOnly = primary?.limit_window_seconds === 604_800 && secondary === null &&
+    Number.isSafeInteger(primary.reset_at) && primary.reset_at * 1000 > Date.now() &&
+    data.rate_limit.allowed === true && data.rate_limit.limit_reached === false &&
+    (data.additional_rate_limits == null ||
+      (Array.isArray(data.additional_rate_limits) && !data.additional_rate_limits.length));
   const creditsExplicitlyOff = money.credits?.hasCredits === false && money.credits.unlimited === false;
   return {
     provider: OPENAI_CODEX_PROVIDER,
     ok: true,
     windows,
     plan: normalizeCodexPlan(data?.plan_type),
+    ...(weeklyOnly ? { weeklyOnly: true } : {}),
     ...(managedSubscription ? {
       managedWindowUsage: {
         short: measuredUsage(18_000),
         week: measuredUsage(604_800),
-        // A missing short reading is ambiguous. A sole full-week primary with an
-        // explicit empty secondary is a different subscription contract.
-        weekOnly: primary?.limit_window_seconds === 604_800 && secondary === null &&
-          Number.isSafeInteger(primary.reset_at) && primary.reset_at * 1000 > Date.now() &&
-          data.rate_limit.allowed === true && data.rate_limit.limit_reached === false &&
-          (data.additional_rate_limits == null ||
-            (Array.isArray(data.additional_rate_limits) && !data.additional_rate_limits.length)),
+        weekOnly: weeklyOnly,
       },
     } : {}),
     ...(resetCreditsAvailable !== null ? { resetCreditsAvailable } : {}),

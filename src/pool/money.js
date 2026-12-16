@@ -106,6 +106,7 @@ export function projectCodexUsageMoney(usage) {
       reached: spendControl.reached === true,
       individualLimit: reportedNumber(spendControl.individualLimit),
     } : null,
+    ...(usage?.weeklyOnly === true ? { weeklyOnly: true } : {}),
     limitReached: usage?.limitReached === true,
     allowed: typeof usage?.allowed === "boolean" ? usage.allowed : null,
     rateLimitReachedType: RATE_LIMIT_TYPE_PATTERN.test(type) ? type : null,

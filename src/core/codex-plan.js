@@ -18,3 +18,11 @@ export function isCodexPoolSupportedPlan(value) {
   const plan = normalizeCodexPlan(value);
   return plan === null || !NON_POOL_CODEX_PLANS.has(plan);
 }
+
+// The same subscription contract is reported by status and checked at the
+// final managed Work launch. Credits and provider permission remain separate.
+const WORK_SUBSCRIPTION_PLANS = new Set(["promax", "pro", "team", "self_serve_business_prolite"]);
+
+export function isCodexWorkSubscriptionPlan(plan) {
+  return WORK_SUBSCRIPTION_PLANS.has(plan);
+}

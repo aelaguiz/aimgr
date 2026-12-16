@@ -1,13 +1,9 @@
 import { summarizePoolCapacity } from "./table.js";
-import { PACE_WINDOWS, summarizePoolPaces } from "./pool-pace.js";
+import { PACE_WINDOWS, summarizePoolPaces, nativePlanPaces } from "./pool-pace.js";
 
-// The Antigravity pool counts in Ultra weeks. Google sells Google AI Ultra, the plan every Ultra account
-// here is on, as "20X higher AI usage than Pro plan", so a Pro account's week is a twentieth.
-export const AGY_PLAN_WEEKS = { Ultra: 1, Pro: 0.05 };
-
-function bucket(observation, id) {
-  return observation?.buckets?.find((b) => b.id === id) ?? null;
-}
+// Plan entitlement relative to one Ultra 20x week. "Ultra" by itself proves
+// a subscription but does not distinguish the two published quotas.
+export const AGY_PLAN_WEEKS = Object.freeze({ "Ultra 20x": 1, "Ultra 5x": 0.25, Pro: 0.05 });
 
 function usedPercent(window) {
   if (!window) return null;
@@ -15,58 +11,55 @@ function usedPercent(window) {
   return Number.isFinite(window.remainingFraction) ? (1 - window.remainingFraction) * 100 : null;
 }
 
-// Google's weekly and five-hour Gemini windows, in the week and session fields the Claude and Codex pools use.
 export function agyPoolRow(observation) {
-  const plan = observation?.plan ?? null;
-  const weight = AGY_PLAN_WEEKS[plan] ?? null;
-  const week = bucket(observation, "gemini-weekly");
-  const session = bucket(observation, "gemini-5h");
+  const plan = observation?.tier ?? observation?.plan ?? null;
+  const weight = Object.hasOwn(AGY_PLAN_WEEKS, plan) ? AGY_PLAN_WEEKS[plan] : null;
+  const week = observation?.buckets?.find(b => b.id === "gemini-weekly");
+  const session = observation?.buckets?.find(b => b.id === "gemini-5h");
+  const weekUsedPercent = usedPercent(week);
+  const sessionUsedPercent = usedPercent(session);
   return {
-    plan,
-    weight,
-    weekUsedPercent: weight === null ? null : usedPercent(week),
-    hasWeeklyMeter: Number.isFinite(week?.remainingFraction),
-    weekResetAt: Number.isFinite(week?.resetAtMs) ? week.resetAtMs : null,
-    sessionUsedPercent: usedPercent(session),
-    sessionResetAt: Number.isFinite(session?.resetAtMs) ? session.resetAtMs : null,
-    observedAtMs: Number.isFinite(observation?.observedAtMs) ? observation.observedAtMs : null,
-    weeklyPace: observation?.weeklyPace ?? null,
-    weeklyPace4h: observation?.weeklyPace4h ?? null,
-    weeklyPace24h: observation?.weeklyPace24h ?? null,
+    plan, weight, weekUsedPercent, sessionUsedPercent,
+    subscriptionVerified: ["Ultra", "Ultra 20x", "Ultra 5x", "Pro"].includes(plan),
+    providerAllowed: null,
+    exclusionReason: weekUsedPercent === 100 || sessionUsedPercent === 100 ? "provider_limit" : null,
+    weekResetAt: week?.resetAtMs ?? null,
+    sessionResetAt: session?.resetAtMs ?? null,
+    observedAtMs: observation?.observedAtMs ?? null,
   };
 }
 
-// Capacity, what comes back and when, and pace for the Antigravity pool, by the same calculation as the
-// Claude and Codex pools (summarizePoolCapacity and projectLastsUntil), so every pool reads the same way.
-// Google gives each account's own weekly rate (agy-pace.js); the pool's pace is their sum.
+export function withAgyAccountFacts(row, nowMs) {
+  if (row.kind === "api-key") return row;
+  return { ...row, ...agyPoolRow(row.observation?.observedAtMs <= nowMs ? row.observation : null) };
+}
+
 export function summarizeAgyPool(accountRows, nowMs) {
-  const rows = accountRows.filter(({ kind }) => kind !== "api-key")
-    .map(({ observation }) => agyPoolRow(observation?.observedAtMs <= nowMs ? observation : null));
-  const { unknownPlans, ...summary } = summarizePoolCapacity(rows.map((row) => ({
-    weight: row.weight,
-    planKey: row.plan,
-    knownPlan: row.weight !== null,
+  const rows = accountRows.filter(({ kind }) => kind !== "api-key").map(row => withAgyAccountFacts(row, nowMs));
+  const summary = summarizePoolCapacity(rows.map(row => ({
+    weight: row.weight, planKey: row.plan, knownPlan: row.weight !== null,
     week: { usedPercent: row.weekUsedPercent, resetAt: row.weekResetAt },
     session: { usedPercent: row.sessionUsedPercent, resetAt: row.sessionResetAt },
     observedAtMs: row.observedAtMs,
   })), nowMs);
-  const eligible = rows.filter((row) => row.weight !== null || !row.plan || row.hasWeeklyMeter);
-  const measurements = eligible.map((row) => Object.fromEntries([
-    ["pace", row.weeklyPace], ["pace4h", row.weeklyPace4h], ["pace24h", row.weeklyPace24h],
+  const eligible = rows.filter(row => row.subscriptionVerified || !row.plan || Number.isFinite(row.weekUsedPercent));
+  const measurements = eligible.map(row => row.historyFailed ? null : Object.fromEntries([
+    ["pace", row.observation?.weeklyPace], ["pace4h", row.observation?.weeklyPace4h], ["pace24h", row.observation?.weeklyPace24h],
   ].flatMap(([field, pace]) => {
-    if (row.weight === null || !Number.isFinite(row.weekUsedPercent) || !Number.isFinite(pace?.fractionPerDay)
+    if (!Number.isFinite(row.weekUsedPercent) || !Number.isFinite(pace?.fractionPerDay)
         || !(pace.hours > 0) || !Number.isFinite(pace.observedAtMs) || pace.observedAtMs > nowMs) return [];
     return [[field, {
       usedFraction: pace.fractionPerDay * pace.hours / 24,
-      hours: pace.hours,
-      observedAtMs: pace.observedAtMs,
+      hours: pace.hours, observedAtMs: pace.observedAtMs,
       complete: pace.complete === true && row.weekResetAt > nowMs,
+      resetGap: pace.resetGap === true,
       outsideWindow: pace.observedAtMs <= nowMs - PACE_WINDOWS[field].windowMs,
     }]];
   })));
-  return summarizePoolPaces({ unit: "Ultra weeks", ...summary, unknownPlans }, eligible, measurements, nowMs);
+  const planPaces = nativePlanPaces(eligible, measurements, nowMs);
+  return summarizePoolPaces({ unit: "Ultra weeks", ...summary, planPaces }, eligible, measurements, nowMs);
 }
 
 export function withAgyPoolSummary(accountRows, nowMs) {
-  return { ...summarizeAgyPool(accountRows, nowMs), accountRows };
+  return { ...summarizeAgyPool(accountRows, nowMs), accountRows: accountRows.map(row => withAgyAccountFacts(row, nowMs)) };
 }

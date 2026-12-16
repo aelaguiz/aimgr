@@ -45,6 +45,8 @@ test("native zero and unknown Codex readings stay distinct through the local cac
     usage: { ...entry.usage, observedAtMs: entry.usageObservedAtMs },
   }));
   const rows = buildClusterPools([{ name: "fixture", view: { accounts } }], { nowMs: now }).codex.accountRows;
+  assert.equal(rows.find(row => row.label === "week_only").weeklyOnly, true);
+  assert.equal(rows.find(row => row.label === "missing").weeklyOnly, false);
   assert.deepEqual(Object.fromEntries(rows.map(row => [row.label, [
     row.weekUsedPercent, row.sessionUsedPercent, row.usage.windows.map(window => window.zeroUsageObserved),
     readStatusAccountUsedPercent(row.usage, 0),

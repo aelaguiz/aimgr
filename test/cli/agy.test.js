@@ -835,3 +835,66 @@ test("resume-fresh transfers a conversation between a Gemini key and a distinct 
     ["signed-in", "export"], ["key", "import"], ["key", "resume"],
   ]);
 });
+
+test("set-plans updates only verified enrolled Ultra tiers, independently of grants", async t => {
+  const deps = fixture(t);
+  const keyPrefix = "aimgr:test:agy:plans";
+  const client = new FakeRedisClient();
+  const store = await connectRedisStore({ client, keyPrefix });
+  deps.connectRedisStoreImpl = async () => store;
+  writeAimgrConfig({ homeDir: deps.env.HOME, config: { redis: { url: "redis://fixture", keyPrefix } } });
+  for (const label of ["first", "second"]) await ensureAgyAccountMetadata(store, { label });
+  const plans = path.join(deps.env.HOME, "tiers.json");
+  const set = async tiers => {
+    fs.writeFileSync(plans, JSON.stringify(tiers));
+    return runCli(["agy", "set-plans", plans], deps);
+  };
+  assert.match(await set({ first: "Ultra 20x", second: "Ultra 5x" }), /Verified Antigravity tiers for 2/);
+  await set({ second: "Ultra 20x" });
+  await assert.rejects(set({ first: "Ultra 5x", absent: "Ultra 5x" }), /enrolled subscription/);
+  await assert.rejects(set({ second: "Ultra" }), /enrolled subscription/);
+  assert.deepEqual(await readAgyAccountMetadata(store), [
+    { label: "first", tier: "Ultra 20x" }, { label: "second", tier: "Ultra 20x" },
+  ]);
+  assert.equal(fs.existsSync(deps.root), false);
+});
+
+test("the local subscription report keeps its verified Ultra tier even with Redis unavailable", async t => {
+  const deps = fixture(t);
+  const keyPrefix = "aimgr:test:local-plans";
+  const client = new FakeRedisClient();
+  const store = await connectRedisStore({ client, keyPrefix });
+  deps.connectRedisStoreImpl = async () => store;
+  writeAimgrConfig({ homeDir: deps.env.HOME, config: { redis: { url: "redis://fixture", keyPrefix } } });
+  const now = Date.now();
+  deps.nowImpl = () => now;
+  deps.runAgyNativeImpl = invocation => {
+    if (invocation.operation === "login") return enroll(invocation);
+    const data = invocation.operation === "usage" ? { groups: [{ name: "Gemini Models", buckets: [
+      { window: "weekly", remaining_fraction: .5, reset_time: new Date(now + 3600000).toISOString() },
+      { window: "5h", remaining_fraction: .6, reset_time: new Date(now + 1800000).toISOString() },
+    ] }] } : { plan_name: "Google AI Ultra" };
+    return { exitCode: 0, statusReport: JSON.stringify({ status: "SUCCESS", num_turns: 0, conversation_id: "",
+      command: { name: invocation.operation, data } }) };
+  };
+  await runCli(["agy", "login", "first"], deps);
+  await store.client.hSet(store.keys.agyPlanTiers(), { first: "Ultra 5x" });
+  // The fixture's native CLI is provided by the test.
+  const local = deps.readLocalAgyStatusImpl;
+  deps.readLocalAgyStatusImpl = (home, options) => {
+    const report = local(home, options);
+    return { ...report, runtime: "supported", runtimeInstalled: true,
+      connections: report.connections.map(row => ({ ...row, availability: "ready" })) };
+  };
+  const enrolled = JSON.parse(await runCli(["agy", "status", "first", "--json"], deps)).connections[0];
+  assert.equal(enrolled.observation.plan, "Ultra");
+  assert.equal(enrolled.plan, "Ultra 5x");
+  assert.equal(enrolled.weight, .25);
+  assert.equal(enrolled.weekUsedPercent, 50);
+  deps.connectRedisStoreImpl = () => assert.fail("local subscription checks must not depend on Redis");
+  const offline = JSON.parse(await runCli(["agy", "status", "first", "--subscription-only", "--json"], deps)).connections[0];
+  assert.equal(offline.observedAtMs, now);
+  assert.equal(offline.subscriptionVerified, true);
+  assert.equal(offline.weight, .25);
+  assert.equal(offline.plan, "Ultra 5x");
+});

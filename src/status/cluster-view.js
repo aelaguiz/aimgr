@@ -6,7 +6,7 @@ import { projectConsoleBalance, projectGeminiBalances } from "../pool/console-ba
 import { findCodexSessionWindow, findCodexWeekWindow, hasCodexUsageObservation, projectClaudeUsageMoney, resolveAccountMoney } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_STATUS_STALE_MS, parseAgyStatusReport } from "./agy-view.js";
-import { buildClaudeStatusAccountTable, describeClaudeOperatorState, formatClaudePlan, recentClaudeUsageMoney, usageColumns } from "./claude-redis-view.js";
+import { buildClaudeStatusAccountTable, findOverallWeeklyWindow, describeClaudeOperatorState, formatClaudePlan, recentClaudeUsageMoney, usageColumns } from "./claude-redis-view.js";
 import { buildStatusAccountTable } from "./render.js";
 import { projectApiBudgetAccount, projectUsage } from "./redis-view.js";
 import { HOUR_MS, PACE_MAX_AGE_MS } from "./pool-pace.js";
@@ -191,11 +191,15 @@ function claudeRows(machines, nowMs) {
       status: describeClaudeOperatorState(account, nowMs).status,
     }));
     const signedIn = entries.filter((entry) => CLAUDE_SIGNED_IN.has(entry.status));
-    const best = freshest(signedIn, nowMs)
-      ?? freshest(entries.filter((entry) => entry.account.usage.ok === true), nowMs)
-      ?? entries[0];
+    const local = freshest(signedIn, nowMs);
+    // Provider balances can be newer on a Mac whose local login lapsed.
+    // Keep login state and measurement independent, including across failures.
+    const readings = entries.filter(({ account }) => account.usage.ok === true);
+    const best = freshest(readings.filter(({ account }) =>
+      Number.isFinite(findOverallWeeklyWindow(account.usage)?.usedPercent)), nowMs)
+      ?? freshest(readings, nowMs) ?? local ?? entries[0];
     const status = signedIn.length > 0
-      ? describeClaudeOperatorState(best.account, nowMs).status
+      ? describeClaudeOperatorState(local?.account ?? signedIn[0].account, nowMs).status
       : CLAUDE_UNSIGNED_ORDER.find((candidate) => entries.some((entry) => entry.status === candidate)) ?? "UNKNOWN";
     const cells = Object.fromEntries(machines.map((machine) => [
       machine.name,
@@ -207,8 +211,10 @@ function claudeRows(machines, nowMs) {
     return {
       label, status, on: signedIn.length, cells,
       account: {
-        ...account,
-        ...(future ? { usageObservedAtMs: null } : {}),
+        ...(local?.account ?? account),
+        subscriptionType: account.subscriptionType, rateLimitTier: account.rateLimitTier,
+        usageObservedAtMs: future ? null : account.usageObservedAtMs,
+        source: account.source,
         usage: { ...(future ? unread : account.usage), ...(extraUsageByLabel.get(label) ?? projectClaudeUsageMoney(null)) },
       },
     };
@@ -373,13 +379,14 @@ function agyRows(machines, nowMs) {
     const best = readings.filter(r => r.plan).sort((a, b) => planTime(b) - planTime(a))[0];
     let observation = latest ?? null;
     if (best && (latest.plan || latest.observedAtMs - planTime(best) < AGY_STATUS_STALE_MS)) {
-      const { planObservedAtMs, ...quota } = latest;
+      const { planObservedAtMs, tier: _previousTier, ...quota } = latest;
       const at = planTime(best);
-      observation = { ...quota, plan: best.plan, ...(at < latest.observedAtMs ? { planObservedAtMs: at } : {}) };
+      const tier = best.plan === "Ultra" ? best.tier ?? readings.find(r => r.plan === "Ultra" && r.tier)?.tier : null;
+      observation = { ...quota, plan: best.plan, ...(tier ? { tier } : {}), ...(at < latest.observedAtMs ? { planObservedAtMs: at } : {}) };
     }
     if (observation && observation.plan) {
       const weekly = weeklyWindow(observation);
-      const compatible = readings.filter(r => r.plan === observation.plan
+      const compatible = readings.filter(r => (r.tier ?? r.plan) === (observation.tier ?? observation.plan)
         && weeklyWindow(r)?.resetAtMs === weekly?.resetAtMs && weekly?.resetAtMs > observation.observedAtMs
         && !weekly.disabled && Number.isFinite(weekly.remainingFraction));
       // Choose independently for each window. A fresh partial rate with
@@ -401,7 +408,9 @@ function agyRows(machines, nowMs) {
         else delete observation[field];
       }
     }
-    return { label, byMachine, observation };
+    const historyFailed = [...byMachine.values()].some(row => row.historyFailed)
+      && !Object.keys(AGY_PACE_FIELDS).some(field => observation?.[field]);
+    return { label, byMachine, observation, ...(historyFailed ? { historyFailed } : {}) };
   });
 }
 

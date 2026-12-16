@@ -408,6 +408,10 @@ export function parseArgs(argv) {
       clusterStatus = true;
       continue;
     }
+    if (arg === "--record-pace" && argv[0] === "cluster" && argv[1] === "status") {
+      opts.recordPace = true;
+      continue;
+    }
     if (arg === "--all-accounts") {
       if (argv[0] !== "status") throw new Error("Unknown option: --all-accounts");
       opts.allAccounts = true;

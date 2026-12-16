@@ -44,6 +44,7 @@ export function buildRedisKeys(keyPrefix) {
     geminiConsoleBalance: (billingAccount) => `${prefix}api-console-balance:gemini:${billingAccount}`,
     apiSpendRead: ({ provider, label, window }) => `${prefix}api-spend-read:${provider}:${label}:${window}`,
     apiSpendHold: ({ provider, label }) => `${prefix}api-spend-hold:${provider}:${label}`,
+    agyPlanTiers: () => `${prefix}agy:planTiers`,
     agyAccountLabels: () => `${prefix}agy:accountLabels`,
   };
 }

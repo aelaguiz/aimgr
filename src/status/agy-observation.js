@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { isUltraTier } from "../coordination/agy-metadata.js";
 import { AGY_PACE_FIELDS, measuredWeeklyPace, parseWeeklyPace, parseWeeklySamples, weeklyHistory } from "./agy-pace.js";
 
 const plans = new Map([
   ["starter", "Starter"], ["free", "Free"], ["plus", "Plus"], ["pro", "Pro"], ["ultra", "Ultra"],
+  ["ultra 20x", "Ultra 20x"], ["ultra 5x", "Ultra 5x"],
   ["enterprise", "Enterprise"], ["business", "Business"], ["standard", "Standard"],
 ]);
 const bucketIds = new Set(["gemini-5h", "gemini-weekly"]);
@@ -31,7 +33,10 @@ function parseBucket(bucket) {
 
 export function parseAgyObservation(value) {
   if (!isTimestamp(value?.observedAtMs) || !Array.isArray(value.buckets) || value.buckets.length > maxStoredBuckets) return null;
-  const plan = typeof value.plan === "string" ? plans.get(value.plan.toLowerCase()) : undefined;
+  const name = typeof value.plan === "string" ? value.plan.trim().toLowerCase()
+    .replace(/^(antigravity|google ai|google one ai) /, "").replace(/ quota$/, "")
+    .replace(/[(](20|5)[x×][)]$/, "$1x").replace(/×$/, "x") : "";
+  const plan = plans.get(name);
   const buckets = value.buckets.map(parseBucket).filter(Boolean);
   if (new Set(buckets.map(({ id }) => id)).size !== buckets.length || (!plan && buckets.length === 0)) return null;
   const planObservedAtMs = value.planObservedAtMs;
@@ -42,6 +47,7 @@ export function parseAgyObservation(value) {
     return pace ? [[field, pace]] : [];
   });
   return { observedAtMs: value.observedAtMs, ...(plan ? { plan } : {}), buckets,
+    ...(plan === "Ultra" && isUltraTier(value.tier) ? { tier: value.tier } : {}),
     ...Object.fromEntries(rates),
     ...(plan && isTimestamp(planObservedAtMs) && planObservedAtMs < value.observedAtMs ? { planObservedAtMs } : {}),
   };
@@ -74,10 +80,7 @@ export function parseAgyNativeObservation(usageReport, creditsReport, observedAt
       if (normalized) buckets.push(normalized);
     }
   }
-  const planName = bannerPlan ?? commandData(creditsReport, "credits")?.plan_name;
-  const plan = typeof planName === "string"
-    ? planName.trim().toLowerCase().replace(/^(antigravity|google ai|google one ai) /, "").replace(/ quota$/, "")
-    : undefined;
+  const plan = bannerPlan ?? commandData(creditsReport, "credits")?.plan_name;
   return parseAgyObservation({ observedAtMs, plan, buckets });
 }
 
@@ -86,10 +89,10 @@ export function readAgyUsageCache(accountHome) {
   try {
     fd = fs.openSync(cachePath(accountHome), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600 || stat.size > 16 * 1024) return null;
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600 || stat.size > 16 * 1024) return { historyFailed: true };
     const value = JSON.parse(fs.readFileSync(fd, "utf8"));
-    const { observedAtMs, plan, planObservedAtMs, buckets } = value;
-    const observation = parseAgyObservation({ observedAtMs, plan, planObservedAtMs, buckets });
+    const { observedAtMs, plan, tier, planObservedAtMs, buckets } = value;
+    const observation = parseAgyObservation({ observedAtMs, plan, tier, planObservedAtMs, buckets });
     const weeklySamples = parseWeeklySamples(value.weeklySamples, observation);
     for (const [field, window] of Object.entries(AGY_PACE_FIELDS)) {
       const pace = measuredWeeklyPace(weeklySamples, observation, window);
@@ -97,10 +100,11 @@ export function readAgyUsageCache(accountHome) {
     }
     return {
       observation, weeklySamples,
+      ...(value.weeklySamples !== undefined && !weeklySamples.length ? { historyFailed: true } : {}),
       lastAttemptAtMs: isTimestamp(value?.lastAttemptAtMs) ? value.lastAttemptAtMs : observation?.observedAtMs,
     };
-  } catch {
-    return null;
+  } catch (error) {
+    return error.code === "ENOENT" ? null : { historyFailed: true };
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
@@ -112,12 +116,13 @@ export function readAgyObservation(accountHome) {
 
 // The caller holds the connection lock. Store only host-normalized fields next
 // to the account home, outside the vendor and child tool state directories.
-export function writeAgyUsageCache(accountHome, observation, lastAttemptAtMs = observation?.observedAtMs) {
+export function writeAgyUsageCache(accountHome, observation, lastAttemptAtMs = observation?.observedAtMs, recordPace = false) {
   const safe = parseAgyObservation(observation);
   if (!isTimestamp(lastAttemptAtMs) || (observation && !safe)) throw new Error("Invalid Antigravity status observation.");
   const previous = readAgyUsageCache(accountHome);
   if (safe && previous?.observation?.observedAtMs > safe.observedAtMs) return;
-  const weeklySamples = safe ? weeklyHistory(previous, safe) : [];
+  if (safe?.plan === "Ultra" && !safe.tier && previous?.observation?.tier) safe.tier = previous.observation.tier;
+  const weeklySamples = safe ? weeklyHistory(previous, safe, recordPace) : [];
   const record = { ...safe, lastAttemptAtMs, ...(weeklySamples.length ? { weeklySamples } : {}) };
   for (const field of Object.keys(AGY_PACE_FIELDS)) delete record[field]; // Derived from private samples on read.
   const destination = cachePath(accountHome);

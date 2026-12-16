@@ -3,7 +3,7 @@ import { GEMINI_API_PROVIDER } from "../core/constants.js";
 import { agyKeyAccountHome, isAgyLabel, listAgyConnections, readAgyConnection, validateAgyLabel } from "../credentials/agy-local.js";
 import { checkAgyNativeRouteConfiguration } from "../network/agy-native-route.js";
 import { agyBundleStore, hasAgyRuntime, supportsAgyPlatform } from "../privacy/agy-artifacts.js";
-import { parseAgyObservation, readAgyObservation } from "./agy-observation.js";
+import { parseAgyObservation, readAgyUsageCache } from "./agy-observation.js";
 
 export const AGY_STATUS_STALE_MS = 5 * 60 * 1000;
 
@@ -63,8 +63,9 @@ export function readLocalAgyStatus(homeDir, {
   const connections = localConnections.filter(connection => connection.kind !== "api-key").map((connection) => {
     const { label, status, accountHome } = connection;
     const readiness = readConnectionAvailability(connection, { ...localRuntime, config, platform, checkRoute });
-    const observation = accountHome ? readAgyObservation(accountHome) : null;
-    return { label, status, ...readiness, ...(observation ? { observation } : {}) };
+    const cache = accountHome ? readAgyUsageCache(accountHome) : null;
+    return { label, status, ...readiness, ...(cache?.observation ? { observation: cache.observation } : {}),
+      ...(cache?.historyFailed ? { historyFailed: true } : {}) };
   });
   return { ...localRuntime, localState: "available", connections };
 }
@@ -136,6 +137,7 @@ export function parseAgyStatusReport(report) {
     connections.push({ label, status,
       ...(availability === undefined ? {} : { availability }),
       ...(route === undefined ? {} : { route }),
+      ...(status === "ready" && connection.historyFailed === true ? { historyFailed: true } : {}),
       ...(observation ? { observation } : {}),
     });
   }

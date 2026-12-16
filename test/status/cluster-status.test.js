@@ -104,13 +104,15 @@ test("status --cluster is the same cluster status command", async () => {
 test("targeted Codex refresh is requested on just the selected fleet host", async () => {
   const home = homeFor("mini-3");
   const attempts = new Map();
+  const recordPaceModes = [];
   const deps = {
     nowImpl: () => NOW,
     clusterLocalStatusImpl: async (label) => {
       attempts.set("local", label);
       return machineStatus();
     },
-    clusterRemoteStatusImpl: async (target, label) => {
+    clusterRemoteStatusImpl: async (target, label, recordPace) => {
+      recordPaceModes.push(recordPace);
       attempts.set(target, label);
       return remoteText(machineStatus());
     },
@@ -121,8 +123,11 @@ test("targeted Codex refresh is requested on just the selected fleet host", asyn
   assert.equal(attempts.size, AIM_FLEET.length);
   assert.deepEqual([...attempts].filter(([, label]) => label !== undefined), [[target, "test-seat"]]);
 
+  assert.ok(recordPaceModes.every(value => value === false));
+  recordPaceModes.length = 0;
   attempts.clear();
-  await runCli([...command, "mini-3/local-seat"], deps);
+  await runCli([...command, "mini-3/local-seat", "--record-pace"], deps);
+  assert.ok(recordPaceModes.every(value => value === true));
   assert.deepEqual([...attempts].filter(([, label]) => label !== undefined), [["local", "local-seat"]]);
   await assert.rejects(runCli([...command, "unknown/test-seat"], deps), /HOST\/ACCOUNT/);
 });
@@ -535,12 +540,18 @@ test("ordinary and cluster status refresh Antigravity quota on demand with a sha
   assert.equal(localJson.pools.agy.accountRows[0].observation.buckets[0].remainingFraction, 0.82);
   assert.match((await status("--cluster")).stdout, /workspace.*82% left/);
   assert.equal(calls.length, 2);
+  const cache = () => JSON.parse(fs.readFileSync(path.join(connection, "status.json")));
+  assert.equal(cache().weeklySamples, undefined);
+  await runCliWithExitCode(["cluster", "status", "--json", "--record-pace", "--home", home], deps);
+  assert.deepEqual(cache().weeklySamples, [[NOW, .82, reset]]);
+  assert.equal(calls.length, 2, "the schedule samples a fresh cached meter without a second provider probe");
 
   now = reset;
   reset = now + DAY;
   remaining = 1;
   assert.match((await status("--cluster")).stdout, /workspace.*100% left/);
   assert.deepEqual(operations(), ["usage", "credits", "usage", "credits"]);
+  assert.deepEqual(cache().weeklySamples, [[NOW, .82, NOW + 60_000]], "ordinary cluster reads cannot advance history");
 
   now += AGY_STATUS_STALE_MS;
   await withAgyConnection(home, "workspace", async () => {
@@ -659,7 +670,7 @@ test("cluster status --json gives one pool from every machine's freshest reading
   const agy = (observedAtMs, remainingFraction, availability = "ready") => ({
     runtime: "supported", localState: "available", connections: [{
       label: "workspace", status: "ready", availability, accountHome: "route-secret-marker",
-      observation: { observedAtMs, plan: "Ultra", buckets: [{ id: "gemini-weekly", remainingFraction, resetAtMs: NOW + DAY / 2 }] },
+      observation: { observedAtMs, plan: "Ultra", tier: "Ultra 20x", buckets: [{ id: "gemini-weekly", remainingFraction, resetAtMs: NOW + DAY / 2 }] },
     }],
   });
   const result = await runCliWithExitCode(["cluster", "status", "--json", "--home", home], {
@@ -714,9 +725,12 @@ test("cluster status --json gives one pool from every machine's freshest reading
   assert.equal(agyPool.halfBackMs, DAY / 2);
   assert.deepEqual({ accountRows: agyAccounts }, {
     accountRows: [{
-      label: "workspace",
+      label: "workspace", plan: "Ultra 20x", weight: 1, observedAtMs: NOW,
+      providerAllowed: null, subscriptionVerified: true, exclusionReason: null,
+      weekUsedPercent: (1 - 0.8) * 100, weekResetAt: NOW + DAY / 2,
+      sessionUsedPercent: null, sessionResetAt: null,
       money: { kind: "none", state: "unavailable", credits: null },
-      observation: { observedAtMs: NOW, plan: "Ultra", buckets: [{ id: "gemini-weekly", remainingFraction: 0.8, resetAtMs: NOW + DAY / 2 }] },
+      observation: { observedAtMs: NOW, plan: "Ultra", tier: "Ultra 20x", buckets: [{ id: "gemini-weekly", remainingFraction: 0.8, resetAtMs: NOW + DAY / 2 }] },
       machines: {
         m5: { status: "ready", availability: "ready" },
         "mini-1": { status: "ready", availability: "in-use" },
@@ -798,4 +812,86 @@ test("Business seats reject a newer workspace-only reading during a rolling upgr
   assert.deepEqual(pool.accountRows.map(r => r.weekUsedPercent), [10, 20]);
   assert.equal(pool.returns["24h"], 0.1);
   assert.ok(pool.accountRows.every(r => r.memberBound));
+});
+
+test("scheduled fleet capture writes one newest sample. A failed history keeps the prior dated rate, never the grants", async t => {
+  const { FakeRedisClient } = await import("../helpers/fake-redis.js");
+  const { connectRedisStore } = await import("../../src/coordination/redis-store.js");
+  const { writeAimgrConfig } = await import("../../src/config/aimgr-config.js");
+  const home = homeFor("mini-4");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const keyPrefix = "aimgr:cluster-pace";
+  writeAimgrConfig({ homeDir: home, config: { redis: { url: "redis://fixture", keyPrefix } } });
+  const client = new FakeRedisClient({ nowMs: NOW });
+  const store = await connectRedisStore({ client, keyPrefix });
+  const key = store.keys.poolUsage({ pool: "claude", label: "alpha" });
+  const baseline = [{ observedAtMs: NOW - 4 * 3_600_000, weekResetAt: NOW + 2 * DAY, weekUsedPercent: 10 }];
+  await client.set(key, JSON.stringify(baseline));
+  let now = NOW, historyDown = false, hostDown = false;
+  const deps = {
+    nowImpl: () => now,
+    connectRedisStoreImpl: async () => {
+      if (historyDown) throw new Error("History offline");
+      return store;
+    },
+    clusterLocalStatusImpl: async () => hostDown
+      ? { view: { accounts: [] }, claude: { accounts: [] } }
+      : machineStatus({ alpha: signedIn("alpha", 20, NOW - 2000) }),
+    clusterRemoteStatusImpl: async target => {
+      if (hostDown) throw new Error("No response");
+      return JSON.stringify(machineStatus({ alpha: signedIn("alpha", 50, NOW - (target.includes("mini-1") ? 0 : 1000)) }));
+    },
+  };
+  const command = ["cluster", "status", "--json", "--home", home];
+  const output = async (...args) => JSON.parse((await runCliWithExitCode([...command, ...args], deps)).stdout).pools.claude;
+  const first = await output();
+  assert.ok(Math.abs(first.pace4h.perDay - 2.4) < 1e-9);
+  assert.equal(first.historyStatus, "ok");
+  assert.deepEqual(JSON.parse(await client.get(key)), baseline);
+  const saved = await output("--record-pace");
+  await output("--record-pace");
+  const samples = JSON.parse(await client.get(key));
+  assert.equal(samples.length, 2);
+  assert.equal(samples[1].weekUsedPercent, 50);
+  assert.equal(samples[1].observedAtMs, NOW);
+  now += 600_000;
+  await output();
+  await output();
+  assert.deepEqual(JSON.parse(await client.get(key)), samples);
+  historyDown = true;
+  const failed = await output("--record-pace");
+  assert.equal(failed.historyStatus, "unavailable");
+  assert.equal(failed.left, .5);
+  assert.equal(failed.pace4h, null);
+  assert.deepEqual(failed.lastKnownPace.pace4h, saved.pace4h);
+  hostDown = true;
+  const missed = await output();
+  const meter = missed.accountRows.find(row => row.label === "alpha");
+  assert.equal(meter.lastKnown, true);
+  assert.equal(meter.observedAtMs, NOW);
+  assert.equal(meter.weekUsedPercent, 50);
+  assert.equal(meter.countsTowardPool, false);
+  assert.deepEqual(meter.machines, {});
+  assert.equal(missed.lastKnownPace.pace4h.windowEndMs, NOW);
+  await assert.rejects(runCli(["cluster", "status", "--record-pace", "--home", home], deps), /--json --record-pace/);
+});
+
+test("the provider decision and the 95% local Codex reserve remain independent", () => {
+  const seats = [94, 95, 98, 100].map(usedPercent => ({
+    ...codex(String(usedPercent), "ready"),
+    usage: { ok: true, allowed: true, observedAtMs: NOW, windows: [{ label: "Week", usedPercent, resetAt: NOW + DAY }] },
+  }));
+  seats.push({ ...seats[0], label: "denied", usage: { ...seats[0].usage, allowed: false } });
+  const pool = buildClusterPools([{ name: "m5", view: { accounts: seats } }], { nowMs: NOW }).codex;
+  const account = label => pool.accountRows.find(row => row.label === label);
+  assert.equal(account("94").exclusionReason, null);
+  for (const label of ["95", "98"]) {
+    assert.equal(account(label).status, "limited");
+    assert.equal(account(label).providerAllowed, true);
+    assert.equal(account(label).exclusionReason, "local_reserve");
+  }
+  assert.equal(account("100").exclusionReason, "provider_limit");
+  assert.equal(account("denied").exclusionReason, "provider_limit");
+  assert.equal(account("denied").providerAllowed, false);
+  assert.equal(account("94").weeklyOnly, false);
 });

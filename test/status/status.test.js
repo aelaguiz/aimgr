@@ -94,7 +94,10 @@ test("status reports Antigravity grant state, launch readiness and shared labels
   assert.deepEqual({ readings, accountRows: agyAccounts }, {
     readings: "this machine",
     accountRows: agy.connections.map((connection) => ({
-      ...connection, observation: null, money: { kind: "none", state: "unavailable", credits: null },
+      ...connection, observedAtMs: null, plan: null, weight: null, subscriptionVerified: false,
+      weekUsedPercent: null, weekResetAt: null, sessionUsedPercent: null, sessionResetAt: null,
+      providerAllowed: null, exclusionReason: null,
+      observation: null, money: { kind: "none", state: "unavailable", credits: null },
     })),
   });
   assert.deepEqual({ measured, capacity, returns24h: returns["24h"] }, { measured: 0, capacity: 0, returns24h: 0 });
