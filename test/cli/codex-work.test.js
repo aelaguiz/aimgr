@@ -802,3 +802,147 @@ test("native helpers retain their Work assignment and account only on the held C
     assert.equal(readOwner(staleId), null);
   }
 });
+
+// A start that stops before Codex runs leaves <nonce>.start-stage.json naming
+// its stage and a fixed reason, with no account, task, host or credential.
+async function stagedStart(t, { duty = "maker", prepare, fetchWork, spawn, before, claimed, until } = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-stage-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = claimFixture(root);
+  const grantFile = path.join(root, "host-grant");
+  fs.writeFileSync(grantFile, "fixture-host-grant-0".repeat(2), { mode: 0o600 });
+  const nonce = randomUUID();
+  const receipt = path.join(root, nonce + ".json");
+  const reservation = reservationEnv(receipt, { work: "W-19", actor: "M-9", label: "alpha", model: "gpt-6.3",
+    effort: "high", ...(until ? { until_ms: until } : {}) });
+  const binding = JSON.parse(reservation.POD_WORK_OWNER_BINDING);
+  if (claimed) await claimWorkLaunch(store, binding);
+  let error = null;
+  try {
+    await runCodexWork({
+      positional: ["codex", "__work-run", "alpha", receipt, "gpt-6.3", "high"], opts: {}, homeDir: root,
+      env: { PD_FOR: "W-19", PD_OWNER_POD: "POD-7", PD_OWNER_SEAT: "engineer", PD_OWNER_MEMBER: "M-9",
+        PD_LAUNCH_KIND: "pod_seat", ...reservation,
+        POD_WORK_HOST_START_CHECK: JSON.stringify({ origin: "https://fixture.invalid", grant_file: grantFile, duty }) },
+      connectRedisStoreImpl: async () => store,
+      setExitCode: assert.fail,
+      fetchWorkAuthorityImpl: fetchWork ?? (async () => ({ ok: true, status: 200,
+        json: async () => ({ allowed: true, company: "fixture", host: "local" }) })),
+      runCodexInteractiveImpl: options => runCodexInteractive({
+        ...options, ownerFlushIntervalMs: 0,
+        async beforeNativeSpawn() {
+          const assignment = await options.beforeNativeSpawn();
+          before?.();
+          return assignment;
+        },
+        prepareInvocation: async () => ({ command: "never-executed", args: [], entries: [],
+          cwd: options.cwd, closeEnvironment() {}, close() {} }),
+        spawnImpl: spawn ?? (() => {
+          const child = new EventEmitter();
+          child.pid = 301;
+          queueMicrotask(() => {
+            child.emit("spawn");
+            assert.equal(options.onNativeSession({ cwd: options.cwd, sessionId: randomUUID(), createdAtMs: Date.now() }), true);
+            child.emit("close", 0);
+          });
+          return child;
+        }),
+      }),
+    }, { prepare: prepare ?? (async (_, label) => ({ label, accountId: "opaque-account" })) });
+  } catch (caught) { error = caught; }
+  const stageFile = path.join(root, nonce + ".start-stage.json");
+  const text = fs.readFileSync(stageFile, "utf8");
+  assert.equal(fs.statSync(stageFile).mode & 0o777, 0o600);
+  for (const secret of ["alpha", "W-19", "M-9", "fixture", "opaque-account", "grant", "Check the first", "gpt-6.3"]) {
+    assert(!text.includes(secret), `stage record leaked ${secret}`);
+  }
+  const record = JSON.parse(text);
+  assert.equal(record.nonce, nonce);
+  assert(!Number.isNaN(Date.parse(record.at)));
+  const unsubmittedFile = path.join(root, nonce + ".unsubmitted.json");
+  const unsubmitted = fs.existsSync(unsubmittedFile) ? JSON.parse(fs.readFileSync(unsubmittedFile)) : null;
+  if (unsubmitted) assert.deepEqual(unsubmitted, { nonce, owner_binding: binding });
+  const { nonce: _, at: __, ...stage } = record;
+  return { error, stage, unsubmitted, store };
+}
+
+test("a start stopped while preparing its account records the account stage and reason", async t => {
+  const noAllowance = await stagedStart(t, { prepare: async () => requireSubscriptionAllowance({ ok: true, plan: "pro",
+    allowed: false, managedWindowUsage: { short: 10, week: 10 }, creditsExplicitlyOff: true }) });
+  assert.match(noAllowance.error.message, /lacks verified subscription allowance/);
+  assert.deepEqual(noAllowance.stage, { stage: "account", reason: "no_allowance" });
+  assert.notEqual(noAllowance.unsubmitted, null);
+  const unknown = await stagedStart(t, { prepare: async () => { throw new Error("redis://user:secret@host refused"); } });
+  assert.deepEqual(unknown.stage, { stage: "account", reason: "account_failed" });
+  const wrong = await stagedStart(t, { prepare: async () => ({ label: "alpha", accountId: "api-provider:openai" }) });
+  assert.deepEqual(wrong.stage, { stage: "account", reason: "wrong_account" });
+});
+
+test("a start whose reservation expires after its claim records the reservation stage", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const until = now + 60_000;
+  const { error, stage, store } = await stagedStart(t, { until, before: () => { now = until; }, spawn: assert.fail });
+  assert.match(error.message, /expired before native launch/);
+  assert.equal(stage.stage, "reservation");
+  assert.equal(stage.reason, "expired");
+  assert.equal(stage.start_current.outcome, "confirmed");
+  assert.equal(store.client.values.size, 0);
+});
+
+test("a start whose launch is already claimed records the claim stage", async t => {
+  const { error, stage, unsubmitted } = await stagedStart(t, { claimed: true, fetchWork: assert.fail, spawn: assert.fail });
+  assert.match(error.message, /already has an AI Manager claim/);
+  assert.deepEqual(stage, { stage: "claim", reason: "already_claimed" });
+  assert.equal(unsubmitted, null);
+});
+
+test("the start-current check records refused, unreachable and timed-out outcomes with their time", async t => {
+  const refused = await stagedStart(t, { duty: "lead", spawn: assert.fail,
+    fetchWork: async () => ({ ok: true, status: 200, json: async () => ({ allowed: false, company: "fixture", host: "local" }) }) });
+  assert.match(refused.error.message, /did not confirm this reservation is current/);
+  assert.equal(refused.unsubmitted, null);
+  assert.deepEqual({ ...refused.stage, start_current: { ...refused.stage.start_current, elapsed_ms: 0 } },
+    { stage: "start_current", reason: "refused",
+      start_current: { outcome: "refused", elapsed_ms: 0, limit_ms: 3000, http_status: 200 } });
+  const busy = await stagedStart(t, { spawn: assert.fail, fetchWork: async () => ({ ok: false, status: 503 }) });
+  assert.equal(busy.stage.reason, "refused");
+  assert.equal(busy.stage.start_current.http_status, 503);
+  assert.notEqual(busy.unsubmitted, null);
+  const unreachable = await stagedStart(t, { spawn: assert.fail,
+    fetchWork: async () => { throw new TypeError("fetch failed: getaddrinfo fixture.invalid"); } });
+  assert.match(unreachable.error.message, /could not confirm the current reservation/);
+  assert.equal(unreachable.stage.reason, "unreachable");
+  assert.equal(unreachable.stage.start_current.outcome, "unreachable");
+  assert.equal("http_status" in unreachable.stage.start_current, false);
+  // The real three-second signal, as a database stall under load would meet it.
+  const slow = await stagedStart(t, { spawn: assert.fail, fetchWork: (_, request) => new Promise((_, reject) =>
+    request.signal.addEventListener("abort", () => reject(request.signal.reason))) });
+  assert.equal(slow.stage.reason, "timed_out");
+  assert.equal(slow.stage.start_current.outcome, "timed_out");
+  assert(slow.stage.start_current.elapsed_ms >= 2_900 && slow.stage.start_current.elapsed_ms < 4_000);
+});
+
+test("a native spawn that never started records the native spawn stage", async t => {
+  const { error, stage, unsubmitted, store } = await stagedStart(t, { spawn: () => {
+    const child = new EventEmitter();
+    queueMicrotask(() => { child.emit("error", new Error("spawn codex ENOENT")); child.emit("close", 1); });
+    return child;
+  } });
+  assert.match(error.message, /ENOENT/);
+  assert.equal(stage.stage, "native_spawn");
+  assert.equal(stage.reason, "spawn_failed");
+  assert.equal(stage.start_current.outcome, "confirmed");
+  assert.notEqual(unsubmitted, null);
+  assert.equal(store.client.values.size, 0);
+});
+
+test("a start that reaches Codex records its confirmed start-current time once", async t => {
+  const { error, stage, unsubmitted } = await stagedStart(t);
+  assert.equal(error, null);
+  assert.equal(unsubmitted, null);
+  assert.equal(stage.stage, "submitted");
+  assert.equal(stage.reason, "agent_started");
+  assert.equal(stage.start_current.outcome, "confirmed");
+  assert(Number.isInteger(stage.start_current.elapsed_ms));
+});

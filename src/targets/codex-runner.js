@@ -181,7 +181,7 @@ export async function runCodexInteractive({
     launchedAtMs = Date.now();
     helperLaunch = captureHelperLaunch(effectiveEnv, launchedAtMs);
     if (nativeSpawnDeadlineMs !== undefined && Date.now() >= nativeSpawnDeadlineMs) {
-      throw new Error("The Work reservation expired before native launch.");
+      throw Object.assign(new Error("The Work reservation expired before native launch."), { code: "WORK_RESERVATION_EXPIRED" });
     }
     spawnAttempted = true;
     child = spawnImpl(invocation.command, invocation.args, {

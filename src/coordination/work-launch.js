@@ -28,8 +28,12 @@ export async function claimWorkLaunch(store, binding) {
     keys: [key],
     arguments: [String(binding.until_ms), owner],
   });
-  if (result === -1) throw new Error("The Work reservation expired before native launch.");
-  if (result === 0) throw new Error("This Work launch already has an AI Manager claim.");
+  if (result === -1) {
+    throw Object.assign(new Error("The Work reservation expired before native launch."), { code: "WORK_RESERVATION_EXPIRED" });
+  }
+  if (result === 0) {
+    throw Object.assign(new Error("This Work launch already has an AI Manager claim."), { code: "WORK_LAUNCH_ALREADY_CLAIMED" });
+  }
   if (result !== 1) throw new Error("AI Manager could not claim this Work launch.");
   return { key, owner };
 }
