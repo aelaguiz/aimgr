@@ -51,7 +51,7 @@ export function selectAgyMacBundle({ store = agyBundleStore() } = {}) {
     const approvedAt = Date.parse(manifest?.approval?.approvedAt);
     const file = manifest?.files?.agy;
     if (manifest?.entrypoint !== "agy" || manifest.platform !== "darwin" || manifest.arch !== "arm64"
-      || manifest.approval.kind !== "normal-use" || !Number.isFinite(approvedAt)
+      || manifest.approval?.kind !== "normal-use" || !Number.isFinite(approvedAt)
       || !Number.isSafeInteger(file?.size) || !/^[a-f0-9]{64}$/.test(file.sha256 ?? "")) continue;
     if (!newest || approvedAt >= newest.approvedAt) newest = { name, approvedAt, file, version: String(manifest.version) };
   }

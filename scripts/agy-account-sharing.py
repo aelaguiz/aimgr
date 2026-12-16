@@ -60,10 +60,13 @@ def check(command, log, console, plan_screen=False, api_key=False):
     if pid == 0:
         try:
             fcntl.ioctl(0, termios.TIOCSWINSZ, size)
-            try:
-                os.set_inheritable(3, True)  # The Linux launcher reads its environment here.
-            except OSError:
-                pass
+            if sys.platform == 'darwin':
+                # sandbox-exec starts Google's client directly, so give it the
+                # staged environment and none of this Python process's own.
+                staged = os.pread(3, os.fstat(3).st_size, 0).decode().split('\0')
+                os.close(3)
+                os.execve(command[0], command, dict(entry.split('=', 1) for entry in staged if entry))
+            os.set_inheritable(3, True)  # The Linux launcher reads its environment here.
             os.execv(command[0], command)
         finally:
             os._exit(125)

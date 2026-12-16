@@ -34,7 +34,7 @@ test("the policy keeps Google's client to its work folders, one route and no hos
   assert.ok(policy.includes('(allow network-outbound (remote tcp4 "localhost:40123"))'));
   // Tools leave the sandbox; the client cannot run anything it downloaded or another bundle.
   assert.ok(policy.includes(`(allow process-exec (require-not (literal "${artifact.command}")) (with no-sandbox))`));
-  assert.ok(policy.includes(`(deny process-exec (subpath "/bundles")(subpath "${account}"))`));
+  assert.ok(policy.includes(`(deny process-exec (subpath "/bundles")(subpath "/opt/aimgr-agy-runtime")(subpath "${account}"))`));
   assert.ok(!policy.includes("/etc/hosts"));
   assert.ok(!policy.includes('(literal "/dev/tty")'));
 });
@@ -57,9 +57,10 @@ test("a model-only run keeps every tool inside the sandbox", () => {
 test("each operation starts Google's client with its fixed arguments and a filtered environment", t => {
   const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-mac-")));
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
-  const request = { artifact, homeDir, account: `${homeDir}/.aimgr/agy/work/home`, workspace: scratch, scratch, httpsFilter: filter,
+  const request = { artifact, account: `${homeDir}/.aimgr/agy/work/home`, workspace: scratch, scratch, httpsFilter: filter,
     env: { TERM: "xterm", PATH: "/caller/bin", AIMGR_AGY_TOOL_X: "1", GEMINI_API_KEY: "key", HTTPS_PROXY: "http://ambient.invalid", SECRET: "no" } };
-  const launch = operation => agyMacosLaunch({ ...request, operation, nativeArgs: operation === "run" ? ["--print=hi"] : [] }, { stockHosts: false });
+  const fixed = { stockHosts: false, home: homeDir };
+  const launch = operation => agyMacosLaunch({ ...request, operation, nativeArgs: operation === "run" ? ["--print=hi"] : [] }, fixed);
   const vendorArgs = operation => launch(operation).args.slice(3);
   assert.deepEqual(launch("run").args.slice(0, 1).concat(launch("run").args[2]), ["-p", artifact.command]);
   assert.equal(launch("run").command, "/usr/bin/sandbox-exec");
@@ -82,17 +83,24 @@ test("each operation starts Google's client with its fixed arguments and a filte
   assert.equal(launch("usage").env.AIMGR_AGY_TOOL_X, undefined);
   assert.equal(launch("usage").stdinClosed, true);
   assert.equal(launch("terminal").stdinClosed, false);
-  const proxied = agyMacosLaunch({ ...request, operation: "run", httpsFilter: undefined, proxyUrl: "socks5h://127.0.0.1:1080", nativeArgs: ["--print=hi"] }, { stockHosts: false });
+  const proxied = agyMacosLaunch({ ...request, operation: "run", httpsFilter: undefined, proxyUrl: "socks5h://127.0.0.1:1080", nativeArgs: ["--print=hi"] }, fixed);
   assert.equal(proxied.env.ALL_PROXY, "socks5h://127.0.0.1:1080");
   assert.equal(proxied.env.NO_PROXY, "play.googleapis.com");
 
-  assert.throws(() => agyMacosLaunch({ ...request, operation: "run", httpsFilter: undefined }), /exactly one protected network route/);
-  assert.throws(() => agyMacosLaunch({ ...request, operation: "run", proxyUrl: "socks5h://127.0.0.1:1080" }), /exactly one protected network route/);
-  assert.throws(() => agyMacosLaunch({ ...request, operation: "run", httpsFilter: undefined, proxyUrl: "socks5h://proxy.example:1080" }), /local listener/);
-  for (const workspace of ["/", path.dirname(homeDir), `${homeDir}/.aimgr/accounts`, "/usr/local", "/bundles/reviewed"]) {
-    assert.throws(() => agyMacosLaunch({ ...request, operation: "run", workspace }), /cannot use .* as a work folder/, workspace);
+  assert.throws(() => agyMacosLaunch({ ...request, operation: "run", httpsFilter: undefined }, fixed), /exactly one protected network route/);
+  assert.throws(() => agyMacosLaunch({ ...request, operation: "run", proxyUrl: "socks5h://127.0.0.1:1080" }, fixed), /exactly one protected network route/);
+  assert.throws(() => agyMacosLaunch({ ...request, operation: "run", httpsFilter: undefined, proxyUrl: "socks5h://proxy.example:1080" }, fixed), /local listener/);
+  // A work folder is compared as the filesystem spells it: /USR is /usr, and the home directory in capitals is still home.
+  const shouted = path.join(path.dirname(homeDir), path.basename(homeDir).toUpperCase());
+  const insensitive = fs.existsSync(shouted);
+  for (const workspace of ["/", path.dirname(homeDir), `${homeDir}/.aimgr/accounts`, "/usr/local", "/bundles/reviewed", ...(insensitive ? ["/USR/local"] : [])]) {
+    assert.throws(() => agyMacosLaunch({ ...request, operation: "run", workspace }, fixed), /cannot use .* as a work folder/, workspace);
   }
-  assert.doesNotThrow(() => agyMacosLaunch({ ...request, operation: "terminal", workspace: homeDir }, { stockHosts: false }));
+  for (const workspace of [homeDir, ...(insensitive ? [shouted] : [])]) {
+    assert.ok(!agyMacosLaunch({ ...request, operation: "terminal", workspace }, fixed).args[1].includes(`(subpath "${homeDir}")`), workspace);
+  }
+  // The old administrator copy of Google's client cannot be started from inside the sandbox.
+  assert.ok(launch("run").args[1].includes('(subpath "/opt/aimgr-agy-runtime")'));
 });
 
 test("macOS runs the newest approved bundle in the bundle folder", t => {
@@ -113,6 +121,8 @@ test("macOS runs the newest approved bundle in the bundle folder", t => {
   bundle("test-only", "2026-12-20T00:00:00Z", { approval: { kind: "offsite-test", approvedAt: "2026-12-20T00:00:00Z" } });
   bundle("claude", "2026-12-20T00:00:00Z", { entrypoint: "claude" });
   fs.writeFileSync(path.join(store, "notes.json"), "{}");
+  fs.mkdirSync(path.join(store, "half-written"));
+  fs.writeFileSync(path.join(store, "half-written/approval.json"), '{"entrypoint":"agy","platform":"darwin","arch":"arm64"}');
   assert.deepEqual(selectAgyMacBundle({ store }), { platform: "darwin", arch: "arm64", version: "1.1.0", bundle: "1.1.0",
     command: path.join(store, "1.1.0/agy"), store, vendorSha256: "0".repeat(64) });
   // A file that is not the approved size is refused rather than run.

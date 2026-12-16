@@ -163,16 +163,16 @@ async function readStatusReport(child, signalChild) {
 /** How one launch starts Google's client inside its privacy policy. On macOS
  * that is sandbox-exec with the policy AIM generates. On Linux it is the
  * administrator-installed launcher, which reads the environment from fd 3. */
-function nativeLaunch({ platform, route, artifact, operation, homeDir, home, workspace, scratch, roots, vendorEnv, nativeArgs }) {
+function nativeLaunch({ platform, route, artifact, operation, home, workspace, scratch, roots, vendorEnv, nativeArgs }) {
   if (platform === "darwin") {
-    return agyMacosLaunch({ operation, artifact, homeDir, account: home, workspace, scratch, roots, env: vendorEnv,
+    return agyMacosLaunch({ operation, artifact, account: home, workspace, scratch, roots, env: vendorEnv,
       proxyUrl: route.proxyUrl, httpsFilter: route.httpsFilter, nativeArgs });
   }
   return { command: route.command, args: route.args, env: { PATH: "/usr/bin:/bin" }, envFd: stageLaunchEnvironment(vendorEnv, scratch) };
 }
 
 /** Sign-in inherits the terminal. ACP keeps its protocol on separate pipes. */
-async function checkAgyAccount({ planOwner, artifact, config, label, profileRef, platform, home, homeDir, env, geminiApiKey, isInteractive, prepareRoute, spawnImpl }) {
+async function checkAgyAccount({ planOwner, artifact, config, label, profileRef, platform, home, env, geminiApiKey, isInteractive, prepareRoute, spawnImpl }) {
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
   let fd, route;
   try {
@@ -180,15 +180,17 @@ async function checkAgyAccount({ planOwner, artifact, config, label, profileRef,
     route = await prepareRoute({ config, label, profileRef, artifact, args, platform });
     const vendorEnv = nativeEnvironment({ ...env, TERM: "xterm-256color" }, home, route.proxyUrl, route.httpsFilter);
     if (geminiApiKey) vendorEnv.GEMINI_API_KEY = geminiApiKey;
-    const launch = nativeLaunch({ platform, route, artifact, operation: "sharing", homeDir, home, workspace: scratch, scratch, roots: [], vendorEnv, nativeArgs: [] });
-    fd = launch.envFd;
+    const launch = nativeLaunch({ platform, route, artifact, operation: "sharing", home, workspace: scratch, scratch, roots: [], vendorEnv, nativeArgs: [] });
+    // The checker is a Python process with variables of its own (macOS adds
+    // SDKROOT and others), so it gives the client this environment from fd 3.
+    fd = launch.envFd ?? stageLaunchEnvironment(launch.env, scratch);
     const checker = fileURLToPath(new URL("../../scripts/agy-account-sharing.py", import.meta.url));
     const checkArgs = planOwner ? ["--plan-screen"] : geminiApiKey ? ["--api-key"] : [];
     const stdio = planOwner ? ["ignore", "pipe", "ignore"] : [isInteractive ? "inherit" : "ignore", "ignore", "inherit"];
     const child = spawnImpl("/usr/bin/python3", ["-I", checker, scratch, ...checkArgs, launch.command, ...launch.args], {
-      cwd: scratch, env: launch.env, stdio: [...stdio, ...(fd === undefined ? [] : [fd])],
+      cwd: scratch, env: { PATH: "/usr/bin:/bin" }, stdio: [...stdio, fd],
     });
-    if (fd !== undefined) fs.closeSync(fd);
+    fs.closeSync(fd);
     fd = undefined;
     if (planOwner) {
       const reading = readAgyPlanScreen(child.stdout, planOwner).catch(() => null).finally(() => {
@@ -258,10 +260,10 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   if (operation === "plan") {
     const planOwner = agyGrantOwner(home);
     if (!planOwner) return { exitCode: 1 };
-    return checkAgyAccount({ planOwner, artifact, config, label, profileRef, platform, home, homeDir, env, prepareRoute, spawnImpl });
+    return checkAgyAccount({ planOwner, artifact, config, label, profileRef, platform, home, env, prepareRoute, spawnImpl });
   }
   if (geminiApiKey || ["run", "import", "resume"].includes(operation)) {
-    const sharing = await verifySharing({ artifact, config, label, profileRef, platform, home, homeDir, env, geminiApiKey, isInteractive, prepareRoute, spawnImpl });
+    const sharing = await verifySharing({ artifact, config, label, profileRef, platform, home, env, geminiApiKey, isInteractive, prepareRoute, spawnImpl });
     if (sharing.exitCode !== 0) return sharing;
   }
   const project = (privateWorkspace || modelOnly) ? null : fs.realpathSync(cwd);
@@ -305,7 +307,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     route = await prepareRoute({ config, label, profileRef, artifact, args: launcherArgs, platform });
     const vendorEnv = nativeEnvironment(env, home, route.proxyUrl, route.httpsFilter);
     if (geminiApiKey) vendorEnv.GEMINI_API_KEY = geminiApiKey;
-    const launch = nativeLaunch({ platform, route, artifact, operation: launcherOperation, homeDir, home, workspace, scratch, roots,
+    const launch = nativeLaunch({ platform, route, artifact, operation: launcherOperation, home, workspace, scratch, roots,
       vendorEnv: tools ? toolEnvironment(env, vendorEnv, scratch) : vendorEnv, nativeArgs });
     envFd = launch.envFd;
     if (login) {

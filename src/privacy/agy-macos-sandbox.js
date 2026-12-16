@@ -10,6 +10,8 @@ import path from "node:path";
  * route, no other credentials. */
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+// Where Macs kept Google's client before AIM ran it from the bundle folder.
+const FORMER_RUNTIME = "/opt/aimgr-agy-runtime";
 const TOOL_PERMISSIONS = "--dangerously-skip-permissions";
 const TOOL_SANDBOX = "--sandbox=false";
 // Host stores of Google and other AIM-managed credentials.
@@ -45,6 +47,15 @@ function ancestors(file) {
 export function hasStockHosts(readFileSync = fs.readFileSync) {
   try { return readFileSync("/private/etc/hosts", "utf8") === stockHostsFile; }
   catch { return false; }
+}
+
+/** The path as the filesystem spells it. macOS matches names without regard
+ * to case, so `/users/me` must compare equal to the home directory it is. */
+function trueCase(file) {
+  for (let existing = file, rest = ""; ; rest = path.join(path.basename(existing), rest), existing = path.dirname(existing)) {
+    try { return path.join(fs.realpathSync.native(existing), rest); }
+    catch { if (existing === "/") return file; }
+  }
 }
 
 /** A work folder never grants the home directory, AIM's state or a system tree. */
@@ -91,9 +102,9 @@ export function agyMacosPolicy({ vendor, bundleStore, home, account, workspace, 
     // Ordinary tools leave Seatbelt when they start, as in the Claude launcher.
     policy += `(allow process-exec (require-not ${rule("literal", vendor)}) (with no-sandbox))\n`;
   }
-  // Only sandbox-exec and Google's client itself may start Google's client,
-  // and nothing in its writable account home or beside it can run.
-  policy += `(deny process-exec ${rule("subpath", bundleStore)}${rule("subpath", account)})`
+  // Only sandbox-exec and Google's client itself may start Google's client.
+  // No other copy of it, and nothing in its writable account home, can run.
+  policy += `(deny process-exec ${rule("subpath", bundleStore)}${rule("subpath", FORMER_RUNTIME)}${rule("subpath", account)})`
     + `(with-filter (require-any ${rule("process-path", SANDBOX_EXEC)}${rule("process-path", vendor)})`
     + ` (allow process-exec ${rule("literal", vendor)}))\n`
     + `(deny file-read* file-write* (require-all ${rule("subpath", aimgr)} (require-not ${rule("subpath", account)})))\n`
@@ -174,11 +185,15 @@ function localPort(url, pattern) {
 
 /** The command, arguments and environment that start Google's client inside
  * the policy. `artifact` is the selected bundle; `env` is the client's staged
- * environment, of which only terminal settings and the tool hand-off survive. */
-export function agyMacosLaunch({ operation, artifact, homeDir = os.homedir(), account, workspace, scratch, roots = [], env = {},
-  proxyUrl, httpsFilter, nativeArgs = [] }, { stockHosts } = {}) {
-  const home = fs.realpathSync(homeDir);
+ * environment, of which only terminal settings and the tool hand-off survive.
+ * Pass exactly `env` to the client: a parent's own variables are not for it. */
+export function agyMacosLaunch({ operation, artifact, account, scratch, env = {}, proxyUrl, httpsFilter, nativeArgs = [], ...paths },
+  { stockHosts, home = fs.realpathSync.native(os.userInfo().homedir) } = {}) {
+  // `home` is always the signed-in user's own, whatever --home or $HOME say:
+  // its credential stores are what the policy keeps from Google's client.
   const aimgr = path.join(home, ".aimgr");
+  const workspace = trueCase(paths.workspace);
+  const roots = (paths.roots ?? []).map(trueCase);
   const { command: vendor, store: bundleStore } = artifact;
   if (!proxyUrl === !httpsFilter) throw new Error("Antigravity needs exactly one protected network route.");
   if (workspace !== home) assertWorkPath(workspace, home, aimgr, bundleStore);
