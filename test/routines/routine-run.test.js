@@ -393,14 +393,14 @@ function makeInteractiveRuntime({
   };
 }
 
-async function prepareQueuedWorker(home, definition = routineDefinition(home)) {
+async function prepareQueuedWorker(home, definition = routineDefinition(home), { manual = true } = {}) {
   const routine = configure(home, definition);
   const calls = [];
   const output = JSON.parse(await runCli([
-    "routine", "run", "demo", "--manual", "--json", "--home", home,
+    "routine", "run", "demo", ...(manual ? ["--manual"] : []), "--json", "--home", home,
   ], {
     env: { HOME: home },
-    routineNow: new Date(2026, 7, 15, 12, 34, 0),
+    routineNow: manual ? new Date(2026, 7, 15, 12, 34, 0) : new Date(2026, 7, 15, 7, 0, 0),
     routineAimCommand: ["fake-aim"],
     spawnSyncImpl: fakeParentSpawn(calls, home),
     routineWorkspaceMoveImpl: fakeWorkspaceMove,
@@ -1115,7 +1115,7 @@ function claudeWorkerContext(home, receipt, runtime) {
 
 test("Claude opens one interactive session before the task runs, and keeps it through completion and follow-up", async () => {
   const home = mkTempHome();
-  const { receipt } = await prepareQueuedWorker(home, claudeDefinition(home));
+  const { receipt } = await prepareQueuedWorker(home, claudeDefinition(home), { manual: false });
   const runtime = makeClaudeRuntime(home);
   const context = claudeWorkerContext(home, receipt, runtime);
   const worker = executeRoutineWorker(context);
@@ -1126,6 +1126,7 @@ test("Claude opens one interactive session before the task runs, and keeps it th
   assert.equal(fs.existsSync(path.join(home, ".aimgr", "routine-locks", "demo")), true);
   assert.equal(fs.existsSync(path.join(home, ".aimgr", "routine-bootstrap.lock")), false);
   const launch = runtime.calls[0];
+  assert.equal(launch.launchKind, "scheduled_job");
   assert.deepEqual(launch.args.slice(0, 5), ["--model", "claude-fable-5-1", "--effort", "xhigh", "--dangerously-skip-permissions"]);
   assert.equal(launch.args.includes("--print"), false);
   assert.equal(launch.args.includes("--resume"), false);
@@ -1164,6 +1165,7 @@ test("Claude API failure leaves the interactive UI and account available for the
   const context = claudeWorkerContext(home, receipt, runtime);
   const worker = executeRoutineWorker(context);
   await waitUntil(() => runtime.active, "Claude UI did not start");
+  assert.equal(runtime.calls[0].launchKind, "manual_routine");
   runtime.emit("UserPromptSubmit", { promptSha256: receipt.prompt.effectiveSha256 });
   runtime.emit("StopFailure", { error: "rate_limit" });
   await waitUntil(() => JSON.parse(fs.readFileSync(receipt.receiptPath)).initialTurn?.status === "error", "failure not recorded");

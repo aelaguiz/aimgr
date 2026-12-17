@@ -34,12 +34,12 @@ function evidenceFile(context, sessionId) {
     "launch-evidence", sessionId, `${context.launchId}.json`);
 }
 
-test("a Claude launch without hooks or owner uses the running child's native PID registration", async t => {
+async function recordClaudeLaunch(t, launchKind) {
   const homeDir = await temporaryHome(t, "m5");
   const config = path.join(homeDir, ".claude");
   await fs.mkdir(path.join(config, "sessions"), { recursive: true });
   const sessionId = randomUUID(), pid = process.pid;
-  const context = captureLaunch({ runtime: "claude", homeDir, env: {}, mode: "interactive", terminal: true });
+  const context = captureLaunch({ runtime: "claude", homeDir, env: {}, mode: "interactive", terminal: true, launchKind });
   const registration = path.join(config, "sessions", `${pid}.json`);
   await fs.writeFile(registration, JSON.stringify({ sessionId, pid, startedAt: context.launchedAtMs - 1 }));
   assert.equal(readClaudeProcessSession(pid, config, context.launchedAtMs), null);
@@ -51,10 +51,22 @@ test("a Claude launch without hooks or owner uses the running child's native PID
   assert.equal(evidence.host, "m5");
   assert.equal(evidence.fleet_host, true);
   assert.equal(evidence.owner_declared, false);
+  assert.equal(evidence.launch_mode, "interactive");
   assert.equal(evidence.terminal, true);
   assert.equal(evidence.parent_session_id, undefined);
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   await readWhenWritten(path.join(homeDir, ".aimgr", "session-owners", "local-process", `${pid}.json`));
+  return evidence;
+}
+
+test("an anonymous interactive Claude launch uses the child's native PID registration", async t => {
+  const evidence = await recordClaudeLaunch(t);
+  assert.equal(evidence.launch_kind, undefined);
+});
+
+test("a scheduled interactive Claude launch records its role without hooks or an owner", async t => {
+  const evidence = await recordClaudeLaunch(t, "scheduled_job");
+  assert.equal(evidence.launch_kind, "scheduled_job");
 });
 
 test("a stripped shell gets its nearest proven native process as immediate mixed-runtime parent", async t => {

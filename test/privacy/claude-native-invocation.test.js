@@ -102,6 +102,21 @@ test("native preparation admits, validates exact composed bytes, then transfers 
   assert.equal(fs.existsSync(prepared.retainedPaths.scratch), false);
 });
 
+test("a scheduled Claude launch supplies its role only to the launch observer", async t => {
+  const f = fixture(t);
+  f.options.preparedLaunch.userHomeDir = f.root;
+  const prepared = await prepareClaudeNativeInvocation({
+    ...f.options, args: ["task"], launchKind: "scheduled_job",
+  });
+  try {
+    assert.equal(prepared.launchEvidence.context.launchKind, "scheduled_job");
+    assert.equal(prepared.environment.PD_LAUNCH_KIND, undefined);
+    assert.equal(prepared.args.includes("scheduled_job"), false);
+  } finally {
+    prepared.disposeBeforeStart();
+  }
+});
+
 const budgetKey = "sk-ant-api03-synthetic-workspace-key-0123456789";
 
 function budgetFixture(t) {

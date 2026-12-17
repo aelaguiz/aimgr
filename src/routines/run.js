@@ -1038,7 +1038,9 @@ export async function executeRoutineWorker(context) {
         const parkController = new AbortController();
         const claudeSignal = launch.signal ? AbortSignal.any([launch.signal, parkController.signal]) : parkController.signal;
         const interactiveExit = Promise.resolve().then(() => (context.runClaudeCliImpl ?? runClaudeCli)({
-          ...interactiveLaunch, signal: claudeSignal, args: [...interactiveLaunch.args, "--", effectivePrompt],
+          ...interactiveLaunch,
+          launchKind: receipt.manual ? "manual_routine" : "scheduled_job",
+          signal: claudeSignal, args: [...interactiveLaunch.args, "--", effectivePrompt],
         })).then((result) => { exited = true; return result; }, (error) => {
           exited = true;
           return { status: 1, error };

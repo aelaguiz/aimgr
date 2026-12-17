@@ -103,7 +103,7 @@ export async function prepareClaudeNativeInvocation({
   preparedLaunch, args, env, cwd, readRoots, updateRoots,
   workingDirectories = claudeWorkingDirectories,
   expectedIdentity, budgetApiKey, requiredHooks = {},
-  modelOnly = false, serviceName,
+  modelOnly = false, serviceName, launchKind,
   stdoutIsTTY = Boolean(process.stdout.isTTY),
   admitArtifact = admitClaudeArtifact, inspectManagedPolicy = inspectClaudeManagedPolicy,
   validateSnapshot = validateClaudeSettingsSnapshot,
@@ -241,7 +241,7 @@ export async function prepareClaudeNativeInvocation({
       !parsed.options.some(option => ["--version", "-v", "--help", "-h"])
       ? { configDir, persistence: !modelOnly && !noPersistence, jsonResult,
         context: captureLaunch({ runtime: "claude", env, homeDir: preparedLaunch.userHomeDir, terminal,
-          mode: serviceName ? "service" : terminal ? "interactive" : "headless", operation, serviceName }) }
+          mode: serviceName ? "service" : terminal ? "interactive" : "headless", operation, serviceName, launchKind }) }
       : undefined;
     environmentFd = stageClaudeLaunchEnvironment(environment, scratch);
     const combinedReads = modelOnly
