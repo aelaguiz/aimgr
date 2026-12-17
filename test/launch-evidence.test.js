@@ -70,6 +70,7 @@ test("a delivery terminal records its route without claiming an owner or saving 
 
 test("an anonymous interactive Claude launch uses the child's native PID registration", async t => {
   const evidence = await recordClaudeLaunch(t);
+  assert.equal(evidence.runtime_delivery, false);
   assert.equal(evidence.launch_kind, undefined);
 });
 

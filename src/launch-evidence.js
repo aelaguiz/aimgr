@@ -305,7 +305,7 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
         recorded_at: new Date(nowMs).toISOString(),
         launch_mode: nativeParent ? "native_subagent" : mode, operation: nativeParent ? "start" : actualOperation,
         terminal: !nativeParent && terminal, owner_declared: ownerDeclared,
-        ...(context.runtimeDelivery ? { runtime_delivery: true } : {}),
+        runtime_delivery: context.runtimeDelivery,
         ...(podInteractive ? { pod_interactive: true } : {}),
         ...(remoteShell ? { remote_shell: true } : {}),
         ...(matching(launchKind, SLUG) ? { launch_kind: launchKind } : {}),
