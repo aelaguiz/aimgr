@@ -25,6 +25,8 @@ export const CODEX_PROMPT_HOOK_MARKER = "POD_RUNTIME_DELIVERY";
 export const CODEX_PROMPT_HOOK_KEY = "/<session-flags>/config.toml:user_prompt_submit:0:0";
 const TIMEOUT_SECONDS = 25;
 const ADHD_PLUGIN = "i-have-adhd@i-have-adhd";
+const SKILL_REFERENCE_PREFIX = "pod-base-i-have-adhd-";
+const SKILL_REFERENCE = /^pod-base-i-have-adhd-([1-9]\d*)-[\da-f-]{36}$/;
 // The key and trust hash above were checked against these native versions.
 export const CODEX_PROMPT_HOOK_VERSIONS = new Set(["0.177.1"]);
 
@@ -69,8 +71,6 @@ function settingsValue(file) {
   try { return parseCodexSettings(text).value ?? {}; }
   catch { throw new Skip(`${file} is not valid TOML`); }
 }
-const settingsHooks = file => settingsValue(file).hooks ?? {};
-
 function definesHooks(hooks) {
   return hooks && typeof hooks === "object" && Object.keys(hooks).some(key => key !== "state");
 }
@@ -96,29 +96,58 @@ function pluginsWithHooks(codexHome) {
 }
 
 // Pod Base already provisions this directory separately for each seat.
-function referenceInstalledSkill(codexHome, cwd) {
+function seatSkills(cwd) {
   try {
     if (!fs.lstatSync(path.join(cwd, ".pod-skills.json")).isFile()) return;
     const parent = path.join(cwd, ".agents");
     const skills = path.join(parent, "skills");
     if (!fs.lstatSync(parent).isDirectory() || !fs.lstatSync(skills).isDirectory()) return;
+    return skills;
+  } catch (error) {
+    if (!error.code) throw error;
+  }
+}
+
+function clearClosedSkillReferences(skills) {
+  if (!skills) return;
+  for (const entry of fs.readdirSync(skills, { withFileTypes: true })) {
+    const owner = entry.isSymbolicLink() && SKILL_REFERENCE.exec(entry.name)?.[1];
+    if (!owner || Number(owner) > 0x7fffffff) continue;
+    try { process.kill(Number(owner), 0); }
+    catch (error) {
+      if (error.code !== "ESRCH") continue;
+      const reference = path.join(skills, entry.name);
+      try {
+        if (fs.lstatSync(reference, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(reference);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+  }
+}
+
+function referenceInstalledSkill(codexHome, skills) {
+  if (!skills) throw new Skip(`${ADHD_PLUGIN} uses a skill outside a provisioned Pod Base skill directory`);
+  try {
     const cache = path.join(codexHome, "plugins", "cache", "i-have-adhd", "i-have-adhd");
     const versions = fs.readdirSync(cache, { withFileTypes: true })
       .filter(entry => entry.isDirectory() && /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/.test(entry.name));
     // Match the native preference for a local install. Avoid projecting
     // a different release if multiple remote versions remain on disk.
     const version = versions.find(entry => entry.name === "local") ?? (versions.length === 1 ? versions[0] : undefined);
-    if (!version) return;
+    if (!version) throw new Skip(`${ADHD_PLUGIN} has no unambiguous installed version`);
     const plugin = path.join(cache, version.name);
     const manifest = JSON.parse(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"));
     if (manifest.name !== "i-have-adhd" || manifest.skills !== "./skills/"
-      || ["apps", "mcpServers", "onboardingSkill", "commands", "agents", "lspServers"].some(key => manifest[key])
-      || [".mcp.json", ".app.json", ".apps.json"].some(file => fs.existsSync(path.join(plugin, file)))) return;
+      || ["apps", "mcpServers", "onboardingSkill", "commands"].some(key => manifest[key])
+      || [".mcp.json", ".app.json", ".apps.json"].some(file => fs.existsSync(path.join(plugin, file)))) {
+      throw new Skip(`${ADHD_PLUGIN} has a different package layout or additional capabilities`);
+    }
     const pluginSkills = path.join(plugin, "skills");
-    if (directories(pluginSkills).join() !== "i-have-adhd") return;
+    if (directories(pluginSkills).join() !== "i-have-adhd") throw new Skip(`${ADHD_PLUGIN} has a different skill set`);
     const installed = fs.realpathSync(path.join(pluginSkills, "i-have-adhd"));
-    if (!fs.statSync(path.join(installed, "SKILL.md")).isFile()) return;
-    const link = path.join(skills, "pod-base-i-have-adhd-" + randomUUID());
+    if (!fs.statSync(path.join(installed, "SKILL.md")).isFile()) throw new Skip(`${ADHD_PLUGIN} has no readable skill`);
+    const link = path.join(skills, `${SKILL_REFERENCE_PREFIX}${process.pid}-${randomUUID()}`);
     fs.symlinkSync(installed, link, "dir");
     return () => {
       // Only remove the alias created by this invocation. Never clean up a
@@ -132,7 +161,7 @@ function referenceInstalledSkill(codexHome, cwd) {
       }
     };
   } catch (error) {
-    if (error instanceof SyntaxError || error.code) return;
+    if (error instanceof SyntaxError || error.code) throw new Skip(`${ADHD_PLUGIN} skill reference could not be prepared (${error.code ?? "invalid manifest"})`);
     throw error;
   }
 }
@@ -179,17 +208,22 @@ export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHo
     throw new Error(`${CODEX_PROMPT_HOOK_ENV} cannot be combined with other hook settings.`);
   }
   try {
+    const skills = seatSkills(remaining.cwd);
+    try { clearClosedSkillReferences(skills); }
+    catch (error) {
+      if (error.code !== "ENOENT") throw new Skip(`the Pod Base skill directory could not be cleaned (${error.code ?? error.message})`);
+    }
     if (!CODEX_PROMPT_HOOK_VERSIONS.has(version)) throw new Skip(`Codex ${version} is not a version this hook was verified on`);
     const policy = managed.find(document => document.value && ["hooks", "plugins"].some(key => Object.hasOwn(document.value, key)));
     if (policy) throw new Skip(`${policy.source} configures hooks or plugins`);
-    return hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir });
+    return hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir, skills });
   } catch (error) {
     if (error instanceof Skip) return { args: launchArgs, skipped: error.message };
     throw error;
   }
 }
 
-function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir }) {
+function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir, skills }) {
   // Machine-wide and managed hooks need no trust, so --enable hooks would run them.
   if (isFile(path.join(systemDir, "hooks.json")) || ["config.toml", "managed_config.toml", "requirements.toml"]
     .some(name => { const value = settingsValue(path.join(systemDir, name)); return Object.hasOwn(value, "hooks") || Object.hasOwn(value, "plugins"); })) {
@@ -219,9 +253,9 @@ function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir
     enabled.set(match[1], match[2] === "true");
   }
   const on = pluginsWithHooks(codexHome).filter(id => (enabled.get(id) ?? enabled.get("_default")) !== false);
-  const releaseSkill = on.length === 1 && on[0] === ADHD_PLUGIN
-    ? referenceInstalledSkill(codexHome, remaining.cwd) : undefined;
-  if (on.length && !releaseSkill) throw new Skip(`plugin ${on.join(", ")} is on and carries hooks Codex would ask to review`);
+  const keepSkill = on.length === 1 && on[0] === ADHD_PLUGIN;
+  if (on.length && !keepSkill) throw new Skip(`plugin ${on.join(", ")} is on and carries hooks Codex would ask to review`);
+  const releaseSkill = keepSkill ? referenceInstalledSkill(codexHome, skills) : undefined;
   return { skipped: null, releaseSkill, args: [
     "--enable", "hooks",
     "-c", `hooks.UserPromptSubmit=[{hooks=[{type="command",command=${JSON.stringify(command)},timeout=${TIMEOUT_SECONDS},additionalContextLimit=0}]}]`,

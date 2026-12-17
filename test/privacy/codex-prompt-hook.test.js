@@ -176,12 +176,19 @@ test("a Pod Base seat keeps the installed skill while its legacy hook is off", (
     assert.equal(fs.readdirSync(skills).length, 1, "another invocation owns its own alias");
     second.releaseSkill();
     assert.deepEqual(fs.readdirSync(skills), []);
+    const stale = "pod-base-i-have-adhd-2147483647-10000000-1000-4000-8000-100000000000";
+    fs.symlinkSync(installed, path.join(skills, stale), "dir");
+    const running = codexPromptHookArgs("/bin/true", args, options);
+    fs.symlinkSync(installed, path.join(skills, stale), "dir");
     const work = codexPromptHookArgs("/bin/true", ["--disable", "hooks", "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false"], options);
     assert.equal(work.skipped, null);
     assert.equal(work.releaseSkill, undefined);
+    assert.equal(fs.lstatSync(path.join(skills, stale), { throwIfNoEntry: false }), undefined);
+    assert.equal(fs.readdirSync(skills).length, 1, "keep the invocation that is still running");
+    running.releaseSkill();
     fs.writeFileSync(path.join(plugin, ".mcp.json"), "{}");
     const pluginWithMcp = codexPromptHookArgs("/bin/true", args, options);
-    assert.match(pluginWithMcp.skipped, /plugin i-have-adhd@i-have-adhd/);
+    assert.match(pluginWithMcp.skipped, /i-have-adhd@i-have-adhd.*additional capabilities/);
     assert.deepEqual(pluginWithMcp.args, args);
     assert.deepEqual(fs.readdirSync(skills), []);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
