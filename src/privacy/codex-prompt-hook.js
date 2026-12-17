@@ -12,12 +12,21 @@ import { parseCodexSettings } from "../io/codex-settings-toml.js";
 // startup screen still asks to review any new or changed hook, even a switched
 // off one, so no other hook may be listed at all: plugins carrying hooks are
 // off for this launch (as managed Work already does for i-have-adhd) and
-// hooks the user or project defines refuse the launch.
+// hooks the user or project defines keep this launch's hooks off.
+//
+// A launcher mistake throws. Anything about the machine, account or project
+// (an unverified Codex version, other hook definitions, unreadable plugins)
+// leaves the launch exactly as asked, with every hook off and no delivery
+// marker, so the seat starts the way an older AIM starts it.
 export const CODEX_PROMPT_HOOK_ENV = "POD_CODEX_PROMPT_HOOK";
 export const CODEX_PROMPT_HOOK_MARKER = "POD_RUNTIME_DELIVERY";
 // Codex 0.177.1 discovery keys a hook passed with -c by this synthetic source.
 export const CODEX_PROMPT_HOOK_KEY = "/<session-flags>/config.toml:user_prompt_submit:0:0";
 const TIMEOUT_SECONDS = 25;
+// The key and trust hash above were checked against these native versions.
+export const CODEX_PROMPT_HOOK_VERSIONS = new Set(["0.177.1"]);
+
+class Skip extends Error {}
 
 function sortedKeys(value) {
   if (Array.isArray(value)) return value.map(sortedKeys);
@@ -36,14 +45,22 @@ export function codexPromptHookHash(command) {
 }
 
 const isFile = file => fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true;
-const directories = dir => { try { return fs.readdirSync(dir, { withFileTypes: true }).filter(entry => !entry.name.startsWith(".") && (entry.isDirectory() || entry.isSymbolicLink())).map(entry => entry.name); } catch { return []; } };
+function directories(dir) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+  catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return [];
+    throw new Skip(`${dir} could not be read`);
+  }
+  return entries.filter(entry => !entry.name.startsWith(".") && (entry.isDirectory() || entry.isSymbolicLink())).map(entry => entry.name);
+}
 
 function settingsHooks(file) {
   let text;
   try { text = fs.readFileSync(file, "utf8"); }
-  catch (error) { if (error.code === "ENOENT") return {}; throw error; }
+  catch (error) { if (error.code === "ENOENT") return {}; throw new Skip(`${file} could not be read`); }
   try { return parseCodexSettings(text).value?.hooks ?? {}; }
-  catch { throw new Error(`Codex prompt hook was not installed: ${file} is not valid TOML.`); }
+  catch { throw new Skip(`${file} is not valid TOML`); }
 }
 
 function definesHooks(hooks) {
@@ -58,11 +75,14 @@ function pluginsWithHooks(codexHome) {
     for (const version of directories(path.join(cache, marketplace, name))) {
       const root = path.join(cache, marketplace, name, version);
       const manifests = [path.join(root, ".codex-plugin", "plugin.json"), path.join(root, "plugin.json")].filter(isFile);
-      const declared = manifests.some(file => { try { return JSON.parse(fs.readFileSync(file, "utf8"))?.hooks != null; } catch { return false; } });
+      const declared = manifests.some(file => {
+        try { return JSON.parse(fs.readFileSync(file, "utf8"))?.hooks != null; }
+        catch { throw new Skip(`${file} could not be read`); }
+      });
       if (declared || isFile(path.join(root, "hooks", "hooks.json"))) ids.add(`${name}@${marketplace}`);
     }
   }
-  for (const id of ids) if (!/^[A-Za-z0-9_@-]+$/.test(id)) throw new Error(`Codex prompt hook was not installed: plugin ${JSON.stringify(id)} carries hooks and cannot be switched off by name.`);
+  for (const id of ids) if (!/^[A-Za-z0-9_@-]+$/.test(id)) throw new Skip(`plugin ${JSON.stringify(id)} carries hooks and cannot be switched off by name`);
   return [...ids].sort();
 }
 
@@ -79,10 +99,12 @@ function projectDefinesHooks(cwd, codexHome) {
     && (isFile(path.join(folder, "hooks.json")) || definesHooks(settingsHooks(path.join(folder, "config.toml"))))) ?? null;
 }
 
-/** Native arguments that run only the named prompt hook. `settingsHome` holds
- * the account's user config.toml and selected profile file; `codexHome` is the
- * CODEX_HOME the launch uses. */
-export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHome = settingsHome, cwd }) {
+/** `{ args, skipped }`: native arguments that run only the named prompt hook,
+ * or the launch's own arguments and the reason the hook was left out.
+ * `settingsHome` holds the account's user config.toml and selected profile
+ * file; `codexHome` is the CODEX_HOME the launch uses; `version` is the
+ * admitted native Codex version. */
+export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHome = settingsHome, cwd, version, systemDir = "/etc/codex" }) {
   if (typeof command !== "string" || !command.trim() || command.length > 8192 || /[\u0000-\u001f\u007f]/.test(command)) {
     throw new Error(`${CODEX_PROMPT_HOOK_ENV} must be one printable command line.`);
   }
@@ -99,14 +121,29 @@ export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHo
     /^\s*["']?(?:hooks\b|bypass_hook_trust\b|features\s*\.\s*["']?(?:codex_)?hooks\b)/.test(value))) {
     throw new Error(`${CODEX_PROMPT_HOOK_ENV} cannot be combined with other hook settings.`);
   }
+  try {
+    if (!CODEX_PROMPT_HOOK_VERSIONS.has(version)) throw new Skip(`Codex ${version} is not a version this hook was verified on`);
+    return { args: hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir }), skipped: null };
+  } catch (error) {
+    if (error instanceof Skip) return { args: launchArgs, skipped: error.message };
+    throw error;
+  }
+}
+
+function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir }) {
+  // Machine-wide and managed hooks need no trust, so --enable hooks would run them.
+  if (isFile(path.join(systemDir, "hooks.json")) || ["config.toml", "managed_config.toml", "requirements.toml"]
+    .some(name => Object.keys(settingsHooks(path.join(systemDir, name))).length)) {
+    throw new Skip(`${systemDir} configures hooks for every Codex on this machine`);
+  }
   const files = [path.join(settingsHome, "config.toml"),
     ...(remaining.profile ? [path.join(settingsHome, `${remaining.profile}.config.toml`)] : [])];
   const settings = files.map(settingsHooks);
   if (settings.some(definesHooks) || isFile(path.join(codexHome, "hooks.json"))) {
-    throw new Error("Codex prompt hook was not installed: the user's Codex settings define hooks of their own.");
+    throw new Skip("the user's Codex settings define hooks of their own");
   }
   const project = projectDefinesHooks(remaining.cwd, codexHome);
-  if (project) throw new Error(`Codex prompt hook was not installed: ${project} defines project hooks.`);
+  if (project) throw new Skip(`${project} defines project hooks`);
   const keys = new Set(settings.flatMap(hooks => hooks.state && typeof hooks.state === "object" ? Object.keys(hooks.state) : []));
   keys.delete(CODEX_PROMPT_HOOK_KEY);
   const state = [`${JSON.stringify(CODEX_PROMPT_HOOK_KEY)}={trusted_hash=${JSON.stringify(codexPromptHookHash(command))},enabled=true}`,

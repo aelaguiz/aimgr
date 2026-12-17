@@ -159,9 +159,14 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
         home: effectiveEnv.HOME || homeDir,
         codexHome: effectiveAccount.codexHome,
       });
-      const nativeArgs = promptHook === undefined ? launchArgs : codexPromptHookArgs(promptHook, launchArgs,
-        { settingsHome: budget ? account.codexHome : account.sharedHome, codexHome: effectiveAccount.codexHome, cwd: effectiveCwd });
-      if (promptHook !== undefined) effectiveEnv[CODEX_PROMPT_HOOK_MARKER] = "codex";
+      let nativeArgs = launchArgs;
+      if (promptHook !== undefined) {
+        const hook = codexPromptHookArgs(promptHook, launchArgs, { settingsHome: budget ? account.codexHome : account.sharedHome,
+          codexHome: effectiveAccount.codexHome, cwd: effectiveCwd, version: artifact.version });
+        nativeArgs = hook.args;
+        if (hook.skipped) onNotice(`Pod Base prompt hook not installed (${hook.skipped}); every hook stays off for this launch.`);
+        else effectiveEnv[CODEX_PROMPT_HOOK_MARKER] = "codex";
+      }
       parsedArgs = codexArguments(["-c", 'mcp_oauth_credentials_store="file"', ...override, ...nativeArgs],
         { cwd: effectiveCwd, ownedAppServer });
     }

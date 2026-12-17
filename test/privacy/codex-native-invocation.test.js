@@ -256,9 +256,10 @@ test("a Pod Base prompt hook becomes the launch's only hook and the delivery mar
   const artifact = { command: "/synthetic/codex", launcher: "/synthetic/launcher", artifactSet: "c".repeat(64),
     version: "0.177.1", policy, readPaths: [], stateIO: fileURLToPath(new URL("../../native/codex/state_io.py", import.meta.url)) };
   fs.writeFileSync(path.join(prepared.sharedHome, "config.toml"), '[hooks.state."plugin@m:hooks/hooks.json:session_start:0:0"]\ntrusted_hash = "sha256:aa"\n');
-  const seen = [];
-  const launch = (env, args = ["-p", "yolo", "--disable", "hooks"]) => prepareCodexNativeInvocation({ prepared, homeDir, cwd: homeDir, args, environment,
-    env: { HOME: homeDir, PATH: "/usr/bin:/bin", ...env }, admitArtifact: () => artifact,
+  const seen = [], notices = [];
+  const launch = (env, args = ["-p", "yolo", "--disable", "hooks"], { cwd = homeDir, version = "0.177.1" } = {}) => prepareCodexNativeInvocation({
+    prepared, homeDir, cwd, args, environment, onNotice: message => notices.push(message),
+    env: { HOME: homeDir, PATH: "/usr/bin:/bin", ...env }, admitArtifact: () => ({ ...artifact, version }),
     inspectManagedPolicy: () => ({ files: [] }),
     nativeInputs: async ({ parsedArgs }) => {
       seen.push(parsedArgs.config);
@@ -284,4 +285,28 @@ test("a Pod Base prompt hook becomes the launch's only hook and the delivery mar
     assert.equal(plain.environment.POD_RUNTIME_DELIVERY, undefined, "an inherited marker never claims a hook this launch lacks");
   } finally { await plain.close(); }
   await assert.rejects(launch({ POD_CODEX_PROMPT_HOOK: command }, ["-p", "yolo"]), /needs the launch's own --disable hooks/);
+  assert.deepEqual(notices, []);
+
+  // Anything about the machine or project starts the seat as an older AIM would.
+  const project = path.join(homeDir, "repo");
+  fs.mkdirSync(path.join(project, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(project, ".codex"));
+  fs.writeFileSync(path.join(project, ".codex", "hooks.json"), "{}");
+  for (const [options, reason] of [[{ cwd: project }, /repo\/\.codex defines project hooks/],
+    [{ cwd: homeDir, version: "0.178.0" }, /Codex 0\.178\.0 is not a version this hook was verified on/]]) {
+    notices.length = 0;
+    fs.writeFileSync(policy, JSON.stringify({ schema: 1, version: options.version ?? "0.177.1", platform: process.platform, arch: process.arch,
+      settingsManifest: 1, sourceCommit: "b".repeat(40) }));
+    const kept = await launch({ POD_CODEX_PROMPT_HOOK: command, POD_RUNTIME_DELIVERY: "codex" }, undefined, options);
+    try {
+      const native = kept.args.slice(kept.args.indexOf("--") + 1);
+      assert.deepEqual(native.slice(native.indexOf("--disable"), native.indexOf("--disable") + 2), ["--disable", "hooks"]);
+      assert.ok(!native.includes("--enable") && !native.some(arg => arg.startsWith("hooks.")));
+      assert.equal(kept.environment.POD_RUNTIME_DELIVERY, undefined);
+      assert.equal(kept.environment.POD_CODEX_PROMPT_HOOK, undefined);
+      assert.equal(notices.length, 1);
+      assert.match(notices[0], reason);
+      assert.match(notices[0], /every hook stays off for this launch/);
+    } finally { await kept.close(); }
+  }
 });

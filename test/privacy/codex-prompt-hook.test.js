@@ -3,7 +3,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { CODEX_PROMPT_HOOK_KEY, codexPromptHookArgs, codexPromptHookHash } from "../../src/privacy/codex-prompt-hook.js";
+import { CODEX_PROMPT_HOOK_KEY, codexPromptHookArgs as hookArgs, codexPromptHookHash } from "../../src/privacy/codex-prompt-hook.js";
+
+const NO_SYSTEM = path.join(os.tmpdir(), "codex-prompt-hook-no-system-dir");
+const codexPromptHookArgs = (command, args, options) => hookArgs(command, args, { version: "0.177.1", systemDir: NO_SYSTEM, ...options });
+const installed = (...input) => {
+  const result = codexPromptHookArgs(...input);
+  assert.equal(result.skipped, null);
+  return result.args;
+};
+const skipped = (command, args, options, pattern) => {
+  const result = codexPromptHookArgs(command, args, options);
+  assert.deepEqual(result.args, args, "the launch keeps its own arguments, so every hook stays off");
+  assert.match(result.skipped, pattern);
+};
 
 test("trust hash matches the one approved Codex 0.177.1 lists for the same session-flag hook", () => {
   // hooks/list on the approved 0.177.1 binary for
@@ -26,7 +39,7 @@ test("swaps --disable hooks for only the named hook and switches off every hook 
     fs.writeFileSync(path.join(home, "yolo.config.toml"),
       '[hooks.state."/repo/.codex/hooks.json:stop:0:0"]\ntrusted_hash = "sha256:bb"\n');
     const command = "/usr/bin/python3 -B '/x/runtime_delivery.py' codex /home 'https://pods.example'";
-    const args = codexPromptHookArgs(command,
+    const args = installed(command,
       ["-p", "yolo", "--disable", "hooks", "--disable", "memories", "--add-dir", "/w", "--", "--disable hooks"],
       { settingsHome: home, cwd: home });
     assert.deepEqual(args, [
@@ -36,12 +49,12 @@ test("swaps --disable hooks for only the named hook and switches off every hook 
         + `"/repo/.codex/hooks.json:stop:0:0"={enabled=false},"plugin@market:hooks/hooks.json:session_start:0:0"={enabled=false}}`,
       "-p", "yolo", "--disable", "memories", "--add-dir", "/w", "--", "--disable hooks",
     ]);
-    assert.deepEqual(codexPromptHookArgs("/bin/true", ["--disable=hooks"], { settingsHome: path.join(home, "absent"), cwd: home }).slice(-2),
+    assert.deepEqual(installed("/bin/true", ["--disable=hooks"], { settingsHome: path.join(home, "absent"), cwd: home }).slice(-2),
       ["-c", `hooks.state={${JSON.stringify(CODEX_PROMPT_HOOK_KEY)}={trusted_hash=${JSON.stringify(codexPromptHookHash("/bin/true"))},enabled=true}}`]);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
-test("refuses a launch that would not otherwise keep hooks off or that changes hook trust", () => {
+test("refuses a launcher mistake: no --disable hooks, other hook trust settings, or a bad command", () => {
   const options = { settingsHome: "/nonexistent", cwd: "/" };
   for (const args of [[], ["--", "--disable", "hooks"], ["--disable", "memories"]]) {
     assert.throws(() => codexPromptHookArgs("/bin/true", args, options), /needs the launch's own --disable hooks/);
@@ -70,14 +83,30 @@ test("keeps every other hook out of the launch's list so Codex has nothing to as
     // Above the Git root, so not a project layer of this launch.
     fs.mkdirSync(path.join(root, ".codex"));
     fs.writeFileSync(path.join(root, ".codex", "hooks.json"), "{}");
-    const args = codexPromptHookArgs("/bin/true", ["--disable", "hooks"], { settingsHome, codexHome, cwd });
+    const args = installed("/bin/true", ["--disable", "hooks"], { settingsHome, codexHome, cwd });
     assert.deepEqual(args.slice(6), ["-c", "plugins.declared@market.enabled=false", "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false"]);
 
-    const refuse = (pattern, setup, undo) => {
+    const refuse = (pattern, setup, undo, options = {}) => {
       setup();
-      try { assert.throws(() => codexPromptHookArgs("/bin/true", ["--disable", "hooks"], { settingsHome, codexHome, cwd }), pattern); }
+      try { skipped("/bin/true", ["-p", "yolo", "--disable", "hooks"], { settingsHome, codexHome, cwd, ...options }, pattern); }
       finally { undo(); }
     };
+    refuse(/0\.178\.0 is not a version this hook was verified on/, () => {}, () => {}, { version: "0.178.0" });
+    refuse(/undefined is not a version/, () => {}, () => {}, { version: undefined });
+    const system = path.join(root, "etc-codex");
+    for (const [name, text] of [["hooks.json", "{}"], ["config.toml", "[[hooks.Stop]]\n"], ["managed_config.toml", "[hooks.state]\n"],
+      ["requirements.toml", "[hooks]\nallow_managed_hooks_only = true\n"]]) {
+      refuse(/configures hooks for every Codex on this machine/, () => { fs.mkdirSync(system); fs.writeFileSync(path.join(system, name), text); },
+        () => fs.rmSync(system, { recursive: true }), { systemDir: system });
+    }
+    refuse(/is not valid TOML/, () => fs.writeFileSync(path.join(settingsHome, "config.toml"), "[hooks\n"),
+      () => fs.rmSync(path.join(settingsHome, "config.toml")));
+    const odd = path.join(codexHome, "plugins", "cache", "market", "dotted.name", "1.0.0", "hooks");
+    refuse(/"dotted\.name@market" carries hooks and cannot be switched off by name/,
+      () => { fs.mkdirSync(odd, { recursive: true }); fs.writeFileSync(path.join(odd, "hooks.json"), "{}"); },
+      () => fs.rmSync(path.join(codexHome, "plugins", "cache", "market", "dotted.name"), { recursive: true }));
+    const cache = path.join(codexHome, "plugins", "cache", "market");
+    refuse(/could not be read/, () => fs.chmodSync(cache, 0o000), () => fs.chmodSync(cache, 0o755));
     refuse(/settings define hooks of their own/, () => fs.writeFileSync(path.join(settingsHome, "config.toml"),
       '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "/bin/true"\n'), () => fs.rmSync(path.join(settingsHome, "config.toml")));
     refuse(/settings define hooks of their own/, () => fs.writeFileSync(path.join(codexHome, "hooks.json"), "{}"),
