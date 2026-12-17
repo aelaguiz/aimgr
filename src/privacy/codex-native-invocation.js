@@ -145,8 +145,10 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       effectiveAccount = prepareCodexBuildHome({ account, homeDir, artifactSet: artifact.artifactSet });
       skillsSupervisor = superviseCodexBuildSkills({ account: effectiveAccount });
     }
+    const managed = inspectManagedPolicy({ artifact, credential: local.credential });
     const retired = effectiveEnv.POD_RETIRED_SKILLS;
-    const promptHook = effectiveEnv[CODEX_PROMPT_HOOK_ENV];
+    // An empty value is the same as no hook.
+    const promptHook = effectiveEnv[CODEX_PROMPT_HOOK_ENV] || undefined;
     // The delivery marker is true only when this launch installs the hook.
     effectiveEnv = { ...effectiveEnv };
     delete effectiveEnv.POD_RETIRED_SKILLS;
@@ -162,7 +164,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       let nativeArgs = launchArgs;
       if (promptHook !== undefined) {
         const hook = codexPromptHookArgs(promptHook, launchArgs, { settingsHome: budget ? account.codexHome : account.sharedHome,
-          codexHome: effectiveAccount.codexHome, cwd: effectiveCwd, version: artifact.version });
+          codexHome: effectiveAccount.codexHome, cwd: effectiveCwd, version: artifact.version, managed: managed.documents ?? [] });
         nativeArgs = hook.args;
         if (hook.skipped) onNotice(`Pod Base prompt hook not installed (${hook.skipped}); every hook stays off for this launch.`);
         else effectiveEnv[CODEX_PROMPT_HOOK_MARKER] = "codex";
@@ -170,7 +172,6 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       parsedArgs = codexArguments(["-c", 'mcp_oauth_credentials_store="file"', ...override, ...nativeArgs],
         { cwd: effectiveCwd, ownedAppServer });
     }
-    const managed = inspectManagedPolicy({ artifact, credential: local.credential });
     const entries = (inspectionOnly || modelOnly || budget ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {
       const entry = codexSettingsView({ base: account.base, source: path.join(account.sharedHome, name), home: homeDir });
       codexStateLink(path.join(effectiveAccount.codexHome, name), entry.view, { settings: true, helperPath: artifact.stateIO });

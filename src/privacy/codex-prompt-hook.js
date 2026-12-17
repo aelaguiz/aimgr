@@ -44,7 +44,10 @@ export function codexPromptHookHash(command) {
   return `sha256:${createHash("sha256").update(JSON.stringify(sortedKeys(identity))).digest("hex")}`;
 }
 
-const isFile = file => fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true;
+function isFile(file) {
+  try { return fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true; }
+  catch { throw new Skip(`${file} could not be read`); }
+}
 function directories(dir) {
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
@@ -103,8 +106,10 @@ function projectDefinesHooks(cwd, codexHome) {
  * or the launch's own arguments and the reason the hook was left out.
  * `settingsHome` holds the account's user config.toml and selected profile
  * file; `codexHome` is the CODEX_HOME the launch uses; `version` is the
- * admitted native Codex version. */
-export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHome = settingsHome, cwd, version, systemDir = "/etc/codex" }) {
+ * admitted native Codex version; `managed` holds the managed policy documents
+ * (inspectCodexManagedPolicy), including the macOS managed preferences. */
+export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHome = settingsHome, cwd, version, systemDir = "/etc/codex",
+  managed = [] }) {
   if (typeof command !== "string" || !command.trim() || command.length > 8192 || /[\u0000-\u001f\u007f]/.test(command)) {
     throw new Error(`${CODEX_PROMPT_HOOK_ENV} must be one printable command line.`);
   }
@@ -123,6 +128,8 @@ export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHo
   }
   try {
     if (!CODEX_PROMPT_HOOK_VERSIONS.has(version)) throw new Skip(`Codex ${version} is not a version this hook was verified on`);
+    const policy = managed.find(document => document.value && Object.hasOwn(document.value, "hooks"));
+    if (policy) throw new Skip(`${policy.source} configures hooks`);
     return { args: hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir }), skipped: null };
   } catch (error) {
     if (error instanceof Skip) return { args: launchArgs, skipped: error.message };

@@ -285,6 +285,12 @@ test("a Pod Base prompt hook becomes the launch's only hook and the delivery mar
     assert.equal(plain.environment.POD_RUNTIME_DELIVERY, undefined, "an inherited marker never claims a hook this launch lacks");
   } finally { await plain.close(); }
   await assert.rejects(launch({ POD_CODEX_PROMPT_HOOK: command }, ["-p", "yolo"]), /needs the launch's own --disable hooks/);
+  const empty = await launch({ POD_CODEX_PROMPT_HOOK: "" });
+  try {
+    assert.ok(empty.args.includes("--disable") && !empty.args.some(arg => arg.startsWith("hooks.")), "an empty value means no hook");
+    assert.equal(empty.environment.POD_CODEX_PROMPT_HOOK, undefined);
+    assert.equal(empty.environment.POD_RUNTIME_DELIVERY, undefined);
+  } finally { await empty.close(); }
   assert.deepEqual(notices, []);
 
   // Anything about the machine or project starts the seat as an older AIM would.

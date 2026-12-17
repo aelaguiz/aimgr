@@ -105,8 +105,15 @@ test("keeps every other hook out of the launch's list so Codex has nothing to as
     refuse(/"dotted\.name@market" carries hooks and cannot be switched off by name/,
       () => { fs.mkdirSync(odd, { recursive: true }); fs.writeFileSync(path.join(odd, "hooks.json"), "{}"); },
       () => fs.rmSync(path.join(codexHome, "plugins", "cache", "market", "dotted.name"), { recursive: true }));
-    const cache = path.join(codexHome, "plugins", "cache", "market");
-    refuse(/could not be read/, () => fs.chmodSync(cache, 0o000), () => fs.chmodSync(cache, 0o755));
+    refuse(/forced com\.openai\.codex requirements_toml_base64 configures hooks/, () => {}, () => {},
+      { managed: [{ source: "/etc/codex/requirements.toml", value: {} },
+        { source: "forced com.openai.codex requirements_toml_base64", value: { hooks: { allow_managed_hooks_only: true } } }] });
+    if (process.getuid?.() !== 0) {
+      const cache = path.join(codexHome, "plugins", "cache", "market");
+      refuse(/could not be read/, () => fs.chmodSync(cache, 0o000), () => fs.chmodSync(cache, 0o755));
+      const hooks = path.join(plugin, "hooks");
+      refuse(/could not be read/, () => fs.chmodSync(hooks, 0o000), () => fs.chmodSync(hooks, 0o755));
+    }
     refuse(/settings define hooks of their own/, () => fs.writeFileSync(path.join(settingsHome, "config.toml"),
       '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "/bin/true"\n'), () => fs.rmSync(path.join(settingsHome, "config.toml")));
     refuse(/settings define hooks of their own/, () => fs.writeFileSync(path.join(codexHome, "hooks.json"), "{}"),
