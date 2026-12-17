@@ -1,5 +1,6 @@
 import { prepareClaudeNativeRoute, nativeProxyEnvironment } from "../network/claude-native-route.js";
 import { mergeSessionStartHook, resolveParentSessionEnvironment } from "../session-owner.js";
+import { CLAUDE_LAUNCH_EVIDENCE, createLaunchObserver } from "../launch-evidence.js";
 import fs from "node:fs";
 import { ClaudeRouteError } from "../network/claude-egress-policy.js";
 import { spawn } from "node:child_process";
@@ -769,6 +770,14 @@ function spawnClaude(invocation, options, spawnImpl, profile) {
   }
 }
 
+function claudeSupervisorEnvironment(native, excludeBudgetKey = false) {
+  return {
+    ...native.environment,
+    ...(excludeBudgetKey ? { ANTHROPIC_API_KEY: undefined } : {}),
+    ...(native.launchEvidence?.persistence ? { [CLAUDE_LAUNCH_EVIDENCE]: JSON.stringify(native.launchEvidence) } : {}),
+  };
+}
+
 export async function runClaudeCliNoninteractive({
   command,
   userHomeDir,
@@ -795,6 +804,7 @@ export async function runClaudeCliNoninteractive({
   prepareClaudeNativeInvocationImpl = prepareClaudeNativeInvocation,
   expectedIdentity,
   requiredHooks = {},
+  serviceName,
 } = {}) {
   const resolvedCwd = normalizedAbsolute(cwd);
   if (!resolvedCwd) {
@@ -842,7 +852,7 @@ export async function runClaudeCliNoninteractive({
   const containedEnv = buildContainedLaunchEnvironment({ preparedLaunch: prepared, env });
   const native = await prepareClaudeNativeInvocationImpl({ preparedLaunch: prepared, args,
     env: egressProfile ? nativeProxyEnvironment(containedEnv) : containedEnv, cwd: resolvedCwd,
-    protectedAccount: true, expectedIdentity, requiredHooks, stdoutIsTTY: false });
+    protectedAccount: true, expectedIdentity, requiredHooks, stdoutIsTTY: false, serviceName });
   let child;
   try {
     const invocation = await prepareSupervisedNativeInvocation({ native, egressProfile, platform, signal,
@@ -856,7 +866,7 @@ export async function runClaudeCliNoninteractive({
       // environment. The supervisor maps only fd5 to the native entry's fd3.
       // Neither coordination nor the environment handle reaches vendor code.
       stdio: ["ignore", "pipe", "pipe", "ipc", assignmentLock?.fd ?? "ignore", native.environmentFd],
-      env: native.environment, cwd: resolvedCwd, detached, shell: false,
+      env: claudeSupervisorEnvironment(native), cwd: resolvedCwd, detached, shell: false,
     }, spawnImpl, egressProfile);
     native.markStarted();
   } catch (error) { native.disposeBeforeStart(); throw error; }
@@ -873,6 +883,8 @@ export async function runClaudeCliNoninteractive({
   if (!child || typeof child.once !== "function") {
     throw new Error("Claude noninteractive launch did not return a process handle.");
   }
+  const observeResult = native.launchEvidence?.jsonResult && !native.launchEvidence.persistence
+    ? createLaunchObserver(native.launchEvidence.context) : null;
 
   return await new Promise((resolve, reject) => {
     let settled = false;
@@ -921,16 +933,27 @@ export async function runClaudeCliNoninteractive({
       terminate();
     };
 
-    const readStdout = drainBoundedChildOutput(child.stdout, { maxBytes: maxOutputBytes, onOverflow, capture: captureOutput });
+    const readStdout = drainBoundedChildOutput(child.stdout, {
+      maxBytes: maxOutputBytes, onOverflow, capture: captureOutput || Boolean(observeResult),
+    });
     const readStderr = drainBoundedChildOutput(child.stderr, { maxBytes: maxOutputBytes, onOverflow, capture: captureOutput });
     child.once("error", (error) => finish(reject, nativeSpawnError(error, egressProfile)));
     child.once("close", (code, childSignal) => {
       const normalizedSignal = typeof childSignal === "string" ? childSignal : null;
+      const stdout = readStdout();
+      if (observeResult && !overflowed) {
+        try {
+          const result = JSON.parse(stdout);
+          if (result?.type === "result") {
+            observeResult({ sessionId: result.session_id, bindingEvidence: "claude_json_result" });
+          }
+        } catch { /* A failed or partial result cannot provide a native ID. */ }
+      }
       closeResult = Object.freeze({
         status: normalizedSignal ? null : Number.isInteger(code) ? code : 1,
         signal: normalizedSignal,
         timedOut,
-        ...(captureOutput ? { stdout: readStdout(), stderr: readStderr() } : {}),
+        ...(captureOutput ? { stdout, stderr: readStderr() } : {}),
         ...nativeExitContext(code, normalizedSignal, egressProfile),
       });
       // A direct child can exit on TERM while a descendant in its detached
@@ -1035,8 +1058,7 @@ export async function runClaudeCli({
     assignmentLock?.assertOwned();
     // The native entry restores the full environment from its private FD.
     // Keep the budget key out of the supervising Node process.
-    const supervisorEnv = budgetApiKey === undefined ? native.environment
-      : { ...native.environment, ANTHROPIC_API_KEY: undefined };
+    const supervisorEnv = claudeSupervisorEnvironment(native, budgetApiKey !== undefined);
     child = spawnClaude(invocation, {
       stdio: ["inherit", "inherit", "inherit", "ipc", assignmentLock?.fd ?? "ignore", native.environmentFd],
       env: supervisorEnv, cwd: native.cwd ?? resolvedCwd, shell: false,

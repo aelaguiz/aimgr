@@ -7,6 +7,8 @@ import { prepareCodexNativeInvocation } from "../privacy/codex-native-invocation
 import { codexArguments } from "../privacy/codex-arguments.js";
 import { superviseCodexAppServerStdio } from "../io/codex-app-server-stdio.js";
 import { captureHelperLaunch, codexSessionsDirSignature, discoverCodexProcessSessions, resolveSessionOwner, writeSessionOwner } from "../session-owner.js";
+import { captureLaunch, createLaunchObserver, PROBE_ATTEMPT_ID, REMOTE_LAUNCH_CONTEXT } from "../launch-evidence.js";
+import { isCodexSessionId } from "./codex-rollout.js";
 
 function configDefinesBrowserOsNeo(homeDir, prepared) {
   const candidates = [
@@ -73,8 +75,11 @@ export async function runCodexInteractive({
   const effectiveEnv = isExec
     ? { PLAYWRIGHT_HEADLESS: "1", CHROMIUM_MUTE_AUDIO: "1", ...env }
     : { ...env };
+  const vendorEnv = { ...effectiveEnv };
+  delete vendorEnv[REMOTE_LAUNCH_CONTEXT];
+  delete vendorEnv[PROBE_ATTEMPT_ID];
   const onError = error => process.stderr.write(`[aim] Codex settings reload failed: ${error.message}\n`);
-  const invocation = await prepareInvocation({ prepared, homeDir, cwd, env: effectiveEnv, args: effectiveArgs, ownedAppServer, modelOnly,
+  const invocation = await prepareInvocation({ prepared, homeDir, cwd, env: vendorEnv, args: effectiveArgs, ownedAppServer, modelOnly,
     onWarning: warning => process.stderr.write(`[aim] Codex settings conflict in ${warning.source}; preserved alternative: ${warning.recovery}\n`),
     onError,
     onNotice: message => process.stderr.write(`[aim] ${message}\n`),
@@ -83,11 +88,18 @@ export async function runCodexInteractive({
     ?? invocation.env?.CODEX_HOME ?? prepared?.codexHome ?? path.join(homeDir ?? os.homedir(), ".codex");
   const collectOwner = ownerFlushIntervalMs > 0 && !parsed.inspection && resolveSessionOwner(effectiveEnv);
   const seenCodexSessions = new Set();
-  const requestedResumeId = parsed.command === "resume" ? parsed.positionals[0]
+  const resumeSelector = parsed.command === "resume" ? parsed.positionals[0]
     : isExec && parsed.execSubcommand === "resume" ? parsed.positionals[1]
     : null;
+  const requestedResumeId = isCodexSessionId(resumeSelector) ? resumeSelector.toLowerCase() : null;
+  const resuming = parsed.command === "resume" || parsed.execSubcommand === "resume";
+  const forking = parsed.command === "fork" || parsed.execSubcommand === "fork";
+  const terminal = Boolean(!isExec && parsed.command !== "review" && !ownedAppServer && stdin?.isTTY && stdout?.isTTY);
+  const trackLaunch = ownerFlushIntervalMs > 0 && !parsed.inspection &&
+    [null, "exec", "e", "review", "resume", "fork", "app-server"].includes(parsed.command);
   let child;
   let launchedAtMs, helperLaunch, workAssignment, workRoot;
+  let observeLaunch;
   const workThreads = new Map();
   let lastSessionsSig = null;
   let nativeSessionRecorded = false;
@@ -103,16 +115,29 @@ export async function runCodexInteractive({
           !(observedSize > accountRollout?.bytes) && currentSig === lastSessionsSig &&
           ![...workThreads].some(([id, file]) => id !== workRoot?.sessionId &&
             fs.statSync(file.path, { throwIfNoEntry: false })?.size > file.bytes)) return;
-      const { sessions, pending } = discoverProcessSessions(child.pid, codexHomeForOwner);
+      const { sessions, pending } = discoverProcessSessions(child.pid, codexHomeForOwner, { resuming });
       for (const { sessionId, parentThreadId, createdAtMs, rolloutStem, cwd: nativeCwd, nativeFile } of sessions) {
+        const requestedResume = sessionId === requestedResumeId;
+        const mintedHere = requestedResume && sessionId === resumeFreshThreadId;
+        const ordinaryResume = !mintedHere && resuming && (requestedResume || (!requestedResumeId && !parentThreadId));
+        if (mintedHere || ordinaryResume || createdAtMs > launchedAtMs) {
+          observeLaunch?.({ sessionId, bindingEvidence: "codex_rollout_fd",
+            parentThreadId: ordinaryResume || mintedHere || forking ? null : parentThreadId,
+            fileId: nativeFile?.fileId, rolloutStem, createdAtMs,
+            pid: !ownedAppServer && (ordinaryResume || mintedHere || forking || !parentThreadId) ? child.pid : undefined,
+            operation: mintedHere ? "resume_fresh" : ordinaryResume ? "resume" : forking ? "fork" : "start",
+          });
+        }
+        if (!collectOwner) {
+          seenCodexSessions.add(sessionId);
+          continue;
+        }
         if (workAssignment && parentThreadId) continue;
         const extendsAccount = accountRollout?.sessionId === sessionId &&
           nativeFile?.fileId === accountRollout.fileId && nativeFile.bytes > accountRollout.bytes;
         if (seenCodexSessions.has(sessionId) && !extendsAccount) continue;
         // Ordinary resumes do not establish the original launch. The launcher
         // can prove creation of the exact new ID it minted for resume-fresh.
-        const requestedResume = sessionId === requestedResumeId?.toLowerCase();
-        const mintedHere = requestedResume && sessionId === resumeFreshThreadId;
         if (!mintedHere && (createdAtMs <= launchedAtMs || requestedResume)) {
           seenCodexSessions.add(sessionId);
           continue;
@@ -199,12 +224,29 @@ export async function runCodexInteractive({
     await invocation.close();
     throw new Error("Codex launch did not return a process handle.");
   }
+  if (trackLaunch && !ownedAppServer) {
+    // A shared app server can run requests for different callers. Its
+    // initiating shell and work do not describe its individual threads.
+    observeLaunch = createLaunchObserver(captureLaunch({
+      runtime: "codex", homeDir, launchedAtMs, terminal,
+      mode: terminal ? "interactive" : "headless",
+      env: { ...effectiveEnv, ...(workAssignment?.work ? { PD_FOR: workAssignment.work } : {}) },
+    }));
+  }
   const transport = ownedAppServer ? superviseCodexAppServerStdio({ input: stdin, output: stdout, child,
-    entry: invocation.entries.at(-1), flush: invocation.flushSettings, onError }) : null;
+    entry: invocation.entries.at(-1), flush: invocation.flushSettings, onError,
+    onThread({ sessionId, operation, requestedAtMs }) {
+      // One server can accept requests from several callers. Its native
+      // response names the executing thread, while its shell proves no caller.
+      createLaunchObserver(captureLaunch({ runtime: "codex", homeDir, env: {}, mode: "service",
+        serviceName: "codex_app_server", operation, launchedAtMs: requestedAtMs
+      }))({ sessionId, bindingEvidence: "codex_app_server_response" });
+    },
+  }) : null;
   let ownerTimer = null;
   let fastPollsRemaining = 8;
   const scheduleOwnerPoll = () => {
-    if (!collectOwner) return;
+    if (!collectOwner && !observeLaunch) return;
     const delay = fastPollsRemaining > 0 && seenCodexSessions.size === 0
       ? Math.min(250, ownerFlushIntervalMs)
       : ownerFlushIntervalMs;

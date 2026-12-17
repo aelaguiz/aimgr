@@ -35,6 +35,7 @@ export async function maintainLocalClaudeCredential(context, {
     const result = await (context.runClaudeCliNoninteractiveImpl ?? runClaudeCliNoninteractive)({
       command: context.resolveExecutableOnPathImpl?.('claude'), userHomeDir: homeDir,
       homeDir: before.claudeHome, configDir: before.configDir, cwd: process.cwd(), env: maintenanceEnv,
+      serviceName: 'claude_credential_maintenance',
       args: ['--safe-mode','--strict-mcp-config','--no-session-persistence','--print','--output-format','json','/usage'],
       timeoutMs, deadlineMs, captureOutput:true, assignmentLock: guard, egressProfile: profile, expectedIdentity: before.nativeClaudeBundle.oauthAccount });
     if (propagateRouteErrors && profile && result?.status === 125) {

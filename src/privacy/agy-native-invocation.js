@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { readAgyPlanScreen } from "./agy-plan-screen.js";
 import { runAgyAcp } from "./agy-acp.js";
 import { captureHelperLaunch, discoverAgyProcessSessions, resolveSessionOwner, writeSessionOwner } from "../session-owner.js";
+import { captureLaunch, createLaunchObserver, PROBE_ATTEMPT_ID, REMOTE_LAUNCH_CONTEXT } from "../launch-evidence.js";
 import { admitAgyArtifact } from "./agy-artifacts.js";
 import { agyMacosLaunch } from "./agy-macos-sandbox.js";
 import { stageLaunchEnvironment } from "./launch-environment.js";
@@ -294,7 +295,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   const launcherOperation = modelOnly ? "model-only" : interactive ? "terminal" : managementSession ? "resume" : operation;
   const tools = !modelOnly && ["terminal", "run", "resume"].includes(launcherOperation);
   const ownerCwd = project ?? cwd;
-  let helperLaunch;
+  let helperLaunch, observeLaunch;
   const recordAgyOwner = (sessionId, bindingEvidence) => {
     try {
       writeSessionOwner({ homeDir, runtime: "agy", sessionId, env, cwd: ownerCwd, helperLaunch, bindingEvidence });
@@ -307,8 +308,11 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     route = await prepareRoute({ config, label, profileRef, artifact, args: launcherArgs, platform });
     const vendorEnv = nativeEnvironment(env, home, route.proxyUrl, route.httpsFilter);
     if (geminiApiKey) vendorEnv.GEMINI_API_KEY = geminiApiKey;
+    const toolsEnv = { ...env };
+    delete toolsEnv[REMOTE_LAUNCH_CONTEXT];
+    delete toolsEnv[PROBE_ATTEMPT_ID];
     const launch = nativeLaunch({ platform, route, artifact, operation: launcherOperation, home, workspace, scratch, roots,
-      vendorEnv: tools ? toolEnvironment(env, vendorEnv, scratch) : vendorEnv, nativeArgs });
+      vendorEnv: tools ? toolEnvironment(toolsEnv, vendorEnv, scratch) : vendorEnv, nativeArgs });
     envFd = launch.envFd;
     if (login) {
       const finish = platform === "darwin"
@@ -325,6 +329,13 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
     }
     const launchedAtMs = Date.now();
     helperLaunch = captureHelperLaunch(env, launchedAtMs);
+    if (["run", "resume", "import"].includes(operation)) {
+      const terminal = Boolean(interactive && isInteractive);
+      observeLaunch = createLaunchObserver(captureLaunch({
+        runtime: "agy", homeDir, env, terminal, launchedAtMs, mode: terminal ? "interactive" : "headless",
+        operation: operation === "import" ? "resume_fresh" : operation === "resume" ? "resume" : "start",
+      }));
+    }
     child = spawnImpl(launch.command, launch.args, {
       cwd: workspace,
       env: launch.env,
@@ -340,24 +351,33 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
       const signalChild = signal => signalManagedProcess(child, signal);
       if (!acp) return await readStatusReport(child, signalChild);
       const wrappedOnCreated = (createdId, ...rest) => {
-        if (operation === "import" && createdId !== sessionId) recordAgyOwner(createdId, "agy_acp_create");
+        if (operation === "import" && createdId !== sessionId) {
+          observeLaunch?.({ sessionId: createdId, bindingEvidence: "agy_acp_create", pid: child.pid });
+          recordAgyOwner(createdId, "agy_acp_create");
+        }
         return onCreated?.(createdId, ...rest);
       };
-      return await runAcp(child, { operation, sessionId, accountHome: home, history, onCreated: wrappedOnCreated, cwd: workspace, args: launchArgs, stdout, stderr, signalChild });
+      const onResumed = resumedId => observeLaunch?.({ sessionId: resumedId, bindingEvidence: "agy_acp_resume", pid: child.pid });
+      return await runAcp(child, { operation, sessionId, accountHome: home, history, onCreated: wrappedOnCreated,
+        onResumed, cwd: workspace, args: launchArgs, stdout, stderr, signalChild });
     }
     // Native print and terminal runs inherit stdio. Account directories
     // also contain unrelated concurrent launches and cannot identify ours.
-    if (operation === "run" && ownerPollMs > 0 && resolveSessionOwner(env) && Number.isInteger(child.pid) && child.pid > 0) {
+    if (["run", "resume"].includes(operation) && ownerPollMs > 0 && Number.isInteger(child.pid) && child.pid > 0) {
+      let tries = 0;
       const poll = () => {
         if (child.exitCode != null || child.signalCode != null) return;
         try {
-          const ids = discoverSessions(child.pid, home, launchedAtMs);
+          const ids = discoverSessions(child.pid, home, launchedAtMs, undefined, operation === "resume" ? sessionId : null);
           // Never switch to a different ID after a conflict or wait for one
           // of two ambiguous writers to close and then claim the survivor.
-          if (ids.length === 1) recordAgyOwner(ids[0], "agy_transcript_fd");
+          if (ids.length === 1) {
+            observeLaunch?.({ sessionId: ids[0], bindingEvidence: "agy_transcript_fd", pid: child.pid });
+            if (operation === "run" && resolveSessionOwner(env)) recordAgyOwner(ids[0], "agy_transcript_fd");
+          }
           if (ids.length) return;
         } catch { /* A missed observation cannot interrupt the native client. */ }
-        ownerTimer = setTimeout(poll, ownerPollMs);
+        ownerTimer = setTimeout(poll, ++tries < 8 ? Math.min(250, ownerPollMs) : ownerPollMs);
         ownerTimer.unref();
       };
       ownerTimer = setTimeout(poll, Math.min(250, ownerPollMs));

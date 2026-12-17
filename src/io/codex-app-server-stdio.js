@@ -2,6 +2,7 @@ import { createInterface } from "node:readline";
 import { prepareCodexSettingsRequest, settleCodexSettingsRequest } from "./codex-settings-intents.js";
 
 const idKey = id => JSON.stringify([typeof id, id]);
+const threadOperations = new Map([["thread/start", "start"], ["thread/resume", "resume"], ["thread/fork", "fork"]]);
 function send(stream, line, signal) {
   return new Promise((resolve, reject) => {
     const closed = () => finish(Object.assign(new Error("Codex stdio destination closed."), { code: "ERR_STREAM_PREMATURE_CLOSE" }));
@@ -20,8 +21,9 @@ function decode(line) { try { return JSON.parse(line); } catch { return null; } 
 
 /** Invocation-owned JSONL forwarding. No listener, synthetic responses,
  * additional RPCs or replay. Unrelated protocol messages pass unchanged. */
-export function superviseCodexAppServerStdio({ input, output, child, entry, flush, onError = () => {} }) {
+export function superviseCodexAppServerStdio({ input, output, child, entry, flush, onError = () => {}, onThread }) {
   const pending = new Map();
+  const threads = new Map();
   const unresolved = [];
   const shutdown = new AbortController();
   const requests = createInterface({ input, crlfDelay: Infinity });
@@ -31,6 +33,12 @@ export function superviseCodexAppServerStdio({ input, output, child, entry, flus
     try {
       for await (const line of requests) {
         const original = decode(line);
+        if (onThread && original && ["number", "string"].includes(typeof original.id) && typeof original.method === "string") {
+          const key = idKey(original.id), operation = threadOperations.get(original.method);
+          threads.set(key, threads.has(key) || !operation ? null : { operation, requestedAtMs: Date.now(),
+            requestedId: operation === "resume" && !original.params?.path ? original.params?.threadId : undefined,
+          });
+        }
         const prepared = prepareCodexSettingsRequest(original, entry);
         if (prepared.intent) {
           const key = idKey(original.id), queue = pending.get(key) ?? [];
@@ -46,6 +54,17 @@ export function superviseCodexAppServerStdio({ input, output, child, entry, flus
         const response = decode(line);
         if (response && !response.method && Object.hasOwn(response, "id")) {
           const key = idKey(response.id), queue = pending.get(key);
+          const thread = threads.get(key);
+          threads.delete(key);
+          if (thread && !response.error) {
+            const sessionId = response.result?.thread?.id;
+            const matched = typeof thread.requestedId !== "string" || !thread.requestedId
+              || sessionId === thread.requestedId;
+            if (matched && typeof sessionId === "string") {
+              try { onThread({ ...thread, sessionId }); }
+              catch { /* Thread attribution cannot change transport. */ }
+            }
+          }
           if (queue?.length) {
             const intent = queue.shift(); if (!queue.length) pending.delete(key);
             try {
@@ -63,6 +82,7 @@ export function superviseCodexAppServerStdio({ input, output, child, entry, flus
       try { settleCodexSettingsRequest(intent); } catch (error) { onError(error); }
     }
     pending.clear();
+    threads.clear();
     for (const result of results) if (result.status === "rejected" && !["EPIPE", "ERR_STREAM_PREMATURE_CLOSE"].includes(result.reason?.code)) onError(result.reason);
     await flush();
   });

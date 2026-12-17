@@ -8,7 +8,8 @@ const promptTimeoutMs = 15 * 60_000;
 class AcpError extends Error {}
 
 export async function runAgyAcp(child, {
-  operation, sessionId, cwd, accountHome, history, onCreated, args = [], stdout = process.stdout, stderr = process.stderr, signalChild = signal => child.kill(signal),
+  operation, sessionId, cwd, accountHome, history, onCreated, onResumed, args = [], stdout = process.stdout,
+  stderr = process.stderr, signalChild = signal => child.kill(signal),
 }) {
   let pending;
   let failure;
@@ -187,6 +188,7 @@ export async function runAgyAcp(child, {
       if (!lookup) {
         const resumed = await request("session/resume", { sessionId, cwd, mcpServers: [] });
         if (resumed.sessionId !== sessionId) throw new AcpError("Antigravity did not confirm the requested session.");
+        onResumed?.(resumed.sessionId);
         const prompt = [{ type: "text", text: printArg.slice(printPrefix.length) }];
         const result = await request("session/prompt", { sessionId, prompt }, promptTimeoutMs);
         if (result.stopReason !== "end_turn") throw new AcpError("Antigravity stopped before completing the prompt.");

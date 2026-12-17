@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { claudeWorkingDirectories } from "./claude-working-directories.js";
 import { captureHelperLaunch } from "../session-owner.js";
+import { captureLaunch, CLAUDE_LAUNCH_EVIDENCE, PROBE_ATTEMPT_ID, REMOTE_LAUNCH_CONTEXT } from "../launch-evidence.js";
 import { admitClaudeArtifact } from "./claude-artifacts.js";
 import { readClaudeActiveAppState } from "./claude-state-source.js";
 import { assertClaudeBudgetHome, assertClaudeBudgetSettings, assertClaudeIndividualOAuth, claudeBudgetProviderEnvironment,
@@ -102,7 +103,7 @@ export async function prepareClaudeNativeInvocation({
   preparedLaunch, args, env, cwd, readRoots, updateRoots,
   workingDirectories = claudeWorkingDirectories,
   expectedIdentity, budgetApiKey, requiredHooks = {},
-  modelOnly = false,
+  modelOnly = false, serviceName,
   stdoutIsTTY = Boolean(process.stdout.isTTY),
   admitArtifact = admitClaudeArtifact, inspectManagedPolicy = inspectClaudeManagedPolicy,
   validateSnapshot = validateClaudeSettingsSnapshot,
@@ -224,8 +225,24 @@ export async function prepareClaudeNativeInvocation({
     // SessionStart runs later. Pass the original scope only through this
     // launch's private environment, never the account's shared hook settings.
     delete environment.AIMGR_CLAUDE_LAUNCH_SCOPE;
+    delete environment[REMOTE_LAUNCH_CONTEXT];
+    delete environment[CLAUDE_LAUNCH_EVIDENCE];
+    delete environment[PROBE_ATTEMPT_ID];
     const helperLaunch = !modelOnly && !preparedLaunch.loginStaging && captureHelperLaunch(env, Date.now());
     if (helperLaunch) environment.AIMGR_CLAUDE_LAUNCH_SCOPE = JSON.stringify(helperLaunch);
+    const parsed = inspectClaudeArguments(effectiveArgs);
+    const headless = parsed.eagerPrint || parsed.options.includes("-p") || parsed.options.includes("--print");
+    const terminal = Boolean(stdoutIsTTY && process.stdin.isTTY && !headless);
+    const operation = parsed.options.includes("--fork-session") ? "fork"
+      : parsed.options.some(option => ["-c", "--continue", "-r", "--resume"].includes(option)) ? "resume" : "start";
+    const noPersistence = parsed.options.includes("--no-session-persistence");
+    const jsonResult = headless && parsed.optionValues["--output-format"]?.at(-1) === "json";
+    const launchEvidence = !preparedLaunch.loginStaging && !parsed.selectedCommand &&
+      !parsed.options.some(option => ["--version", "-v", "--help", "-h"])
+      ? { configDir, persistence: !modelOnly && !noPersistence, jsonResult,
+        context: captureLaunch({ runtime: "claude", env, homeDir: preparedLaunch.userHomeDir, terminal,
+          mode: serviceName ? "service" : terminal ? "interactive" : "headless", operation, serviceName }) }
+      : undefined;
     environmentFd = stageClaudeLaunchEnvironment(environment, scratch);
     const combinedReads = modelOnly
       ? [...new Set([...readRoots, ...(artifact.readPaths ?? [])])]
@@ -249,7 +266,7 @@ export async function prepareClaudeNativeInvocation({
       String(updateRoots.length), ...updateRoots, "--", ...claudeArgsWithSettingsSnapshot(effectiveArgs, snapshot)];
     return Object.freeze({ command: artifact.launcher, args: Object.freeze(nativeArgs),
       cwd: effectiveCwd,
-      vendorCommand: artifact.command, artifact, environment, environmentFd,
+      vendorCommand: artifact.command, artifact, environment, environmentFd, launchEvidence,
       // Caller closes its FD immediately after spawn; the supervisor holds
       // its inherited copy and passes it as fd3 only to the fixed native entry.
       closeEnvironment() { if (environmentFd !== undefined) { fs.closeSync(environmentFd); environmentFd = undefined; } },

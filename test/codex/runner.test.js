@@ -42,9 +42,10 @@ function withOwnerFixture(t) {
     home,
     codexHome,
     rollout: id => path.join(folder, `rollout-2026-12-12T00-00-00-${id}.jsonl`),
+    launchEvidence: id => path.join(ownerRoot, "launch-evidence", id),
     receipt: id => path.join(ownerRoot, "verified", `${id}.json`),
     legacy: id => path.join(ownerRoot, `${id}.json`),
-    start({ seat, member, parent, args = [], resumeFreshThreadId, onSpawn, scope = {} }) {
+    start({ seat, member, parent, args = [], resumeFreshThreadId, onSpawn, scope = {}, terminal = false }) {
       return runCodexInteractive({
         homeDir: home,
         cwd: home,
@@ -52,6 +53,8 @@ function withOwnerFixture(t) {
         prepared: { codexHome: path.join(home, "inactive-build") },
         env: { PATH: process.env.PATH, ...scope, PD_OWNER_SEAT: seat, PD_OWNER_MEMBER: member, PD_PARENT_SESSION_ID: parent },
         ownerFlushIntervalMs: 35,
+        stdin: { isTTY: terminal },
+        stdout: { isTTY: terminal },
         resumeFreshThreadId,
         prepareInvocation: async request => ({
           command: process.execPath,
@@ -211,6 +214,35 @@ test("a resume argument, old header, read-only descriptor and mismatched native 
   const { sessions } = discoverCodexProcessSessions(child.pid, fx.codexHome);
   assert.deepEqual(new Set(sessions.map(entry => entry.sessionId)), new Set([oldId, actualId]));
   for (const id of [oldId, readOnlyId, mismatchedId]) assert.equal(fs.existsSync(fx.receipt(id)), false);
+  child.stdin.end();
+  assert.equal((await session.finished).code, 0);
+});
+
+test("an ownerless Herdr resume records the actual writable thread without claiming its original owner", async t => {
+  const fx = withOwnerFixture(t);
+  const threadId = "01a26820-eeee-7000-8000-000000000005";
+  const session = start(fx, { args: ["resume", threadId], terminal: true, scope: { HERDR_PANE_ID: "fixture" } });
+  const child = await session.ready;
+  assert.equal(fs.existsSync(fx.launchEvidence(threadId)), false);
+  await openRollout(child, {
+    file: fx.rollout(threadId),
+    payload: { id: threadId, timestamp: "2025-11-22T09:42:01.893Z", source: "vscode" },
+  });
+  const dir = fx.launchEvidence(threadId);
+  const deadline = Date.now() + 3500;
+  let files = [];
+  while (files.length === 0 && Date.now() < deadline) {
+    await delay(20);
+    if (fs.existsSync(dir)) files = fs.readdirSync(dir).filter(name => !name.startsWith("."));
+  }
+  assert.equal(files.length, 1);
+  const launch = JSON.parse(fs.readFileSync(path.join(dir, files[0]), "utf8"));
+  assert.equal(launch.session_id, threadId);
+  assert.equal(launch.operation, "resume");
+  assert.equal(launch.owner_declared, false);
+  assert.equal(launch.terminal_context, "herdr");
+  assert.equal(launch.native_created_at, "2025-11-22T09:42:01.893Z");
+  assert.equal(fs.existsSync(fx.receipt(threadId)), false);
   child.stdin.end();
   assert.equal((await session.finished).code, 0);
 });

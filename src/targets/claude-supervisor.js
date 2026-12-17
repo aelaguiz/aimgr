@@ -2,6 +2,8 @@ import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { CLAUDE_LAUNCH_EVIDENCE, createLaunchObserver } from "../launch-evidence.js";
+import { discoverClaudeProcessSessions, readClaudeProcessSession } from "../session-owner.js";
 
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const TERMINATION_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
@@ -67,6 +69,7 @@ export async function superviseClaudeProcess({
   let forcedKillTimer = null;
   let requestedSignal = null;
   let childPaused = false;
+  let launchObserverTimer = null;
 
   const clearForcedKillTimer = () => {
     if (!forcedKillTimer) return;
@@ -177,10 +180,44 @@ export async function superviseClaudeProcess({
     throw new Error("Claude supervisor did not receive a process handle.");
   }
 
+  const evidence = env[CLAUDE_LAUNCH_EVIDENCE];
+  if (evidence?.length <= 4096 && Number.isInteger(child.pid) && child.pid > 1) {
+    try {
+      const { context, configDir } = JSON.parse(evidence);
+      const observe = createLaunchObserver(context);
+      let observedId = null;
+      let tries = 0;
+      const poll = () => {
+        if (child.exitCode != null || child.signalCode != null) return;
+        const nativeSession = readClaudeProcessSession(child.pid, configDir, context.launchedAtMs);
+        if (nativeSession && nativeSession.sessionId !== observedId) {
+          observe(nativeSession);
+          observedId = nativeSession.sessionId;
+        }
+        try {
+          const sessions = nativeSession || observedId ? []
+            : discoverClaudeProcessSessions(child.pid, configDir, context.launchedAtMs, context.operation);
+          if (sessions.length === 1) {
+            observe({ ...sessions[0], pid: child.pid, bindingEvidence: "claude_transcript_fd" });
+            observedId = sessions[0].sessionId;
+          }
+          if (sessions.length > 1) return; // A competing transcript is ambiguous.
+        } catch { /* The transcript need not exist until the first exchange. */ }
+        // A single native process can change its session. Re-read its small
+        // PID registration, without repeating descriptor scans once bound.
+        launchObserverTimer = setTimeout(poll, !observedId && ++tries < 8 ? 250 : 2000);
+        launchObserverTimer.unref?.();
+      };
+      launchObserverTimer = setTimeout(poll, 250);
+      launchObserverTimer.unref?.();
+    } catch { /* A missing or invalid observer cannot affect the native result. */ }
+  }
+
   return await new Promise((resolve, reject) => {
     const cleanup = () => {
       removeParentListeners();
       clearForcedKillTimer();
+      clearTimeout(launchObserverTimer);
       child.removeListener?.("error", onError);
       child.removeListener?.("close", onClose);
     };

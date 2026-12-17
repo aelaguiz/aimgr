@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import test from "node:test";
+import { captureLaunch, createLaunchObserver, REMOTE_LAUNCH_CONTEXT } from "../src/launch-evidence.js";
+import { readClaudeProcessSession } from "../src/session-owner.js";
+
+const exec = promisify(execFile);
+
+async function temporaryHome(t, host = "studio") {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "aim-launch-evidence-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.mkdir(path.join(dir, ".devcluster"));
+  await fs.writeFile(path.join(dir, ".devcluster", "machine"), host + "\n");
+  return dir;
+}
+
+async function readWhenWritten(file) {
+  for (let tries = 0; tries < 200; tries++) {
+    try { return JSON.parse(await fs.readFile(file, "utf8")); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    await delay(10);
+  }
+  assert.fail(`no launch evidence written to ${file}`);
+}
+
+function evidenceFile(context, sessionId) {
+  return path.join(context.homeDir, ".aimgr", "session-owners", context.runtime,
+    "launch-evidence", sessionId, `${context.launchId}.json`);
+}
+
+test("a Claude launch without hooks or owner uses the running child's native PID registration", async t => {
+  const homeDir = await temporaryHome(t, "m5");
+  const config = path.join(homeDir, ".claude");
+  await fs.mkdir(path.join(config, "sessions"), { recursive: true });
+  const sessionId = randomUUID(), pid = process.pid;
+  const context = captureLaunch({ runtime: "claude", homeDir, env: {}, mode: "interactive", terminal: true });
+  const registration = path.join(config, "sessions", `${pid}.json`);
+  await fs.writeFile(registration, JSON.stringify({ sessionId, pid, startedAt: context.launchedAtMs - 1 }));
+  assert.equal(readClaudeProcessSession(pid, config, context.launchedAtMs), null);
+  await fs.writeFile(registration, JSON.stringify({ sessionId, pid, startedAt: context.launchedAtMs }));
+  createLaunchObserver(context)(readClaudeProcessSession(pid, config, context.launchedAtMs));
+  const file = evidenceFile(context, sessionId);
+  const evidence = await readWhenWritten(file);
+  assert.equal(evidence.binding_evidence, "claude_process_session");
+  assert.equal(evidence.host, "m5");
+  assert.equal(evidence.fleet_host, true);
+  assert.equal(evidence.owner_declared, false);
+  assert.equal(evidence.terminal, true);
+  assert.equal(evidence.parent_session_id, undefined);
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  await readWhenWritten(path.join(homeDir, ".aimgr", "session-owners", "local-process", `${pid}.json`));
+});
+
+test("a stripped shell gets its nearest proven native process as immediate mixed-runtime parent", async t => {
+  const homeDir = await temporaryHome(t);
+  const parent = randomUUID(), sessionId = randomUUID();
+  const context = captureLaunch({ homeDir, env: {}, runtime: "claude", mode: "headless" });
+  createLaunchObserver(context)({ sessionId: parent, pid: process.pid, bindingEvidence: "claude_process_session" });
+  await readWhenWritten(path.join(homeDir, ".aimgr", "session-owners", "local-process", `${process.pid}.json`));
+
+  const moduleUrl = new URL("../src/launch-evidence.js", import.meta.url).href;
+  const { stdout } = await exec(process.execPath, ["--input-type=module", "-e", `
+    import { captureLaunch, createLaunchObserver } from ${JSON.stringify(moduleUrl)};
+    const context = captureLaunch({ runtime: "agy", homeDir: process.argv[1], env: {}, mode: "headless" });
+    createLaunchObserver(context)({ sessionId: process.argv[2], bindingEvidence: "agy_transcript_fd" });
+    console.log(context.launchId);
+  `, homeDir, sessionId], { env: { PATH: "/usr/bin:/bin" } });
+  const evidence = await readWhenWritten(evidenceFile({ runtime: "agy", homeDir, launchId: stdout.trim() }, sessionId));
+  assert.equal(evidence.parent_session_id, parent);
+  assert.equal(evidence.parent_runtime, "claude");
+  assert.equal(evidence.parent_host, "studio");
+  assert.equal(evidence.parent_source, "local_process");
+});
+
+test("remote context binds only one launch and leaves the resumed receipt and previous scope intact", async t => {
+  const homeDir = await temporaryHome(t);
+  const parent = randomUUID(), sessionId = randomUUID();
+  const request = { launch_id: randomUUID(), request_id: randomUUID(), host: "studio", parent_host: "m5",
+    parent_runtime: "agy", parent_session_id: parent, owner_company: "poker-skill",
+    sent_at: new Date().toISOString(), credentials: "synthetic-field-to-drop" };
+  const env = { [REMOTE_LAUNCH_CONTEXT]: JSON.stringify(request), PD_FOR: "ST-12" };
+  const start = captureLaunch({ homeDir, env, runtime: "codex", mode: "headless" });
+  assert.equal(JSON.parse(start.remote).credentials, undefined);
+  const binding = { sessionId, bindingEvidence: "codex_rollout_fd", fileId: "10:20" };
+  createLaunchObserver(start)(binding);
+  const original = await readWhenWritten(evidenceFile(start, sessionId));
+  assert.equal(original.parent_session_id, parent);
+  assert.equal(original.parent_runtime, "agy");
+  assert.equal(original.parent_host, "m5");
+  assert.equal(original.remote_request_id, request.request_id);
+  assert.equal(original.work_thing, "ST-12");
+  assert.equal(original.host, "studio");
+
+  const resume = captureLaunch({ homeDir, env: { ...env, PD_FOR: "ST-13" }, runtime: "codex",
+    mode: "headless", operation: "resume" });
+  createLaunchObserver(resume)(binding);
+  const later = await readWhenWritten(evidenceFile(resume, sessionId));
+  assert.equal(later.operation, "resume");
+  assert.equal(later.parent_session_id, undefined);
+  assert.equal(later.remote_shell, true);
+  assert.equal(later.work_thing, "ST-13");
+  assert.deepEqual(await readWhenWritten(evidenceFile(start, sessionId)), original);
+});
+
+test("one SSH command can bind independent siblings without rebinding another command", async t => {
+  const homeDir = await temporaryHome(t);
+  const parent = randomUUID(), requestId = randomUUID();
+  const env = { SSH_CONNECTION: "192.0.2.1 10 192.0.2.2 22", [REMOTE_LAUNCH_CONTEXT]: JSON.stringify({
+    launch_id: requestId, parent_host: "m5", parent_runtime: "agy", parent_session_id: parent,
+    transport: "ssh", sent_at: new Date().toISOString(),
+  }) };
+  const shell = 70001, sshd = 70002;
+  const rows = commandStart => async () => new Map([
+    [process.pid, { pid: process.pid, parentPid: shell, started: "invocation", executable: "node" }],
+    [shell, { pid: shell, parentPid: sshd, started: commandStart, executable: "-zsh" }],
+    [sshd, { pid: sshd, parentPid: 1, started: "connection", executable: "sshd" }],
+  ]);
+  async function launch(commandStart) {
+    const context = captureLaunch({ homeDir, env, runtime: "codex", mode: "headless" });
+    const sessionId = randomUUID();
+    createLaunchObserver(context, { readProcesses: rows(commandStart) })({ sessionId, bindingEvidence: "codex_rollout_fd" });
+    return readWhenWritten(evidenceFile(context, sessionId));
+  }
+  const [one, two] = await Promise.all([launch("first shell"), launch("first shell")]);
+  for (const sibling of [one, two]) {
+    assert.equal(sibling.parent_session_id, parent);
+    assert.equal(sibling.remote_request_id, requestId);
+    assert.equal(sibling.remote_launch_id, sibling.launch_id);
+  }
+  assert.notEqual(one.remote_launch_id, two.remote_launch_id);
+  const replay = await launch("different shell");
+  assert.equal(replay.parent_session_id, undefined);
+  assert.equal(replay.remote_shell, true);
+});
+
+test("ambiguous launcher variables stay disputed while Codex's native parent is retained", async t => {
+  const homeDir = await temporaryHome(t);
+  const parent = randomUUID();
+  const context = captureLaunch({ homeDir, runtime: "codex", mode: "headless",
+    env: { CODEX_THREAD_ID: parent, CLAUDE_CODE_SESSION_ID: randomUUID(), PD_FOR: "ST-1" } });
+  const observe = createLaunchObserver(context);
+  const first = randomUUID(), second = randomUUID();
+  observe({ sessionId: first, bindingEvidence: "codex_rollout_fd" });
+  observe({ sessionId: second, parentThreadId: parent, bindingEvidence: "codex_rollout_fd" });
+  const disputed = await readWhenWritten(evidenceFile(context, first));
+  assert.equal(disputed.parent_conflict, true);
+  assert.equal(disputed.parent_session_id, undefined);
+  const native = await readWhenWritten(evidenceFile(context, second));
+  assert.equal(native.parent_source, "native");
+  assert.equal(native.parent_session_id, parent);
+  assert.equal(native.launch_mode, "native_subagent");
+  assert.equal(native.work_thing, undefined);
+});

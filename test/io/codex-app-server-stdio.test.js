@@ -7,7 +7,7 @@ import { PassThrough, Writable } from "node:stream";
 import { superviseCodexAppServerStdio } from "../../src/io/codex-app-server-stdio.js";
 import { codexSettingsView, reconcileCodexSettings } from "../../src/io/codex-settings.js";
 
-async function fixture(t, output = new PassThrough(), nativeStdin) {
+async function fixture(t, output = new PassThrough(), nativeStdin, onThread) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-stdio-"));
   const source = path.join(root, "config.toml"); fs.writeFileSync(source, "");
   const entry = codexSettingsView({ base: path.join(root, "aim"), source, home: root });
@@ -15,7 +15,8 @@ async function fixture(t, output = new PassThrough(), nativeStdin) {
   const input = new PassThrough(), nativeInput = [], received = [], errors = [];
   const child = { stdin: nativeStdin ?? new Writable({ write(chunk, _encoding, callback) { nativeInput.push(chunk.toString()); callback(); } }), stdout: new PassThrough() };
   if (output instanceof PassThrough) output.on("data", chunk => received.push(chunk.toString()));
-  const owner = superviseCodexAppServerStdio({ input, output, child, entry, flush: () => reconcileCodexSettings(entry), onError: error => errors.push(error) });
+  const owner = superviseCodexAppServerStdio({ input, output, child, entry, flush: () => reconcileCodexSettings(entry),
+    onError: error => errors.push(error), onThread });
   t.after(async () => {
     if (fs.existsSync(path.join(entry.directory, "intents"))) fs.chmodSync(path.join(entry.directory, "intents"), 0o700);
     await owner.close(); input.destroy(); output.destroy(); child.stdin.destroy(); child.stdout.destroy();
@@ -46,6 +47,23 @@ test("stdio forwards native response envelopes, notifications and server request
   f.child.stdout.end(messages.join("\n") + "\n"); f.input.end();
   await bounded(f.owner.finished);
   assert.equal(f.received.join(""), messages.join("\n") + "\n"); assert.equal(f.errors.length, 0);
+});
+
+test("owned stdio observes the thread in a matched RPC response and preserves native messages", async t => {
+  const threads = [];
+  const f = await fixture(t, undefined, undefined, thread => threads.push(thread));
+  const requests = [
+    { id: 1, method: "thread/start" }, { id: 2, method: "thread/resume", params: { threadId: "unmatched" } },
+    { id: 3, method: "thread/resume", params: { threadId: "", path: "local-path" } }, { id: 4, method: "turn/start" },
+  ].map(value => JSON.stringify(value) + "\n");
+  for (const request of requests) f.input.write(request);
+  await observed(() => f.nativeInput.length === requests.length);
+  assert.deepEqual(f.nativeInput, requests);
+  const messages = [1, 2, 3, 4, 5].map(id => JSON.stringify({ id, result: { thread: { id: `native-${id}` } } }) + "\n");
+  f.child.stdout.end(messages.join("")); f.input.end();
+  await bounded(f.owner.finished);
+  assert.deepEqual(f.received, messages);
+  assert.deepEqual(threads.map(({ operation, sessionId }) => [operation, sessionId]), [["start", "native-1"], ["resume", "native-3"]]);
 });
 
 test("private intent settlement failure cannot swallow native responses", async t => {

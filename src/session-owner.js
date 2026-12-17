@@ -3,11 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { scopeIds } from "./launch-evidence.js";
 
 const VALID_RUNTIMES = new Set(["claude", "codex", "agy"]);
 const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // A native revert adds a second ID to the filename for an existing thread.
 const CODEX_ROLLOUT_RE = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-f-]{36})\.jsonl$/i;
+const CODEX_REVERTED_ROLLOUT_RE = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-f-]{36})_([0-9a-f-]{36})\.jsonl$/i;
 const CODEX_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{4,128}$/;
@@ -92,29 +94,7 @@ export function resolveSessionOwner(env = process.env, { sessionId = null } = {}
   };
 }
 
-// Keep these prefixes in sync with the caller's record ID validation.
-// A seat's current workspace is shared and can no longer say what launched a helper.
-const WORK_PREFIXES = new Set([
-  "A", "AD", "ADM", "ADSET", "AGT", "AP", "AT", "AUD", "B", "BM", "BRD", "C", "CG", "CM",
-  "COL", "CON", "CR", "D", "DEF", "DEP", "DSN", "EXP", "F", "G", "I", "IDEA", "INC", "IS",
-  "J", "LOG", "M", "MC", "MON", "MSG", "N", "PDT", "PER", "PG", "PL", "PM", "POD", "PR",
-  "PROC", "PT", "PU", "Q", "QA", "R", "REL", "RES", "RM", "RQ", "RS", "RULE", "RUN", "S",
-  "SCR", "SR", "SRC", "ST", "STEP", "TH", "TL", "TP", "U", "V", "W", "WU", "X",
-]);
-const PROCESS_PREFIXES = new Set(["PV", "P", "T", "TM"]);
 const HELPER_KINDS = new Set(["helper", "helper_subprocess", "scheduled_job", "approvals_cold_read", "script"]);
-
-function scopeIds(work, processId, approvalPrefix) {
-  const prefix = id => typeof id === "string" && /^([A-Z]{1,20})-[0-9]{1,20}$/.exec(id)?.[1];
-  const fields = {};
-  const workPrefix = prefix(work);
-  if (workPrefix && !PROCESS_PREFIXES.has(workPrefix) &&
-      (WORK_PREFIXES.has(workPrefix) || workPrefix === clean(approvalPrefix)?.toUpperCase())) {
-    fields.work_thing = work;
-  }
-  if (PROCESS_PREFIXES.has(prefix(processId))) fields.process_or_timer = processId;
-  return fields;
-}
 
 // Capture before spawn. A later hook, descriptor poll or native subagent can
 // observe a different task in the same process tree.
@@ -370,8 +350,11 @@ function codexThreadId(value) {
   return typeof value === "string" && THREAD_ID_RE.test(value) ? value.toLowerCase() : null;
 }
 
-export function readCodexRolloutMeta(filePath, { readPath = filePath, device, inode, observedBytes } = {}) {
-  const filenameId = codexThreadId(path.basename(filePath).match(CODEX_ROLLOUT_RE)?.[1]);
+export function readCodexRolloutMeta(filePath, { readPath = filePath, device, inode, observedBytes,
+  allowReverted = false } = {}) {
+  const name = path.basename(filePath);
+  const reverted = allowReverted ? name.match(CODEX_REVERTED_ROLLOUT_RE) : null;
+  const filenameId = codexThreadId(name.match(CODEX_ROLLOUT_RE)?.[1] ?? (codexThreadId(reverted?.[2]) ? reverted[1] : null));
   if (!filenameId) return null;
   let fd;
   try {
@@ -379,7 +362,7 @@ export function readCodexRolloutMeta(filePath, { readPath = filePath, device, in
     const stat = fs.fstatSync(fd, { bigint: true });
     if (!stat.isFile()) return null;
     if (device !== undefined && (stat.dev !== device || stat.ino !== inode)) return null;
-    const buf = Buffer.allocUnsafe(256 * 1024);
+    const buf = Buffer.allocUnsafe(Math.min(Number(stat.size), 1024 * 1024));
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     const newline = buf.subarray(0, bytesRead).indexOf(0x0a);
     if (newline < 0) return null;
@@ -404,8 +387,8 @@ export function readCodexRolloutMeta(filePath, { readPath = filePath, device, in
   }
 }
 
-function normalizeSessionsPrefixes(codexHome) {
-  const raw = path.resolve(codexHome, "sessions");
+function normalizeSessionsPrefixes(codexHome, folder) {
+  const raw = path.resolve(codexHome, folder);
   const prefixes = new Set([raw.endsWith(path.sep) ? raw : raw + path.sep]);
   try {
     const real = fs.realpathSync(raw);
@@ -478,7 +461,7 @@ function childWritableJsonlDescriptors(pid, { directories = false } = {}) {
       } catch { /* FD closed concurrently. */ }
     }
   } else if (process.platform === "darwin") {
-    const out = execFileSync("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-F0pRfatDins"], {
+    const out = execFileSync("/usr/sbin/lsof", ["-nPb", "-a", "-p", String(pid), "-F0pRfatDins"], {
       encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"],
     });
     const [processFields, ...files] = out.split("\0\n");
@@ -500,17 +483,19 @@ function childWritableJsonlDescriptors(pid, { directories = false } = {}) {
   return descriptors;
 }
 
-export function discoverCodexProcessSessions(pid, codexHome) {
+export function discoverCodexProcessSessions(pid, codexHome, { resuming = false } = {}) {
   const sessions = [];
   if (!Number.isInteger(pid) || pid <= 0 || !codexHome) return { sessions, pending: false };
-  const prefixes = normalizeSessionsPrefixes(codexHome);
+  const prefixes = normalizeSessionsPrefixes(codexHome, "sessions");
+  if (resuming) prefixes.push(...normalizeSessionsPrefixes(codexHome, "archived_sessions"));
   let pending = false;
   try {
     for (const descriptor of childWritableJsonlDescriptors(pid)) {
       const { filePath } = descriptor;
       if (!prefixes.some(prefix => filePath.startsWith(prefix))) continue;
-      if (!CODEX_ROLLOUT_RE.test(path.basename(filePath))) continue;
-      const meta = readCodexRolloutMeta(filePath, descriptor);
+      const name = path.basename(filePath);
+      if (!CODEX_ROLLOUT_RE.test(name) && !(resuming && CODEX_REVERTED_ROLLOUT_RE.test(name))) continue;
+      const meta = readCodexRolloutMeta(filePath, { ...descriptor, allowReverted: resuming });
       if (meta) sessions.push({ ...meta, rolloutStem: path.basename(filePath, ".jsonl") });
       else pending = true;
     }
@@ -521,10 +506,46 @@ export function discoverCodexProcessSessions(pid, codexHome) {
   return { sessions, pending };
 }
 
+export function discoverClaudeProcessSessions(pid, configDir, launchedAtMs, operation,
+  descriptors = childWritableJsonlDescriptors) {
+  if (!Number.isInteger(pid) || pid <= 0 || !configDir) return [];
+  const projects = fs.realpathSync(path.join(configDir, "projects"));
+  const sessions = [];
+  for (const { filePath, readPath = filePath, device, inode } of descriptors(pid)) {
+    const [project, name, ...extra] = path.relative(projects, filePath).split(path.sep);
+    const sessionId = name?.endsWith(".jsonl") && name.slice(0, -6);
+    if (!project || project === ".." || extra.length || !THREAD_ID_RE.test(sessionId || "")) continue;
+    try {
+      const info = fs.statSync(readPath, { bigint: true });
+      const createdAtMs = Number(info.birthtimeNs / 1000000n);
+      if (!info.isFile() || info.dev !== device || info.ino !== inode ||
+          (operation !== "resume" && createdAtMs < launchedAtMs)) continue;
+      sessions.push({ sessionId, fileId: `${info.dev}:${info.ino}`, createdAtMs });
+    } catch { /* Append or close can race the descriptor read. */ }
+  }
+  return sessions;
+}
+
+export function readClaudeProcessSession(pid, configDir, launchedAtMs) {
+  if (!Number.isInteger(pid) || pid <= 1 || !path.isAbsolute(configDir ?? "")) return null;
+  let fd;
+  try {
+    fd = fs.openSync(path.join(configDir, "sessions", `${pid}.json`),
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const info = fs.fstatSync(fd);
+    if (!info.isFile() || info.uid !== process.getuid() || info.size > 4096) return null;
+    const { pid: nativePid, sessionId, startedAt } = JSON.parse(fs.readFileSync(fd, "utf8"));
+    if (nativePid !== pid || !Number.isSafeInteger(startedAt) || startedAt < launchedAtMs ||
+        startedAt > Date.now() || !THREAD_ID_RE.test(sessionId ?? "")) return null;
+    return { sessionId, pid, bindingEvidence: "claude_process_session" };
+  } catch { return null; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
 // Only a writable descriptor of our direct child proves which launch produced
 // this conversation. Never inspect the text of an Antigravity conversation.
 export function discoverAgyProcessSessions(pid, accountHome, launchedAtMs,
-  descriptors = child => childWritableJsonlDescriptors(child, { directories: true })) {
+  descriptors = child => childWritableJsonlDescriptors(child, { directories: true }), resumeSessionId = null) {
   if (!Number.isInteger(pid) || pid <= 0 || !accountHome || !Number.isSafeInteger(launchedAtMs)) return [];
   const brain = path.join(accountHome, ".gemini", "antigravity-cli", "brain");
   const sessions = new Set();
@@ -539,7 +560,7 @@ export function discoverAgyProcessSessions(pid, accountHome, launchedAtMs,
       // A terminal can also open old conversations. Only new conversations
       // created after this launch can acquire their original owner here.
       const created = fs.lstatSync(path.join(brain, sid), { bigint: true }).birthtimeNs;
-      if (created > BigInt(launchedAtMs) * 1000000n) sessions.add(sid);
+      if (resumeSessionId ? sid === resumeSessionId : created > BigInt(launchedAtMs) * 1000000n) sessions.add(sid);
     } catch { /* The file disappeared or changed while inspecting its metadata. */ }
   }
   return [...sessions];

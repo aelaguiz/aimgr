@@ -533,6 +533,7 @@ export async function maintainRedisClaudeCredential(context, {
             timeoutMs: maintenanceTimeoutMs(deadlineMs),
             deadlineMs,
             signal,
+            serviceName: "claude_credential_maintenance",
           });
         } catch (error) {
           launchError = error;
