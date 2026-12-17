@@ -119,10 +119,10 @@ test("one SSH command can bind independent siblings without rebinding another co
   const rows = commandStart => async () => new Map([
     [process.pid, { pid: process.pid, parentPid: shell, started: "invocation", executable: "node" }],
     [shell, { pid: shell, parentPid: sshd, started: commandStart, executable: "-zsh" }],
-    [sshd, { pid: sshd, parentPid: 1, started: "connection", executable: "sshd" }],
+    [sshd, { pid: sshd, parentPid: 1, started: "connection", executable: "/usr/libexec/sshd-session: test@pts/2" }],
   ]);
-  async function launch(commandStart) {
-    const context = captureLaunch({ homeDir, env, runtime: "codex", mode: "headless" });
+  async function launch(commandStart, launchEnv = env) {
+    const context = captureLaunch({ homeDir, env: launchEnv, runtime: "codex", mode: "headless" });
     const sessionId = randomUUID();
     createLaunchObserver(context, { readProcesses: rows(commandStart) })({ sessionId, bindingEvidence: "codex_rollout_fd" });
     return readWhenWritten(evidenceFile(context, sessionId));
@@ -137,13 +137,27 @@ test("one SSH command can bind independent siblings without rebinding another co
   const replay = await launch("different shell");
   assert.equal(replay.parent_session_id, undefined);
   assert.equal(replay.remote_shell, true);
+  const otherParent = randomUUID(), otherRequest = randomUUID();
+  const otherEnv = { ...env, [REMOTE_LAUNCH_CONTEXT]: JSON.stringify({
+    launch_id: otherRequest, parent_host: "home", parent_runtime: "claude", parent_session_id: otherParent,
+    transport: "ssh", sent_at: new Date().toISOString(),
+  }) };
+  const other = await launch("different shell", otherEnv);
+  assert.equal(other.parent_session_id, otherParent);
+  assert.equal(other.parent_host, "home");
+  assert.equal(other.parent_runtime, "claude");
+  assert.equal(other.remote_request_id, otherRequest);
+  const stripped = await launch("first shell", {});
+  assert.equal(stripped.remote_shell, true);
+  assert.equal(stripped.parent_session_id, undefined);
 });
 
 test("ambiguous launcher variables stay disputed while Codex's native parent is retained", async t => {
   const homeDir = await temporaryHome(t);
   const parent = randomUUID();
   const context = captureLaunch({ homeDir, runtime: "codex", mode: "headless",
-    env: { CODEX_THREAD_ID: parent, CLAUDE_CODE_SESSION_ID: randomUUID(), PD_FOR: "ST-1" } });
+    env: { PD_PARENT_SESSION_ID: parent, PD_PARENT_RUNTIME: "codex", PD_FOR: "ST-1" },
+    parentEnv: { CODEX_THREAD_ID: parent, CLAUDE_CODE_SESSION_ID: randomUUID() } });
   const observe = createLaunchObserver(context);
   const first = randomUUID(), second = randomUUID();
   observe({ sessionId: first, bindingEvidence: "codex_rollout_fd" });

@@ -122,7 +122,7 @@ test("concurrent Codex launches sharing a home keep separate proven identities w
   const parentB = "22222222-2222-2222-2222-222222222222";
   const a = start(fx, { seat: "seat-a", member: "M-10", parent: parentA, args: ["exec", "first"],
     scope: { PD_LAUNCH_KIND: "approvals_cold_read", PD_OWNER_COMPANY: "example" } });
-  const b = start(fx, { seat: "seat-b", member: "M-20", parent: parentB,
+  const b = start(fx, { seat: "seat-b", member: "M-20", parent: parentB, args: ["--disable", "hooks"],
     scope: { PD_LAUNCH_KIND: "pod_seat", PD_OWNER_POD: "area", PD_OWNER_COMPANY: "second" } });
   const [childA, childB] = await Promise.all([a.ready, b.ready]);
   const oldEnv = { PD_OWNER_SEAT: "seat-a", PD_OWNER_MEMBER: "M-10", PD_PARENT_SESSION_ID: parentA };
@@ -218,7 +218,7 @@ test("a resume argument, old header, read-only descriptor and mismatched native 
   assert.equal((await session.finished).code, 0);
 });
 
-test("an ownerless Herdr resume records the actual writable thread without claiming its original owner", async t => {
+test("an ownerless interactive resume records the actual writable thread without claiming its original owner", async t => {
   const fx = withOwnerFixture(t);
   const threadId = "01a26820-eeee-7000-8000-000000000005";
   const session = start(fx, { args: ["resume", threadId], terminal: true, scope: { HERDR_PANE_ID: "fixture" } });
@@ -240,7 +240,8 @@ test("an ownerless Herdr resume records the actual writable thread without claim
   assert.equal(launch.session_id, threadId);
   assert.equal(launch.operation, "resume");
   assert.equal(launch.owner_declared, false);
-  assert.equal(launch.terminal_context, "herdr");
+  assert.equal(launch.launch_mode, "interactive");
+  assert.equal(launch.terminal, true);
   assert.equal(launch.native_created_at, "2025-11-22T09:42:01.893Z");
   assert.equal(fs.existsSync(fx.receipt(threadId)), false);
   child.stdin.end();

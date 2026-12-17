@@ -227,7 +227,7 @@ async function handleRedisCodexRun(context) {
   if (budgetLaunch) {
     if (stdout.isTTY) stdout.write(`[aim] Codex budget account: ${budgetLabel}\n`);
     const launched = await launchKeepingHerdrPaneName(context, { giveBack: resuming }, () => runCodexInteractiveImpl({
-      homeDir, cwd: process.cwd(), ...budgetLaunch, modelOnly: Boolean(opts.modelOnly),
+      homeDir, cwd: process.cwd(), ...budgetLaunch, parentLaunchEnv: env, modelOnly: Boolean(opts.modelOnly),
     }));
     if (launched?.code !== 0) setExitCode(Number.isInteger(launched?.code) ? launched.code : 1);
     return;
@@ -261,6 +261,7 @@ async function handleRedisCodexRun(context) {
     homeDir: context.homeDir,
     cwd: process.cwd(),
     env: codexLaunchEnv(context, result.activated.prepared),
+    parentLaunchEnv: env,
     prepared: result.activated.prepared,
     args,
     modelOnly: Boolean(context.opts.modelOnly),
@@ -600,6 +601,7 @@ async function handleRedisCodexResumeFresh(context) {
     homeDir,
     cwd: process.cwd(),
     env: freshLaunchEnv,
+    parentLaunchEnv: context.env,
     prepared: activation.activated.prepared,
     args,
     resumeFreshThreadId: plan.newId,

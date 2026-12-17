@@ -42,6 +42,7 @@ export async function runCodexInteractive({
   homeDir,
   cwd = process.cwd(),
   env = process.env,
+  parentLaunchEnv = env,
   args = [],
   prepared,
   modelOnly = false,
@@ -231,6 +232,7 @@ export async function runCodexInteractive({
       runtime: "codex", homeDir, launchedAtMs, terminal,
       mode: terminal ? "interactive" : "headless",
       env: { ...effectiveEnv, ...(workAssignment?.work ? { PD_FOR: workAssignment.work } : {}) },
+      parentEnv: parentLaunchEnv,
     }));
   }
   const transport = ownedAppServer ? superviseCodexAppServerStdio({ input: stdin, output: stdout, child,

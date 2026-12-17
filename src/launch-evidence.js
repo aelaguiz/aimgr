@@ -132,17 +132,17 @@ function environmentParents(env, host) {
   return [...ids.values()];
 }
 
-// An env-free nested command remains a descendant of the native client.
-// Read only process numbers and process birth dates. Never read argv or env.
+// An env-free command remains a descendant of its native client or SSH server.
+// Read process identities, birth dates and executable names without argv or env.
 async function processTable() {
-  const { stdout } = await exec("/bin/ps", ["-A", "-o", "pid=,ppid=,lstart=,tty=,pgid=,tpgid=,comm="], {
+  const { stdout } = await exec("/bin/ps", ["-A", "-o", "pid=,ppid=,lstart=,comm="], {
     env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, timeout: 2000, maxBuffer: 1024 * 1024,
   });
   const rows = new Map();
   for (const line of stdout.split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(\S+)\s+(\d+)\s+(-?\d+)\s+(.+)$/.exec(line);
+    const match = /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(line);
     if (match) rows.set(Number(match[1]), { pid: Number(match[1]), parentPid: Number(match[2]), started: match[3],
-      tty: match[4], group: Number(match[5]), foregroundGroup: Number(match[6]), executable: match[7] });
+      executable: match[4] });
   }
   return rows;
 }
@@ -158,23 +158,8 @@ function ancestors(rows) {
   return processes;
 }
 
-function directTerminalApplication(current, parents) {
-  if (!current || current.group <= 1 || current.group !== current.foregroundGroup) return false;
-  // Terminal.app creates a login process and its shell on the same foreground
-  // terminal. A child of a runtime, PTY program or multiplexer has a different
-  // chain. Other terminals still carry the ordinary TTY evidence.
-  const terminal = parents.findIndex(info => info.executable === "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal");
-  if (terminal < 2) return false;
-  const shell = parents[terminal - 2], login = parents[terminal - 1];
-  return path.basename(login.executable) === "login" && shell.tty === current.tty && login.tty === current.tty
-    && /^(?:-)?(?:zsh|bash|sh|fish)$/.test(path.basename(shell.executable))
-    && parents.slice(0, terminal - 2).every(entry => path.basename(entry.executable) === "node" && entry.tty === current.tty);
-}
-
-function sshCommandScope(current, parents, connection) {
-  if (!connection) return null;
-  const sshd = parents.findIndex(info => /^(?:sshd|sshd-session)(?:: .+)?$/.test(path.basename(info.executable)));
-  if (sshd < 0) return null;
+function sshCommandScope(current, parents, sshd, connection) {
+  if (!connection || sshd < 0) return null;
   const command = parents[sshd - 1] ?? current;
   if (!command) return null;
   return createHash("sha256").update(JSON.stringify([connection, command.pid, command.started,
@@ -210,7 +195,7 @@ async function registerLocalProcess(home, rows, pid, record) {
 
 // Snapshot only the fields attribution may observe. The asynchronous reads and
 // writes begin after spawn, and cannot affect the invocation or grant access.
-export function captureLaunch({ runtime, env = process.env, homeDir = os.homedir(), terminal = false,
+export function captureLaunch({ runtime, env = process.env, parentEnv = env, homeDir = os.homedir(), terminal = false,
   mode, operation = "start", launchedAtMs = Date.now(), serviceName }) {
   const launchKind = matching(env.PD_LAUNCH_KIND, SLUG);
   const ownerCompany = matching(env.PD_OWNER_COMPANY, SLUG);
@@ -227,18 +212,17 @@ export function captureLaunch({ runtime, env = process.env, homeDir = os.homedir
       || env.POD_DASHBOARD_AGENT_TOKEN_FILE || env.POD_DASHBOARD_AGENT_TOKEN || env.AGENT_ID),
     scope, approvalPrefix, isRemoteShell,
     sshConnection: sshConnection ? createHash("sha256").update(env.SSH_CONNECTION).digest("hex") : null,
-    herdr: Boolean(env.HERDR_PANE_ID || env.HERDR_WORKSPACE_ID || env.HERDR_SESSION),
     podInteractive: env.POD_INTERACTIVE_OUTBOUND === "1",
     parentEnv: Object.fromEntries(["PD_PARENT_SESSION_ID", "PD_PARENT_RUNTIME", ...PARENT_ENV.map(([, name]) => name)]
-      .flatMap(name => matching(env[name], name === "PD_PARENT_RUNTIME" ? /^(claude|codex|agy)$/ : UUID)
-        ? [[name, env[name]]] : [])),
+      .flatMap(name => matching(parentEnv[name], name === "PD_PARENT_RUNTIME" ? /^(claude|codex|agy)$/ : UUID)
+        ? [[name, parentEnv[name]]] : [])),
     remote: remote ? JSON.stringify(remote) : undefined,
   };
 }
 
 export function createLaunchObserver(context, { readProcesses = processTable } = {}) {
   const { launchId, runtime, homeDir, launchedAtMs, terminal, mode, operation, launchKind, ownerCompany,
-    ownerDeclared, scope, approvalPrefix, isRemoteShell, sshConnection, herdr, podInteractive, parentEnv, remote,
+    ownerDeclared, scope, approvalPrefix, isRemoteShell, sshConnection, podInteractive, parentEnv, remote,
     serviceName, probeAttemptId } = context;
   const pending = new Set();
   let hostEvidence, processEvidence, callerEvidence;
@@ -249,9 +233,9 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
     const local = await localProcessParent(homeDir, parents, hosts.host);
     const candidates = environmentParents(parentEnv, hosts.host);
     const current = rows?.get(process.pid);
-    return { ...hosts, local, candidates, inHerdr: herdr || parents.some(info => path.basename(info.executable) === "herdr"),
-      directTerminal: directTerminalApplication(current, parents),
-      sshScope: sshCommandScope(current, parents, matching(sshConnection, /^[0-9a-f]{64}$/)),
+    const sshd = parents.findIndex(info => /(?:^|\/)sshd(?:-session)?(?:: .+)?$/.test(info.executable));
+    return { ...hosts, local, candidates, remoteShell: isRemoteShell || sshd >= 0,
+      sshScope: sshCommandScope(current, parents, sshd, matching(sshConnection, /^[0-9a-f]{64}$/)),
       remote: remoteClaim(remote, hosts.host, ownerCompany, sshConnection) };
   })();
   return function observe({ sessionId, bindingEvidence, parentThreadId, pid, fileId, rolloutStem,
@@ -262,13 +246,13 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
         || pending.has(id)) return;
     pending.add(id);
     void (async () => {
-      const { host, fleetHost, local, candidates, remote: forwarded, inHerdr, directTerminal, sshScope } = await getCallerEvidence();
+      const { host, fleetHost, local, candidates, remote: forwarded, remoteShell, sshScope } = await getCallerEvidence();
       const nativeParent = matching(parentThreadId, UUID)?.toLowerCase();
       const directParent = nativeParent ? { parent_session_id: nativeParent, parent_runtime: runtime,
         parent_host: host, parent_source: "native" } : local;
       const localClaims = candidates.filter(entry => entry.parent_session_id !== id);
-      const parentConflict = !directParent && (localClaims.length > 1 || Boolean(forwarded && localClaims.length));
       const verifiedLocal = directParent?.parent_session_id !== id ? directParent : null;
+      const parentConflict = !verifiedLocal && (localClaims.length > 1 || Boolean(forwarded && localClaims.length));
       let parent = parentConflict ? null : verifiedLocal || localClaims[0] || null;
       const nowMs = Date.now();
       if (!parent && !parentConflict && forwarded?.parent_session_id !== id && forwarded) {
@@ -301,10 +285,8 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
         recorded_at: new Date(nowMs).toISOString(),
         launch_mode: nativeParent ? "native_subagent" : mode, operation: nativeParent ? "start" : actualOperation,
         terminal: !nativeParent && terminal, owner_declared: ownerDeclared,
-        ...(terminal && !nativeParent
-          ? { terminal_context: isRemoteShell ? "ssh" : inHerdr ? "herdr" : directTerminal ? "local_terminal" : "tty" } : {}),
         ...(podInteractive ? { pod_interactive: true } : {}),
-        ...(isRemoteShell ? { remote_shell: true } : {}),
+        ...(remoteShell ? { remote_shell: true } : {}),
         ...(matching(launchKind, SLUG) ? { launch_kind: launchKind } : {}),
         ...(matching(ownerCompany, SLUG) ? { owner_company: ownerCompany } : {}),
         ...(matching(serviceName, SLUG) ? { service_name: serviceName } : {}),
