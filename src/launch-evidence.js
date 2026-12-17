@@ -173,28 +173,33 @@ async function localProcessParent(home, processes, host, detached) {
       if (value?.started === started && value.host === host && UUID.test(value.session_id)
           && RUNTIMES.has(value.runtime)) {
         // A detached shell can retain both Claude's ID and the Codex ID that
-        // Claude inherited. Verify the entire edge, not just a still-live PID.
+        // Claude inherited through its verified callers.
+        const codexAncestor = value.runtime === "claude" ? matching(value.codex_parent, UUID) : undefined;
         if (detached && (value.runtime !== "claude" || value.session_id !== detached.claude
-            || value.codex_parent !== detached.codex)) continue;
-        return { parent_session_id: value.session_id, parent_runtime: value.runtime,
-          parent_host: host, parent_source: "local_process" };
+            || codexAncestor !== detached.codex)) continue;
+        return { parent: { parent_session_id: value.session_id, parent_runtime: value.runtime,
+          parent_host: host, parent_source: "local_process" }, codexAncestor };
       }
     } catch { /* This ancestor has no active native binding. */ }
   }
   return null;
 }
 
-async function registerLocalProcess(home, rows, pid, record) {
+async function registerLocalProcess(home, rows, pid, record, inheritedCodexAncestor) {
   const info = rows?.get(pid);
   if (!info) return;
+  let codexAncestor;
+  if (record.runtime === "claude") {
+    codexAncestor = record.parent_runtime === "codex" && record.parent_host === record.host
+      ? record.parent_session_id : inheritedCodexAncestor;
+  }
   const file = path.join(home, ...HOME_STATE, "local-process", `${pid}.json`);
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = path.join(path.dirname(file), `.${randomUUID()}.tmp`);
   try {
     await fs.writeFile(tmp, JSON.stringify({ started: info.started, host: record.host,
       runtime: record.runtime, session_id: record.session_id,
-      ...(record.runtime === "claude" && record.parent_runtime === "codex" && record.parent_host === record.host
-        ? { codex_parent: record.parent_session_id } : {}) }) + "\n", { mode: 0o600, flag: "wx" });
+      ...(codexAncestor ? { codex_parent: codexAncestor } : {}) }) + "\n", { mode: 0o600, flag: "wx" });
     await fs.rename(tmp, file);
   } finally { await fs.unlink(tmp).catch(() => {}); }
 }
@@ -278,7 +283,7 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
       const { host, fleetHost, local, candidates, remote: forwarded, remoteShell, sshScope } = await getCallerEvidence();
       const nativeParent = matching(parentThreadId, UUID)?.toLowerCase();
       const directParent = nativeParent ? { parent_session_id: nativeParent, parent_runtime: runtime,
-        parent_host: host, parent_source: "native" } : local;
+        parent_host: host, parent_source: "native" } : local?.parent;
       const localClaims = candidates.filter(entry => entry.parent_session_id !== id);
       const verifiedLocal = directParent?.parent_session_id !== id ? directParent : null;
       const parentConflict = !verifiedLocal && (localClaims.length > 1 || Boolean(forwarded && localClaims.length));
@@ -340,7 +345,8 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
       };
       await atomicJson(path.join(homeDir, ...HOME_STATE, runtime, "launch-evidence", id, `${launchId}.json`), record);
       if (Number.isInteger(pid) && pid > 1 && !nativeParent) {
-        await registerLocalProcess(homeDir, await processEvidence, pid, record);
+        const codexAncestor = parent === local?.parent ? local.codexAncestor : undefined;
+        await registerLocalProcess(homeDir, await processEvidence, pid, record, codexAncestor);
       }
     })().catch(() => { pending.delete(id); });
   };

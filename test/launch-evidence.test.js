@@ -205,36 +205,49 @@ test("ambiguous launcher variables stay disputed while Codex's native parent is 
   assert.equal(native.work_thing, undefined);
 });
 
-test("a detached Claude shell needs a live binding that accounts for both inherited IDs", async t => {
+test("successive detached Claude shells keep the immediate caller and verify the inherited Codex ID", async t => {
   const homeDir = await temporaryHome(t);
-  const pid = 90001, codex = randomUUID(), claude = randomUUID();
+  const pid = 90001, childPid = 90002, codex = randomUUID(), claude = randomUUID();
   const table = (started = "original") => async () => new Map([
     [process.pid, { pid: process.pid, parentPid: 1, started: "child", executable: "node" }],
     [pid, { pid, parentPid: 1, started, executable: "claude" }],
+    [childPid, { pid: childPid, parentPid: 1, started: "original", executable: "claude" }],
   ]);
+  const registration = pid => path.join(homeDir, ".aimgr", "session-owners", "local-process", `${pid}.json`);
   const parent = captureLaunch({ runtime: "claude", mode: "headless", homeDir, env: { CODEX_THREAD_ID: codex } });
   createLaunchObserver(parent, { readProcesses: table() })({
     pid, sessionId: claude, bindingEvidence: "claude_process_session",
   });
-  await readWhenWritten(path.join(homeDir, ".aimgr", "session-owners", "local-process", pid + ".json"));
-  async function detached(fields = {}, started) {
+  assert.equal((await readWhenWritten(evidenceFile(parent, claude))).parent_session_id, codex);
+  await readWhenWritten(registration(pid));
+  async function detached(fields = {}, { started, nativePid } = {}) {
     const env = { CLAUDE_PID: String(pid), CLAUDE_CODE_SESSION_ID: claude, CODEX_THREAD_ID: codex, ...fields };
     const context = captureLaunch({ runtime: "claude", homeDir, mode: "headless", env });
     const sessionId = randomUUID();
-    createLaunchObserver(context, { readProcesses: table(started) })({ sessionId, bindingEvidence: "claude_json_result" });
+    createLaunchObserver(context, { readProcesses: table(started) })({ sessionId, pid: nativePid,
+      bindingEvidence: nativePid ? "claude_process_session" : "claude_json_result" });
     return readWhenWritten(evidenceFile(context, sessionId));
   }
-  const child = await detached();
+  const child = await detached({}, { nativePid: childPid });
   assert.equal(child.parent_session_id, claude);
   assert.equal(child.parent_runtime, "claude");
   assert.equal(child.parent_source, "local_process");
   assert.equal(child.parent_conflict, undefined);
+  await readWhenWritten(registration(childPid));
+
+  const fromChild = { CLAUDE_PID: String(childPid), CLAUDE_CODE_SESSION_ID: child.session_id };
+  const grandchild = await detached(fromChild);
+  assert.equal(grandchild.parent_session_id, child.session_id);
+  assert.equal(grandchild.parent_runtime, "claude");
+  assert.equal(grandchild.parent_source, "local_process");
+  assert.equal(grandchild.parent_conflict, undefined);
   for (const disputed of [
-    await detached({}, "reused"),
+    await detached({}, { started: "reused" }),
     await detached({ CLAUDE_CODE_SESSION_ID: randomUUID() }),
     await detached({ CODEX_THREAD_ID: randomUUID() }),
     await detached({ CLAUDE_PID: "" }),
     await detached({ ANTIGRAVITY_CONVERSATION_ID: randomUUID() }),
+    await detached({ ...fromChild, CODEX_THREAD_ID: randomUUID() }),
   ]) {
     assert.equal(disputed.parent_conflict, true);
     assert.equal(disputed.parent_session_id, undefined);
