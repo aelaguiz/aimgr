@@ -117,7 +117,7 @@ function remoteFields(raw) {
   } catch { return null; }
 }
 
-function environmentParents(env, host) {
+function environmentParents(env, host, includeExplicit = true) {
   const ids = new Map();
   for (const [runtime, name] of PARENT_ENV) {
     const id = matching(env[name], UUID)?.toLowerCase();
@@ -125,7 +125,7 @@ function environmentParents(env, host) {
       parent_host: host, parent_source: "launcher" });
   }
   const explicit = matching(env.PD_PARENT_SESSION_ID, UUID)?.toLowerCase();
-  if (!ids.size && explicit && RUNTIMES.has(env.PD_PARENT_RUNTIME)) {
+  if (includeExplicit && !ids.size && explicit && RUNTIMES.has(env.PD_PARENT_RUNTIME)) {
     ids.set("explicit", { parent_session_id: explicit, parent_runtime: env.PD_PARENT_RUNTIME,
       parent_host: host, parent_source: "launcher" });
   }
@@ -183,6 +183,34 @@ async function localProcessParent(home, processes, host, detached) {
     } catch { /* This ancestor has no active native binding. */ }
   }
   return null;
+}
+
+async function localCaller(context, rows, parents, host, includeExplicit) {
+  const { homeDir, parentEnv, remote, claudePid } = context;
+  let local = await localProcessParent(homeDir, parents, host);
+  const candidates = environmentParents(parentEnv, host, includeExplicit);
+  if (!local && !remote && candidates.length === 2 && parentEnv.CLAUDE_CODE_SESSION_ID && parentEnv.CODEX_THREAD_ID) {
+    const live = rows?.get(Number(claudePid));
+    if (live) local = await localProcessParent(homeDir, [live], host, {
+      claude: parentEnv.CLAUDE_CODE_SESSION_ID.toLowerCase(), codex: parentEnv.CODEX_THREAD_ID.toLowerCase(),
+    });
+  }
+  return { local, candidates };
+}
+
+export async function sshLaunchContext({ targetHost, requestId = randomUUID(), env = process.env, homeDir = os.homedir(),
+  readProcesses = processTable } = {}) {
+  if (!matching(targetHost, HOST) || !matching(requestId, UUID)) return null;
+  const { host, fleetHost } = await localHost(homeDir);
+  if (!fleetHost || targetHost === host) return null;
+  const context = captureLaunch({ env, homeDir });
+  const rows = await readProcesses().catch(() => null);
+  const { local, candidates } = await localCaller(context, rows, ancestors(rows), host, false);
+  const parent = local?.parent || (!context.remote && candidates.length === 1 ? candidates[0] : null);
+  if (!parent) return null;
+  return { transport: "ssh", launch_id: requestId, request_id: requestId, host: targetHost,
+    parent_host: host, parent_runtime: parent.parent_runtime, parent_session_id: parent.parent_session_id,
+    ...(context.ownerCompany ? { owner_company: context.ownerCompany } : {}), sent_at: new Date().toISOString() };
 }
 
 async function registerLocalProcess(home, rows, pid, record, inheritedCodexAncestor) {
@@ -250,7 +278,7 @@ export function captureLaunch({ runtime, env = process.env, parentEnv = env, hom
 
 export function createLaunchObserver(context, { readProcesses = processTable } = {}) {
   const { launchId, runtime, homeDir, launchedAtMs, terminal, mode, operation, launchKind, ownerCompany,
-    ownerDeclared, scope, approvalPrefix, isRemoteShell, sshConnection, podInteractive, parentEnv, remote,
+    ownerDeclared, scope, approvalPrefix, isRemoteShell, sshConnection, podInteractive, remote,
     serviceName, probeAttemptId } = context;
   const pending = new Set();
   let hostEvidence, processEvidence, callerEvidence;
@@ -259,14 +287,7 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
     const hosts = await getHostEvidence();
     const rows = await (processEvidence ??= readProcesses().catch(() => null));
     const parents = ancestors(rows);
-    let local = await localProcessParent(homeDir, parents, hosts.host);
-    const candidates = environmentParents(parentEnv, hosts.host);
-    if (!local && !remote && candidates.length === 2 && parentEnv.CLAUDE_CODE_SESSION_ID && parentEnv.CODEX_THREAD_ID) {
-      const live = rows?.get(Number(context.claudePid));
-      if (live) local = await localProcessParent(homeDir, [live], hosts.host, {
-        claude: parentEnv.CLAUDE_CODE_SESSION_ID.toLowerCase(), codex: parentEnv.CODEX_THREAD_ID.toLowerCase(),
-      });
-    }
+    const { local, candidates } = await localCaller(context, rows, parents, hosts.host);
     const current = rows?.get(process.pid);
     const sshd = parents.findIndex(info => /(?:^|\/)sshd(?:-session)?(?:: .+)?$/.test(info.executable));
     return { ...hosts, local, candidates, remoteShell: isRemoteShell || sshd >= 0,

@@ -7,7 +7,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import test from "node:test";
-import { captureLaunch, createLaunchObserver, REMOTE_LAUNCH_CONTEXT } from "../src/launch-evidence.js";
+import { captureLaunch, createLaunchObserver, REMOTE_LAUNCH_CONTEXT, sshLaunchContext } from "../src/launch-evidence.js";
 import { readClaudeProcessSession } from "../src/session-owner.js";
 
 const exec = promisify(execFile);
@@ -152,11 +152,13 @@ test("remote context binds only one launch and leaves the resumed receipt and pr
 
 test("one SSH command can bind independent siblings without rebinding another command", async t => {
   const homeDir = await temporaryHome(t);
+  const senderHome = await temporaryHome(t, "m5");
   const parent = randomUUID(), requestId = randomUUID();
-  const env = { SSH_CONNECTION: "192.0.2.1 10 192.0.2.2 22", [REMOTE_LAUNCH_CONTEXT]: JSON.stringify({
-    launch_id: requestId, parent_host: "m5", parent_runtime: "agy", parent_session_id: parent,
-    transport: "ssh", sent_at: new Date().toISOString(),
-  }) };
+  const forwarded = await sshLaunchContext({ targetHost: "studio", requestId, homeDir: senderHome,
+    env: { ANTIGRAVITY_CONVERSATION_ID: parent, SYNTHETIC_CREDENTIAL: "fixture", PD_FOR: "ST-2" } });
+  assert.deepEqual(Object.keys(forwarded).sort(), ["host", "launch_id", "parent_host", "parent_runtime",
+    "parent_session_id", "request_id", "sent_at", "transport"]);
+  const env = { SSH_CONNECTION: "192.0.2.1 10 192.0.2.2 22", [REMOTE_LAUNCH_CONTEXT]: JSON.stringify(forwarded) };
   const shell = 70001, sshd = 70002;
   const rows = commandStart => async () => new Map([
     [process.pid, { pid: process.pid, parentPid: shell, started: "invocation", executable: "node" }],
@@ -192,6 +194,27 @@ test("one SSH command can bind independent siblings without rebinding another co
   const stripped = await launch("first shell", {});
   assert.equal(stripped.remote_shell, true);
   assert.equal(stripped.parent_session_id, undefined);
+});
+
+test("SSH producer leaves a destination or caller unresolved without matching evidence", async t => {
+  const homeDir = await temporaryHome(t, "m5");
+  const claude = randomUUID(), codex = randomUUID(), pid = 70102, born = "native birth time";
+  const env = { CLAUDE_CODE_SESSION_ID: claude, CODEX_THREAD_ID: codex, CLAUDE_PID: String(pid),
+    PD_OWNER_COMPANY: "poker-skill" };
+  const readProcesses = async () => new Map([[pid, { pid, started: born }]]);
+  const opts = { targetHost: "studio", homeDir, env, readProcesses };
+  assert.equal(await sshLaunchContext(opts), null);
+  const dir = path.join(homeDir, ".aimgr", "session-owners", "local-process");
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  const receipt = { host: "m5", started: born, session_id: claude, runtime: "claude", codex_parent: codex };
+  await fs.writeFile(path.join(dir, `${pid}.json`), JSON.stringify(receipt), { mode: 0o600 });
+  const forwarded = await sshLaunchContext(opts);
+  assert.equal(forwarded.parent_session_id, claude);
+  assert.equal(forwarded.parent_runtime, "claude");
+  assert.equal(forwarded.owner_company, "poker-skill");
+  assert.equal(await sshLaunchContext({ ...opts, targetHost: "m5" }), null);
+  assert.equal(await sshLaunchContext({ ...opts, env: { ...env, CODEX_THREAD_ID: randomUUID() } }), null);
+  assert.equal(await sshLaunchContext({ ...opts, env: { PD_PARENT_SESSION_ID: codex, PD_PARENT_RUNTIME: "codex" } }), null);
 });
 
 test("ambiguous launcher variables stay disputed while Codex's native parent is retained", async t => {
