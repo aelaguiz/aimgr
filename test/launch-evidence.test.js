@@ -90,9 +90,9 @@ test("a scheduled interactive Claude launch records its role without hooks or an
   assert.equal(evidence.launch_kind, "scheduled_job");
 });
 
-test("a stripped shell gets its nearest proven native process as immediate mixed-runtime parent", async t => {
+test("a stripped shell finds its native caller but app-server responses do not inherit the server's host process", async t => {
   const homeDir = await temporaryHome(t);
-  const parent = randomUUID(), sessionId = randomUUID();
+  const parent = randomUUID(), sessionId = randomUUID(), serverThread = randomUUID();
   const context = captureLaunch({ homeDir, env: {}, runtime: "claude", mode: "headless" });
   createLaunchObserver(context)({ sessionId: parent, pid: process.pid, bindingEvidence: "claude_process_session" });
   await readWhenWritten(path.join(homeDir, ".aimgr", "session-owners", "local-process", `${process.pid}.json`));
@@ -102,13 +102,22 @@ test("a stripped shell gets its nearest proven native process as immediate mixed
     import { captureLaunch, createLaunchObserver } from ${JSON.stringify(moduleUrl)};
     const context = captureLaunch({ runtime: "agy", homeDir: process.argv[1], env: {}, mode: "headless" });
     createLaunchObserver(context)({ sessionId: process.argv[2], bindingEvidence: "agy_transcript_fd" });
-    console.log(context.launchId);
-  `, homeDir, sessionId], { env: { PATH: "/usr/bin:/bin" } });
-  const evidence = await readWhenWritten(evidenceFile({ runtime: "agy", homeDir, launchId: stdout.trim() }, sessionId));
+    const server = captureLaunch({ runtime: "codex", homeDir: process.argv[1], env: {}, mode: "service",
+      serviceName: "codex_app_server", launchedAtMs: Date.now() });
+    createLaunchObserver(server)({ sessionId: process.argv[3], bindingEvidence: "codex_app_server_response" });
+    console.log(JSON.stringify([context.launchId, server.launchId]));
+  `, homeDir, sessionId, serverThread], { env: { PATH: "/usr/bin:/bin" } });
+  const [launchId, serverLaunchId] = JSON.parse(stdout);
+  const evidence = await readWhenWritten(evidenceFile({ runtime: "agy", homeDir, launchId }, sessionId));
   assert.equal(evidence.parent_session_id, parent);
   assert.equal(evidence.parent_runtime, "claude");
   assert.equal(evidence.parent_host, "studio");
   assert.equal(evidence.parent_source, "local_process");
+  const service = await readWhenWritten(evidenceFile({ runtime: "codex", homeDir, launchId: serverLaunchId }, serverThread));
+  assert.equal(service.binding_evidence, "codex_app_server_response");
+  assert.equal(service.service_name, "codex_app_server");
+  assert.equal(service.parent_session_id, undefined);
+  assert.equal(service.parent_conflict, undefined);
 });
 
 test("remote context binds only one launch and leaves the resumed receipt and previous scope intact", async t => {

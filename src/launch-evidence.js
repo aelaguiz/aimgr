@@ -254,8 +254,9 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
     serviceName, probeAttemptId } = context;
   const pending = new Set();
   let hostEvidence, processEvidence, callerEvidence;
+  const getHostEvidence = () => hostEvidence ??= localHost(homeDir);
   const getCallerEvidence = () => callerEvidence ??= (async () => {
-    const hosts = await (hostEvidence ??= localHost(homeDir));
+    const hosts = await getHostEvidence();
     const rows = await (processEvidence ??= readProcesses().catch(() => null));
     const parents = ancestors(rows);
     let local = await localProcessParent(homeDir, parents, hosts.host);
@@ -280,7 +281,11 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
         || pending.has(id)) return;
     pending.add(id);
     void (async () => {
-      const { host, fleetHost, local, candidates, remote: forwarded, remoteShell, sshScope } = await getCallerEvidence();
+      // A matched app-server response identifies the thread. The process
+      // serving that request may have been started in a different session.
+      const evidence = bindingEvidence === "codex_app_server_response"
+        ? await getHostEvidence() : await getCallerEvidence();
+      const { host, fleetHost, local, candidates = [], remote: forwarded, remoteShell, sshScope } = evidence;
       const nativeParent = matching(parentThreadId, UUID)?.toLowerCase();
       const directParent = nativeParent ? { parent_session_id: nativeParent, parent_runtime: runtime,
         parent_host: host, parent_source: "native" } : local?.parent;
