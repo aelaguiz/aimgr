@@ -91,12 +91,15 @@ test("installs the hook only when Codex would list no other hook, and otherwise 
     fs.writeFileSync(path.join(settingsHome, "config.toml"), '[plugins."declared@market"]\nenabled = false\n');
     assert.deepEqual(installed("/bin/true", work, { settingsHome, codexHome, cwd }).slice(6), work.slice(2),
       "managed Work's own switch stays in the launch and nothing is added");
-    skipped("/bin/true", [...work, "-c", 'plugins."declared@market".enabled=true'], { settingsHome, codexHome, cwd }, /plugin declared@market is on/);
+    skipped("/bin/true", [...work, "-c", "plugins.declared@market.enabled=true"], { settingsHome, codexHome, cwd }, /plugin declared@market is on/);
     fs.writeFileSync(path.join(settingsHome, "yolo.config.toml"), '[plugins."declared@market"]\nenabled = true\n');
     skipped("/bin/true", ["-p", "yolo", ...work], { settingsHome, codexHome, cwd }, /plugin declared@market is on/);
     fs.rmSync(path.join(settingsHome, "yolo.config.toml"));
     skipped("/bin/true", [...work, "-c", 'plugins={"declared@market"={enabled=true}}'], { settingsHome, codexHome, cwd },
       /the launch sets plugins in a form AIM does not read/);
+    for (const quoted of ['plugins."i-have-adhd@i-have-adhd".enabled=false', "plugins.i-have-adhd@i-have-adhd.enabled = false"]) {
+      skipped("/bin/true", ["--disable", "hooks", "-c", quoted], { settingsHome, codexHome, cwd }, /in a form AIM does not read/);
+    }
     fs.writeFileSync(path.join(settingsHome, "config.toml"), '[plugins."declared@market"]\nenabled = false\n[plugins."i-have-adhd@i-have-adhd"]\nenabled = false\n');
 
     const userConfig = fs.readFileSync(path.join(settingsHome, "config.toml"), "utf8");
@@ -109,8 +112,8 @@ test("installs the hook only when Codex would list no other hook, and otherwise 
     refuse(/undefined is not a version/, () => {}, () => {}, { version: undefined });
     const system = path.join(root, "etc-codex");
     for (const [name, text] of [["hooks.json", "{}"], ["config.toml", "[[hooks.Stop]]\n"], ["managed_config.toml", "[hooks.state]\n"],
-      ["requirements.toml", "[hooks]\nallow_managed_hooks_only = true\n"]]) {
-      refuse(/configures hooks for every Codex on this machine/, () => { fs.mkdirSync(system); fs.writeFileSync(path.join(system, name), text); },
+      ["requirements.toml", "[hooks]\nallow_managed_hooks_only = true\n"], ["managed_config.toml", '[plugins."declared@market"]\nenabled = true\n']]) {
+      refuse(/configures hooks or plugins for every Codex on this machine/, () => { fs.mkdirSync(system); fs.writeFileSync(path.join(system, name), text); },
         () => fs.rmSync(system, { recursive: true }), { systemDir: system });
     }
     refuse(/is not valid TOML/, () => fs.writeFileSync(path.join(settingsHome, "config.toml"), "[hooks\n"),
@@ -120,7 +123,7 @@ test("installs the hook only when Codex would list no other hook, and otherwise 
       () => { fs.mkdirSync(odd, { recursive: true }); fs.writeFileSync(path.join(odd, "hooks.json"), "{}"); },
       () => fs.rmSync(path.join(codexHome, "plugins", "cache", "market", "dotted.name"), { recursive: true }));
     assert.equal(installed("/bin/true", ["--disable", "hooks"], { settingsHome, codexHome, cwd }).length, 6);
-    refuse(/forced com\.openai\.codex requirements_toml_base64 configures hooks/, () => {}, () => {},
+    refuse(/forced com\.openai\.codex requirements_toml_base64 configures hooks or plugins/, () => {}, () => {},
       { managed: [{ source: "/etc/codex/requirements.toml", value: {} },
         { source: "forced com.openai.codex requirements_toml_base64", value: { hooks: { allow_managed_hooks_only: true } } }] });
     if (process.getuid?.() !== 0) {
@@ -134,10 +137,12 @@ test("installs the hook only when Codex would list no other hook, and otherwise 
     refuse(/settings define hooks of their own/, () => fs.writeFileSync(path.join(codexHome, "hooks.json"), "{}"),
       () => fs.rmSync(path.join(codexHome, "hooks.json")));
     for (const folder of [path.join(cwd, ".codex"), path.join(root, "repo", ".codex")]) {
-      refuse(/defines project hooks/, () => { fs.mkdirSync(folder); fs.writeFileSync(path.join(folder, "hooks.json"), "{}"); },
+      refuse(/defines project hooks or plugins/, () => { fs.mkdirSync(folder); fs.writeFileSync(path.join(folder, "hooks.json"), "{}"); },
         () => fs.rmSync(folder, { recursive: true }));
     }
-    refuse(/defines project hooks/, () => { fs.mkdirSync(path.join(cwd, ".codex")); fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), "[hooks.Stop]\n"); },
-      () => fs.rmSync(path.join(cwd, ".codex"), { recursive: true }));
+    for (const text of ["[hooks.Stop]\n", '[plugins."declared@market"]\nenabled = true\n']) {
+      refuse(/defines project hooks or plugins/, () => { fs.mkdirSync(path.join(cwd, ".codex")); fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), text); },
+        () => fs.rmSync(path.join(cwd, ".codex"), { recursive: true }));
+    }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

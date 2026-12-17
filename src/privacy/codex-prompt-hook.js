@@ -28,7 +28,8 @@ const TIMEOUT_SECONDS = 25;
 export const CODEX_PROMPT_HOOK_VERSIONS = new Set(["0.177.1"]);
 
 class Skip extends Error {}
-const PLUGIN_SETTING = /^\s*plugins\s*\.\s*(?:"([^"]+)"|([A-Za-z0-9_@-]+))\s*\.\s*enabled\s*=\s*(true|false)\s*$/;
+// Codex splits a -c key on every dot without unquoting, so only a bare id is read.
+const PLUGIN_SETTING = /^plugins\.([A-Za-z0-9_@-]+)\.enabled=(true|false)$/;
 
 function sortedKeys(value) {
   if (Array.isArray(value)) return value.map(sortedKeys);
@@ -102,8 +103,12 @@ function projectDefinesHooks(cwd, codexHome) {
     if (fs.existsSync(path.join(dir, ".git"))) break;
     if (path.dirname(dir) === dir) { folders.splice(1); break; }
   }
-  return folders.find(folder => path.resolve(folder) !== path.resolve(codexHome)
-    && (isFile(path.join(folder, "hooks.json")) || definesHooks(settingsHooks(path.join(folder, "config.toml"))))) ?? null;
+  return folders.find(folder => {
+    if (path.resolve(folder) === path.resolve(codexHome)) return false;
+    if (isFile(path.join(folder, "hooks.json"))) return true;
+    const value = settingsValue(path.join(folder, "config.toml"));
+    return definesHooks(value.hooks) || Object.hasOwn(value, "plugins");
+  }) ?? null;
 }
 
 /** `{ args, skipped }`: native arguments that run only the named prompt hook,
@@ -132,8 +137,8 @@ export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHo
   }
   try {
     if (!CODEX_PROMPT_HOOK_VERSIONS.has(version)) throw new Skip(`Codex ${version} is not a version this hook was verified on`);
-    const policy = managed.find(document => document.value && Object.hasOwn(document.value, "hooks"));
-    if (policy) throw new Skip(`${policy.source} configures hooks`);
+    const policy = managed.find(document => document.value && ["hooks", "plugins"].some(key => Object.hasOwn(document.value, key)));
+    if (policy) throw new Skip(`${policy.source} configures hooks or plugins`);
     return { args: hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir }), skipped: null };
   } catch (error) {
     if (error instanceof Skip) return { args: launchArgs, skipped: error.message };
@@ -144,8 +149,8 @@ export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHo
 function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir }) {
   // Machine-wide and managed hooks need no trust, so --enable hooks would run them.
   if (isFile(path.join(systemDir, "hooks.json")) || ["config.toml", "managed_config.toml", "requirements.toml"]
-    .some(name => Object.keys(settingsHooks(path.join(systemDir, name))).length)) {
-    throw new Skip(`${systemDir} configures hooks for every Codex on this machine`);
+    .some(name => { const value = settingsValue(path.join(systemDir, name)); return Object.hasOwn(value, "hooks") || Object.hasOwn(value, "plugins"); })) {
+    throw new Skip(`${systemDir} configures hooks or plugins for every Codex on this machine`);
   }
   const files = [path.join(settingsHome, "config.toml"),
     ...(remaining.profile ? [path.join(settingsHome, `${remaining.profile}.config.toml`)] : [])];
@@ -155,7 +160,7 @@ function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir
     throw new Skip("the user's Codex settings define hooks of their own");
   }
   const project = projectDefinesHooks(remaining.cwd, codexHome);
-  if (project) throw new Skip(`${project} defines project hooks`);
+  if (project) throw new Skip(`${project} defines project hooks or plugins`);
   const keys = new Set(settings.flatMap(hooks => hooks.state && typeof hooks.state === "object" ? Object.keys(hooks.state) : []));
   keys.delete(CODEX_PROMPT_HOOK_KEY);
   const state = [`${JSON.stringify(CODEX_PROMPT_HOOK_KEY)}={trusted_hash=${JSON.stringify(codexPromptHookHash(command))},enabled=true}`,
@@ -168,7 +173,7 @@ function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir
   for (const value of remaining.config.filter(value => /^\s*["']?plugins\b/.test(value))) {
     const match = PLUGIN_SETTING.exec(value);
     if (!match) throw new Skip(`the launch sets ${value.split("=")[0].trim()} in a form AIM does not read`);
-    enabled.set(match[1] ?? match[2], match[3] === "true");
+    enabled.set(match[1], match[2] === "true");
   }
   const on = pluginsWithHooks(codexHome).filter(id => enabled.get(id) !== false);
   if (on.length) throw new Skip(`plugin ${on.join(", ")} is on and carries hooks Codex would ask to review`);
