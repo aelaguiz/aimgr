@@ -9,6 +9,7 @@ import { OPENAI_API_PROVIDER } from "../core/constants.js";
 import { normalizeApiKey } from "../providers/api-budget.js";
 import { codexArguments } from "./codex-arguments.js";
 import { retiredSkillArgs } from "./codex-retired-skills.js";
+import { CODEX_PROMPT_HOOK_ENV, CODEX_PROMPT_HOOK_MARKER, codexPromptHookArgs } from "./codex-prompt-hook.js";
 import { codexSettingsView, superviseCodexSettings } from "../io/codex-settings.js";
 import { codexCanonicalPath, resolveCodexLaunchInputs, codexPrivacyEnvironment } from "./codex-launch-inputs.js";
 import { inspectCodexManagedPolicy } from "./codex-managed-policy.js";
@@ -145,19 +146,24 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       skillsSupervisor = superviseCodexBuildSkills({ account: effectiveAccount });
     }
     const retired = effectiveEnv.POD_RETIRED_SKILLS;
-    if (retired !== undefined) {
-      effectiveEnv = { ...effectiveEnv };
-      delete effectiveEnv.POD_RETIRED_SKILLS;
-      if (!inspectionOnly && !modelOnly) {
-        // Native CLI skill exclusions merge with user preferences. Build-home
-        // projection has finished, so selectors use the paths Codex sees.
-        const override = retiredSkillArgs(retired, {
-          home: effectiveEnv.HOME || homeDir,
-          codexHome: effectiveAccount.codexHome,
-        });
-        parsedArgs = codexArguments(["-c", 'mcp_oauth_credentials_store="file"', ...override, ...launchArgs],
-          { cwd: effectiveCwd, ownedAppServer });
-      }
+    const promptHook = effectiveEnv[CODEX_PROMPT_HOOK_ENV];
+    // The delivery marker is true only when this launch installs the hook.
+    effectiveEnv = { ...effectiveEnv };
+    delete effectiveEnv.POD_RETIRED_SKILLS;
+    delete effectiveEnv[CODEX_PROMPT_HOOK_ENV];
+    delete effectiveEnv[CODEX_PROMPT_HOOK_MARKER];
+    if ((retired !== undefined || promptHook !== undefined) && !inspectionOnly && !modelOnly) {
+      // Native CLI skill exclusions merge with user preferences. Build-home
+      // projection has finished, so selectors use the paths Codex sees.
+      const override = retired === undefined ? [] : retiredSkillArgs(retired, {
+        home: effectiveEnv.HOME || homeDir,
+        codexHome: effectiveAccount.codexHome,
+      });
+      const nativeArgs = promptHook === undefined ? launchArgs : codexPromptHookArgs(promptHook, launchArgs,
+        { settingsHome: budget ? account.codexHome : account.sharedHome, codexHome: effectiveAccount.codexHome, cwd: effectiveCwd });
+      if (promptHook !== undefined) effectiveEnv[CODEX_PROMPT_HOOK_MARKER] = "codex";
+      parsedArgs = codexArguments(["-c", 'mcp_oauth_credentials_store="file"', ...override, ...nativeArgs],
+        { cwd: effectiveCwd, ownedAppServer });
     }
     const managed = inspectManagedPolicy({ artifact, credential: local.credential });
     const entries = (inspectionOnly || modelOnly || budget ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {

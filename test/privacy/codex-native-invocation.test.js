@@ -244,3 +244,44 @@ test("mixed Codex artifact builds on one account use isolated build homes and ke
     for (const inv of launches) await inv.close();
   }
 });
+
+test("a Pod Base prompt hook becomes the launch's only hook and the delivery marker follows it", async t => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codex-prompt-hook-")));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const environment = { binding: "a".repeat(64) };
+  const prepared = { ...prepareCodexAccountState({ homeDir, accountId: "api-provider:deepseek", label: "fixture", environment }), keyBacked: true };
+  const policy = path.join(homeDir, "policy.json");
+  fs.writeFileSync(policy, JSON.stringify({ schema: 1, version: "0.177.1", platform: process.platform, arch: process.arch,
+    settingsManifest: 1, sourceCommit: "b".repeat(40) }));
+  const artifact = { command: "/synthetic/codex", launcher: "/synthetic/launcher", artifactSet: "c".repeat(64),
+    version: "0.177.1", policy, readPaths: [], stateIO: fileURLToPath(new URL("../../native/codex/state_io.py", import.meta.url)) };
+  fs.writeFileSync(path.join(prepared.sharedHome, "config.toml"), '[hooks.state."plugin@m:hooks/hooks.json:session_start:0:0"]\ntrusted_hash = "sha256:aa"\n');
+  const seen = [];
+  const launch = (env, args = ["-p", "yolo", "--disable", "hooks"]) => prepareCodexNativeInvocation({ prepared, homeDir, cwd: homeDir, args, environment,
+    env: { HOME: homeDir, PATH: "/usr/bin:/bin", ...env }, admitArtifact: () => artifact,
+    inspectManagedPolicy: () => ({ files: [] }),
+    nativeInputs: async ({ parsedArgs }) => {
+      seen.push(parsedArgs.config);
+      return { cwd: homeDir, reads: [], writes: [], database_roots: [prepared.sharedHome], mcp_store: "file" };
+    },
+  });
+  const command = "/usr/bin/python3 -B /pd/fleet/runtime_delivery.py codex /home https://pods.example";
+  const hooked = await launch({ POD_CODEX_PROMPT_HOOK: command, POD_RUNTIME_DELIVERY: "claude" });
+  try {
+    const native = hooked.args.slice(hooked.args.indexOf("--") + 1);
+    assert.equal(native.includes("--disable"), false);
+    assert.deepEqual(native.slice(native.indexOf("--enable"), native.indexOf("--enable") + 2), ["--enable", "hooks"]);
+    assert.ok(native.some(arg => arg.startsWith("hooks.UserPromptSubmit=") && arg.includes(JSON.stringify(command))));
+    assert.ok(native.some(arg => arg.startsWith("hooks.state=") && arg.includes('"plugin@m:hooks/hooks.json:session_start:0:0"={enabled=false}')));
+    assert.ok(seen.at(-1).includes("features.hooks=true") && !seen.at(-1).includes("features.hooks=false"),
+      "native settings preparation sees the same hook choice");
+    assert.equal(hooked.environment.POD_CODEX_PROMPT_HOOK, undefined);
+    assert.equal(hooked.environment.POD_RUNTIME_DELIVERY, "codex");
+  } finally { await hooked.close(); }
+  const plain = await launch({ POD_RUNTIME_DELIVERY: "codex" });
+  try {
+    assert.ok(plain.args.includes("--disable") && !plain.args.some(arg => arg.startsWith("hooks.")));
+    assert.equal(plain.environment.POD_RUNTIME_DELIVERY, undefined, "an inherited marker never claims a hook this launch lacks");
+  } finally { await plain.close(); }
+  await assert.rejects(launch({ POD_CODEX_PROMPT_HOOK: command }, ["-p", "yolo"]), /needs the launch's own --disable hooks/);
+});
