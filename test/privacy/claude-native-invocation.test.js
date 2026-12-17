@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { claudeRunPresetArgs } from "../../src/cli/args.js";
 import { prepareClaudeNativeInvocation } from "../../src/privacy/claude-native-invocation.js";
 import { CLAUDE_PROVIDER_SWITCHES } from "../../src/privacy/claude-provider-admission.js";
 
@@ -100,6 +101,31 @@ test("native preparation admits, validates exact composed bytes, then transfers 
   } finally { prepared.disposeBeforeStart(); }
   assert.equal(fs.existsSync(prepared.retainedPaths.settings), false);
   assert.equal(fs.existsSync(prepared.retainedPaths.scratch), false);
+});
+
+test("a native headless JSON invocation keeps the exact Codex parent in supervisor evidence", async t => {
+  const f = fixture(t);
+  const parentSession = "52282d73-dba9-4048-9214-6bb638f63116";
+  f.options.preparedLaunch.userHomeDir = f.root;
+  f.options.env.CODEX_THREAD_ID = parentSession;
+  const args = [...claudeRunPresetArgs("opus"), "-p", "--output-format", "json", "task"];
+  const prepared = await prepareClaudeNativeInvocation({ ...f.options, args });
+  try {
+    assert.equal(prepared.launchEvidence.persistence, true);
+    assert.equal(prepared.launchEvidence.jsonResult, true);
+    assert.equal(prepared.launchEvidence.context.mode, "headless");
+    assert.equal(prepared.launchEvidence.context.parentEnv.CODEX_THREAD_ID, parentSession);
+    assert.equal(prepared.environment.AIMGR_CLAUDE_LAUNCH_EVIDENCE, undefined);
+    assert.deepEqual(prepared.args.slice(-args.length), args);
+  } finally {
+    prepared.disposeBeforeStart();
+  }
+  const help = await prepareClaudeNativeInvocation({ ...f.options, args: ["--help"] });
+  try {
+    assert.equal(help.launchEvidence, undefined);
+  } finally {
+    help.disposeBeforeStart();
+  }
 });
 
 test("a scheduled Claude launch supplies its role only to the launch observer", async t => {

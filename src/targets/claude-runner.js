@@ -1065,7 +1065,17 @@ export async function runClaudeCli({
       env: supervisorEnv, cwd: native.cwd ?? resolvedCwd, shell: false,
     }, spawnImpl, egressProfile);
     native.markStarted();
-    onLaunchPrepared?.({ scratchDir: native.retainedPaths?.scratch ?? null });
+    if (onLaunchPrepared) {
+      const evidence = native.launchEvidence;
+      const observe = evidence?.persistence && evidence.context.operation === "fork"
+        ? createLaunchObserver(evidence.context) : null;
+      onLaunchPrepared({
+        scratchDir: native.retainedPaths?.scratch ?? null,
+        onMaterialized: observe ? ({ sessionId, fileId }) => {
+          observe({ sessionId, fileId, bindingEvidence: "claude_materialized_fork" });
+        } : undefined,
+      });
+    }
   } catch (error) { native.disposeBeforeStart(); throw error; }
   finally { native.closeEnvironment(); }
   if (Number.isInteger(child?.status) || typeof child?.signal === "string") {

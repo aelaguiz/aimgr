@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { readFileLines } from "../io/file-lines.js";
 
@@ -149,7 +149,7 @@ function* readTranscriptEntries(sourcePath, size) {
       malformedLine = lineNumber;
       continue;
     }
-    yield { entry, line, offset };
+    yield { entry, line, offset, bytes };
   }
 }
 
@@ -165,7 +165,7 @@ function rewriteEntry(entry, mapping) {
 // references. A second pass rewrites one record at a time. Keep only the mapping,
 // never the source, parsed history and rewritten history together in memory.
 export function rekeyClaudeTranscriptFile({
-  sourcePath, targetPath, expectedSessionId = null, stagedSessionId = randomUUID(),
+  sourcePath, targetPath, expectedSessionId = null, stagedSessionId = randomUUID(), sourcePrefix = null,
 }) {
   if (!UUID_PATTERN.test(stagedSessionId)) throw new Error("Cannot rekey an invalid Claude transcript.");
   const observedSessionIds = new Set();
@@ -191,19 +191,32 @@ export function rekeyClaudeTranscriptFile({
   let complete = false;
   let sourceOffset = 0;
   let copiedOffset = 0;
+  let copiedPrefixOffset;
+  const outputDigest = createHash("sha256");
+  const prefixDigest = sourcePrefix && createHash("sha256");
   try {
-    for (const { entry, offset } of readTranscriptEntries(sourcePath, sourceSize)) {
+    for (const { entry, offset, bytes } of readTranscriptEntries(sourcePath, sourceSize)) {
       const row = Buffer.from(`${rewriteEntry(entry, mapping)}\n`);
       fs.writeFileSync(fd, row);
+      outputDigest.update(row);
       sourceOffset = offset;
       copiedOffset += row.length;
+      if (prefixDigest && sourceOffset <= sourcePrefix.offset) {
+        prefixDigest.update(bytes).update("\n");
+        if (sourceOffset === sourcePrefix.offset && prefixDigest.digest("hex") === sourcePrefix.sha256) {
+          copiedPrefixOffset = copiedOffset;
+        }
+      }
     }
     complete = true;
   } finally {
     fs.closeSync(fd);
     if (!complete) fs.unlinkSync(targetPath);
   }
-  return Object.freeze({ sourceSessionId, stagedSessionId, mapping, sourceOffset, copiedOffset });
+  return Object.freeze({
+    sourceSessionId, stagedSessionId, mapping, sourceOffset, copiedOffset,
+    copiedSha256: outputDigest.digest("hex"), copiedPrefixOffset,
+  });
 }
 
 export function rekeyClaudeTranscript(content, {

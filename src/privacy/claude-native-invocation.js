@@ -238,7 +238,7 @@ export async function prepareClaudeNativeInvocation({
     const noPersistence = parsed.options.includes("--no-session-persistence");
     const jsonResult = headless && parsed.optionValues["--output-format"]?.at(-1) === "json";
     const launchEvidence = !preparedLaunch.loginStaging && !parsed.selectedCommand &&
-      !parsed.options.some(option => ["--version", "-v", "--help", "-h"])
+      !parsed.options.some(option => ["--version", "-v", "--help", "-h"].includes(option))
       ? { configDir, persistence: !modelOnly && !noPersistence, jsonResult,
         context: captureLaunch({ runtime: "claude", env, homeDir: preparedLaunch.userHomeDir, terminal,
           mode: serviceName ? "service" : terminal ? "interactive" : "headless", operation, serviceName, launchKind }) }

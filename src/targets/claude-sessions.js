@@ -459,6 +459,7 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
   const projectsMarkerPath = path.join(targetProjectsRoot, path.basename(targetMarkerPath));
   const receiptHome = homeDir ?? path.resolve(resolvedTargetConfigDir, "../../../..");
   const stagedOrigins = new Map();
+  let stagedTranscriptPrefix;
   const publishStagedCopy = ({ sourcePath: originalPath, targetPath, writeCopy }) => {
     const source = readUsageOriginSource(receiptHome, originalPath);
     return publishClaudeUsageCopy({
@@ -475,10 +476,13 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
     publishClaudeUsageCopy({
       targetPath,
       writeCopy,
-      resolveOrigin: ({ sourceOffset, copiedOffset }) => {
+      resolveOrigin: ({ sourceOffset, copiedOffset, copiedPrefixOffset }) => {
         // The staged transcript is removed on exit. Point to the exact
         // persistent source that was read to create it.
         const origin = stagedOrigins.get(stagedPath);
+        if (stagedPath === targetTranscriptPath) {
+          return origin && copiedPrefixOffset ? { ...origin, copied_offset: copiedPrefixOffset } : null;
+        }
         return origin?.copied_offset === sourceOffset ? { ...origin, copied_offset: copiedOffset } : null;
       },
     })
@@ -568,6 +572,7 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
       }),
     });
     transcriptCreated = true;
+    stagedTranscriptPrefix = { offset: rekeyed.copiedOffset, sha256: rekeyed.copiedSha256 };
     sourceSessionId = rekeyed.sourceSessionId;
     const sourceCompanionPath = path.join(path.dirname(sourcePath), sourceSessionId);
 
@@ -650,7 +655,7 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
     }
   };
 
-  const materializeIfMissing = ({ scratchDir } = {}) => {
+  const materializeIfMissing = ({ scratchDir, onMaterialized } = {}) => {
     if (!transcriptCreated || !fs.existsSync(targetTranscriptPath)) return null;
     const forkedSessionId = discoverForkedSessionId({ scratchDir, projectName, stagedSessionId });
     if (!forkedSessionId) {
@@ -669,9 +674,17 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
       sourcePath: targetTranscriptPath, targetPath: forkedTranscriptPath,
       writeCopy: (outputPath) => rekeyClaudeTranscriptFile({
         sourcePath: targetTranscriptPath, targetPath: outputPath,
-        expectedSessionId: stagedSessionId, stagedSessionId: forkedSessionId,
+        expectedSessionId: stagedSessionId, stagedSessionId: forkedSessionId, sourcePrefix: stagedTranscriptPrefix,
       }),
     });
+    // Publication completed with a translated copy boundary. The reader
+    // checks this same physical generation against the usage origin receipt.
+    if (onMaterialized && rekeyedFork.copiedPrefixOffset && stagedOrigins.get(targetTranscriptPath)) {
+      try {
+        const stat = fs.lstatSync(forkedTranscriptPath, { bigint: true });
+        if (stat.isFile()) onMaterialized({ sessionId: forkedSessionId, fileId: `${stat.dev}:${stat.ino}` });
+      } catch { /* Evidence must not interrupt the native session copy. */ }
+    }
     if (companionCreated && fs.existsSync(targetCompanionPath) && !fs.existsSync(forkedCompanionPath)) {
       copyRekeyedClaudeCompanion(targetCompanionPath, forkedCompanionPath, rekeyedFork.mapping, publishMaterializedCopy);
     }

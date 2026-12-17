@@ -17,7 +17,7 @@ const SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MODES = new Set(["interactive", "headless", "service", "native_subagent"]);
 const OPERATIONS = new Set(["start", "resume", "fork", "resume_fresh"]);
 const BINDINGS = {
-  claude: new Set(["claude_process_session", "claude_transcript_fd", "claude_json_result"]),
+  claude: new Set(["claude_process_session", "claude_transcript_fd", "claude_json_result", "claude_materialized_fork"]),
   codex: new Set(["codex_rollout_fd", "codex_app_server_response"]),
   agy: new Set(["agy_transcript_fd", "agy_acp_create", "agy_acp_resume"]),
 };
@@ -193,6 +193,21 @@ async function registerLocalProcess(home, rows, pid, record) {
   } finally { await fs.unlink(tmp).catch(() => {}); }
 }
 
+// bin/login-keeper writes its own PID, then execs aim. A stale file
+// from a prior owner of this PID cannot identify this launch.
+async function keeperLaunch(home, launcher, launchedAtMs) {
+  const started = Date.parse(launcher?.started);
+  if (!Number.isFinite(started)) return false;
+  const file = path.join(home, ".cache", "aim-logins", "keeper.pid");
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const stat = await handle.stat();
+    return stat.isFile() && stat.uid === process.getuid() && !(stat.mode & 0o022) && stat.size <= 20
+      && started <= stat.mtimeMs && stat.mtimeMs <= launchedAtMs
+      && (await handle.readFile("utf8")).trim() === String(launcher.pid);
+  } finally { await handle.close(); }
+}
+
 // Snapshot only the fields attribution may observe. The asynchronous reads and
 // writes begin after spawn, and cannot affect the invocation or grant access.
 export function captureLaunch({ runtime, env = process.env, parentEnv = env, homeDir = os.homedir(), terminal = false,
@@ -205,6 +220,7 @@ export function captureLaunch({ runtime, env = process.env, parentEnv = env, hom
   const remote = remoteFields(env[REMOTE_LAUNCH_CONTEXT]);
   return {
     launchId: randomUUID(), runtime, homeDir, launchedAtMs, terminal: terminal === true,
+    ...(runtime === "claude" && mode === "interactive" ? { launcherPid: process.pid } : {}),
     mode, operation, launchKind: matching(launchKind, SLUG), ownerCompany, serviceName: matching(serviceName, SLUG),
     probeAttemptId: matching(env[PROBE_ATTEMPT_ID], UUID)?.toLowerCase(),
     ownerDeclared: Boolean(env.PD_OWNER_SEAT || env.PD_OWNER_MEMBER || env.PD_OWNER_POD || env.PD_OWNER_COMPANY
@@ -278,6 +294,10 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
           }
         }
       }
+      const keeper = runtime === "claude" && mode === "interactive" && actualOperation === "start"
+        && terminal && !serviceName && !parent && !parentConflict && !nativeParent
+        && (context.launcherPid === process.pid || context.launcherPid === process.ppid)
+        && await keeperLaunch(homeDir, (await processEvidence)?.get(context.launcherPid), launchedAtMs).catch(() => false);
       const record = {
         session_id: id, runtime, launch_id: launchId, host, fleet_host: fleetHost, binding_evidence: bindingEvidence,
         launched_at: new Date(nativeParent && Number.isSafeInteger(createdAtMs) ? createdAtMs : launchedAtMs).toISOString(),
@@ -288,6 +308,7 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
         ...(remoteShell ? { remote_shell: true } : {}),
         ...(matching(launchKind, SLUG) ? { launch_kind: launchKind } : {}),
         ...(matching(ownerCompany, SLUG) ? { owner_company: ownerCompany } : {}),
+        ...(keeper ? { service_name: "aim-login-keeper" } : {}),
         ...(matching(serviceName, SLUG) ? { service_name: serviceName } : {}),
         ...(matching(probeAttemptId, UUID) && !nativeParent
           ? { dispatch_source: "aim-logins", dispatch_id: probeAttemptId } : {}),

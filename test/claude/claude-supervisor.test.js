@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,6 +13,7 @@ import {
   superviseClaudeProcess,
 } from "../../src/targets/claude-supervisor.js";
 
+const LAUNCH_EVIDENCE_PATH = fileURLToPath(new URL("../../src/launch-evidence.js", import.meta.url));
 const SUPERVISOR_PATH = fileURLToPath(new URL("../../src/targets/claude-supervisor.js", import.meta.url));
 
 class FakeParentProcess extends EventEmitter {
@@ -182,6 +184,57 @@ test("Claude supervisor refuses to launch after its AIM IPC channel is gone", as
 
   assert.equal(spawned, false);
   assert.deepEqual(result, { status: 1, signal: "SIGTERM" });
+});
+
+test("headless Claude JSON survives a shell launch and binds the short-lived result to its Codex parent", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "aim-supervisor-headless-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, ".devcluster"));
+  fs.writeFileSync(path.join(home, ".devcluster", "machine"), "m5\n");
+  const configDir = path.join(home, "config");
+  const parentSession = randomUUID();
+  const sessionId = randomUUID();
+  const oversizeSession = randomUUID();
+  const driver = path.join(home, "driver.mjs");
+  fs.writeFileSync(driver, `
+    import { spawn } from "node:child_process";
+    import { CLAUDE_LAUNCH_EVIDENCE, captureLaunch } from ${JSON.stringify(LAUNCH_EVIDENCE_PATH)};
+    const [payload, oversize] = process.argv.slice(2);
+    const evidence = { configDir: ${JSON.stringify(configDir)}, jsonResult: true,
+      context: captureLaunch({ runtime: "claude", mode: "headless", homeDir: ${JSON.stringify(home)} }) };
+    const child = spawn(process.execPath, [${JSON.stringify(SUPERVISOR_PATH)}, process.execPath, "-e",
+      "if (process.env.AIMGR_CLAUDE_LAUNCH_EVIDENCE) process.exit(9);" +
+      "process.stdout.write(process.argv[2] === 'yes' ? ' '.repeat(1024 * 1024) : '');" +
+      "process.stdout.write(process.argv[1]);", payload, oversize],
+      { env: { [CLAUDE_LAUNCH_EVIDENCE]: JSON.stringify(evidence) }, stdio: ["ignore", "inherit", "inherit", "ipc"] });
+    child.on("close", code => { process.exitCode = code; });
+  `);
+  const run = (id, oversize) => {
+    const result = JSON.stringify({ type: "result", session_id: id, result: "bytes preserved" }) + "\n";
+    const invocation = spawnSync("/bin/sh", ["-c", '"$@"', "sh", process.execPath, driver, result,
+      oversize ? "yes" : "no"], {
+      env: { CODEX_THREAD_ID: parentSession },
+      encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 5000,
+    });
+    assert.equal(invocation.status, 0, invocation.stderr);
+    assert.equal(invocation.stdout, (oversize ? " ".repeat(1024 * 1024) : "") + result);
+  };
+  const receipts = path.join(home, ".aimgr", "session-owners", "claude", "launch-evidence");
+  run(sessionId, false);
+  const sessionDir = path.join(receipts, sessionId);
+  const [name] = fs.readdirSync(sessionDir);
+  const receipt = JSON.parse(fs.readFileSync(path.join(sessionDir, name), "utf8"));
+  assert.equal(receipt.session_id, sessionId);
+  assert.equal(receipt.launch_mode, "headless");
+  assert.equal(receipt.terminal, false);
+  assert.equal(receipt.binding_evidence, "claude_json_result");
+  assert.equal(receipt.parent_session_id, parentSession);
+  assert.equal(receipt.parent_runtime, "codex");
+  assert.equal(receipt.parent_host, "m5");
+  assert.equal(receipt.parent_source, "launcher");
+
+  run(oversizeSession, true);
+  assert.equal(fs.existsSync(path.join(receipts, oversizeSession)), false);
 });
 
 test("standalone Claude supervisor observes a real Node IPC disconnect", async () => {

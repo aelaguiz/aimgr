@@ -8,6 +8,7 @@ import { discoverClaudeProcessSessions, readClaudeProcessSession } from "../sess
 const MODULE_PATH = fileURLToPath(import.meta.url);
 const TERMINATION_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
 const DEFAULT_CHILD_KILL_GRACE_MS = 4_000;
+const MAX_RESULT_EVIDENCE_BYTES = 1024 * 1024;
 export const CLAUDE_PROCESS_CONTROL_MESSAGE_TYPE = "aimgr:claude-process-control-v1";
 export const CLAUDE_PROCESS_CONTROL_ACK_TYPE = "aimgr:claude-process-control-ack-v1";
 
@@ -153,17 +154,30 @@ export async function superviseClaudeProcess({
     return normalizedResult(null, null, requestedSignal);
   }
 
+  let observe, context, configDir, readJsonResult;
+  const { [CLAUDE_LAUNCH_EVIDENCE]: evidence, ...vendorEnv } = env;
+  if (evidence?.length <= 4096) {
+    try {
+      const parsed = JSON.parse(evidence);
+      ({ context, configDir } = parsed);
+      observe = createLaunchObserver(context);
+      readJsonResult = parsed.jsonResult === true;
+    } catch { /* Invalid evidence leaves the native launch unchanged. */ }
+  }
+
   try {
     child = spawnImpl(resolvedCommand, resolvedArgs, {
-      // 'inherit' is exactly fd0..2. Never forward AIM's coordination fd4 or
-      // its IPC descriptor to the vendor: the supervisor retains the lock
-      // until Claude exits, including when AIM loses its own FD on a crash.
+      // The supervisor retains AIM's coordination fd4 and IPC while Claude
+      // runs, even when AIM loses its own descriptor on a crash.
       // Only the fixed native privacy entry receives one additional handle,
       // mapped to fd3. It restores this environment AFTER policy installation
       // and closes every non-stdio handle before vendor exec. The supervisor's
       // own IPC/assignment descriptors still never reach vendor code.
-      stdio: environmentFd === null ? "inherit" : ["inherit", "inherit", "inherit", environmentFd],
-      env: environmentFd === null ? env : { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "C.UTF-8", NODE_V8_COVERAGE: undefined },
+      stdio: environmentFd === null && !readJsonResult ? "inherit" : [
+        "inherit", readJsonResult ? "pipe" : "inherit", "inherit",
+        ...(environmentFd === null ? [] : [environmentFd]),
+      ],
+      env: environmentFd === null ? vendorEnv : { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "C.UTF-8", NODE_V8_COVERAGE: undefined },
     });
   } catch (error) {
     removeParentListeners();
@@ -180,37 +194,55 @@ export async function superviseClaudeProcess({
     throw new Error("Claude supervisor did not receive a process handle.");
   }
 
-  const evidence = env[CLAUDE_LAUNCH_EVIDENCE];
-  if (evidence?.length <= 4096 && Number.isInteger(child.pid) && child.pid > 1) {
-    try {
-      const { context, configDir } = JSON.parse(evidence);
-      const observe = createLaunchObserver(context);
-      let observedId = null;
-      let tries = 0;
-      const poll = () => {
-        if (child.exitCode != null || child.signalCode != null) return;
-        const nativeSession = readClaudeProcessSession(child.pid, configDir, context.launchedAtMs);
-        if (nativeSession && nativeSession.sessionId !== observedId) {
-          observe(nativeSession);
-          observedId = nativeSession.sessionId;
+  if (observe && Number.isInteger(child.pid) && child.pid > 1) {
+    let observedId = null;
+    let tries = 0;
+    const poll = () => {
+      if (child.exitCode != null || child.signalCode != null) return;
+      const nativeSession = readClaudeProcessSession(child.pid, configDir, context.launchedAtMs);
+      if (nativeSession && nativeSession.sessionId !== observedId) {
+        observe(nativeSession);
+        observedId = nativeSession.sessionId;
+      }
+      try {
+        const sessions = nativeSession || observedId ? []
+          : discoverClaudeProcessSessions(child.pid, configDir, context.launchedAtMs, context.operation);
+        if (sessions.length === 1) {
+          observe({ ...sessions[0], pid: child.pid, bindingEvidence: "claude_transcript_fd" });
+          observedId = sessions[0].sessionId;
         }
-        try {
-          const sessions = nativeSession || observedId ? []
-            : discoverClaudeProcessSessions(child.pid, configDir, context.launchedAtMs, context.operation);
-          if (sessions.length === 1) {
-            observe({ ...sessions[0], pid: child.pid, bindingEvidence: "claude_transcript_fd" });
-            observedId = sessions[0].sessionId;
-          }
-          if (sessions.length > 1) return; // A competing transcript is ambiguous.
-        } catch { /* The transcript need not exist until the first exchange. */ }
-        // A single native process can change its session. Re-read its small
-        // PID registration, without repeating descriptor scans once bound.
-        launchObserverTimer = setTimeout(poll, !observedId && ++tries < 8 ? 250 : 2000);
-        launchObserverTimer.unref?.();
-      };
-      launchObserverTimer = setTimeout(poll, 250);
+        if (sessions.length > 1) return; // A competing transcript is ambiguous.
+      } catch { /* The transcript need not exist until the first exchange. */ }
+      // A single native process can change its session. Re-read its small
+      // PID registration, without repeating descriptor scans once bound.
+      launchObserverTimer = setTimeout(poll, !observedId && ++tries < 8 ? 250 : 2000);
       launchObserverTimer.unref?.();
-    } catch { /* A missing or invalid observer cannot affect the native result. */ }
+    };
+    launchObserverTimer = setTimeout(poll, 250);
+    launchObserverTimer.unref?.();
+  }
+
+  if (readJsonResult && child.stdout) {
+    // A headless SDK call can finish before it is visible in the PID registry.
+    // Forward its bytes as usual. A large reply stops evidence capture only.
+    const chunks = [];
+    let bytes = 0;
+    child.stdout.on("data", chunk => {
+      bytes += chunk.length;
+      if (bytes <= MAX_RESULT_EVIDENCE_BYTES) chunks.push(chunk);
+      else chunks.length = 0;
+    });
+    child.stdout.once("end", () => {
+      if (bytes > MAX_RESULT_EVIDENCE_BYTES) return;
+      try {
+        const result = JSON.parse(Buffer.concat(chunks));
+        if (result?.type === "result") {
+          observe({ sessionId: result.session_id, bindingEvidence: "claude_json_result" });
+        }
+      } catch { /* A partial or invalid result supplies no session ID. */ }
+      finally { chunks.length = 0; }
+    });
+    child.stdout.pipe(process.stdout, { end: false });
   }
 
   return await new Promise((resolve, reject) => {

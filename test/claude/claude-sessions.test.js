@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { captureLaunch } from "../../src/launch-evidence.js";
+import { runClaudeCli } from "../../src/targets/claude-runner.js";
 import {
   buildManagedClaudeSessionForkName,
   findManagedClaudeSessionFiles,
@@ -691,8 +694,11 @@ test("managed Claude session keeps starting seat cwd even after later Bash cd in
   assert.equal(session.lastUsedMs, NOW_MS + 10_000);
 });
 
-test("stageManagedClaudeSessionFork materializes zero-turn forked session so subsequent account rotation finds it", () => {
+test("materialized Claude fork retains its copied boundary and exact launcher when native Claude appends", async t => {
   const home = mkTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, ".devcluster"));
+  fs.writeFileSync(path.join(home, ".devcluster", "machine"), "m5\n");
   const sourceId = THREAD_IDS[0];
   const forkedIdB = "a5c6df0b-dce0-4b7f-978e-9b79b6d97410";
   const forkedIdC = "0a813cb6-5bf8-4903-8b7f-8a9db82788b4";
@@ -715,14 +721,40 @@ test("stageManagedClaudeSessionFork materializes zero-turn forked session so sub
   });
   const projectName = path.basename(path.dirname(sourcePath));
 
-  // Hop 1: marketing_merchandiser -> claude_seat_13 (0-turn exit: Claude creates scratch/<uid>/<project>/<forkedIdB> but no jsonl).
   const sessionA = resolveManagedClaudeSession({ homeDir: home, selector: sourceId });
   const targetB = path.join(home, ".aimgr", "claude-homes", "claude_seat_13", ".claude");
   const stagedB = stageManagedClaudeSessionFork({ session: sessionA, targetConfigDir: targetB });
   const scratchB = path.join(targetB, ".aim-private-runtime-cav9dg");
   fs.mkdirSync(path.join(scratchB, "claude-501", projectName, forkedIdB), { recursive: true });
+  const freshUsage = {
+    type: "assistant", sessionId: stagedB.stagedSessionId, cwd,
+    message: { model: "claude-fable-1", usage: { input_tokens: 17, output_tokens: 5 } },
+  };
+  fs.appendFileSync(stagedB.targetTranscriptPath, JSON.stringify(freshUsage) + "\n");
 
-  assert.equal(stagedB.materializeIfMissing({ scratchDir: scratchB }), forkedIdB);
+  let materializeOptions;
+  const parentId = THREAD_IDS[1];
+  const launched = await runClaudeCli({
+    preparedLaunch: {
+      command: process.execPath, userHomeDir: home, homeDir: path.dirname(targetB), configDir: targetB,
+    },
+    cwd, noMcp: true, args: ["--fork-session", "-p", "--output-format", "json"],
+    env: { CODEX_THREAD_ID: parentId },
+    async prepareClaudeNativeInvocationImpl({ env }) {
+      return {
+        command: process.execPath, args: [], environment: {}, retainedPaths: { scratch: scratchB },
+        launchEvidence: {
+          configDir: targetB, persistence: true,
+          context: captureLaunch({ runtime: "claude", mode: "headless", operation: "fork", homeDir: home, env }),
+        },
+        markStarted() {}, closeEnvironment() {},
+      };
+    },
+    spawnImpl: () => ({ status: 0 }),
+    onLaunchPrepared(options) { materializeOptions = options; },
+  });
+  assert.equal(launched.status, 0);
+  assert.equal(stagedB.materializeIfMissing(materializeOptions), forkedIdB);
   stagedB.cleanup();
 
   // Temp staged file & marker are gone, while forkedIdB.jsonl is materialized and resumable!
@@ -738,12 +770,30 @@ test("stageManagedClaudeSessionFork materializes zero-turn forked session so sub
   const receiptB = JSON.parse(fs.readFileSync(resolvedB.transcriptPath + ".usage-origin.json", "utf8"));
   assert.equal(receiptB.source_path, path.relative(home, sourcePath));
   assert.equal(receiptB.source_offset, fs.statSync(sourcePath).size);
-  assert.equal(receiptB.copied_offset, fs.statSync(resolvedB.transcriptPath).size);
-
-  fs.appendFileSync(resolvedB.transcriptPath, JSON.stringify({
-    type: "assistant", sessionId: forkedIdB, message: { model: "claude-fable-1",
-      usage: { input_tokens: 17, output_tokens: 5 } },
-  }) + "\n");
+  const finalStat = fs.lstatSync(resolvedB.transcriptPath, { bigint: true });
+  const receiptDir = path.join(home, ".aimgr", "session-owners", "claude", "launch-evidence", forkedIdB);
+  let names = [];
+  for (let tries = 0; tries < 100 && names.length === 0; tries += 1) {
+    try { names = fs.readdirSync(receiptDir).filter(name => name.endsWith(".json")); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    if (!names.length) await delay(20);
+  }
+  assert.equal(names.length, 1);
+  const launchProofPath = path.join(receiptDir, names[0]);
+  const launchProof = JSON.parse(fs.readFileSync(launchProofPath, "utf8"));
+  assert.equal(fs.statSync(launchProofPath).mode & 0o777, 0o600);
+  assert.equal(launchProof.session_id, forkedIdB);
+  assert.equal(launchProof.binding_evidence, "claude_materialized_fork");
+  assert.equal(launchProof.operation, "fork");
+  assert.equal(launchProof.launch_mode, "headless");
+  assert.equal(launchProof.parent_session_id, parentId);
+  assert.equal(launchProof.parent_host, "m5");
+  assert.equal(launchProof.parent_runtime, "codex");
+  assert.equal(launchProof.file_id, `${finalStat.dev}:${finalStat.ino}`);
+  assert.ok(receiptB.target_identity.startsWith(launchProof.file_id + ":"));
+  const writtenB = fs.readFileSync(resolvedB.transcriptPath);
+  assert.equal(writtenB[receiptB.copied_offset - 1], 10);
+  assert.deepEqual(JSON.parse(writtenB.subarray(receiptB.copied_offset)), { ...freshUsage, sessionId: forkedIdB });
   const extendedSize = fs.statSync(resolvedB.transcriptPath).size;
 
   // Hop 2: claude_seat_13 -> pro4 (another 0-turn exit) still preserves full transcript under forkedIdC!
@@ -790,7 +840,9 @@ test("stageManagedClaudeSessionFork materializeIfMissing does not overwrite tran
   const claudeWrittenPath = path.join(targetConfigDir, "projects", projectName, `${forkedId}.jsonl`);
   fs.writeFileSync(claudeWrittenPath, "claude-native-turn\n", "utf8");
 
-  assert.equal(staged.materializeIfMissing({ scratchDir: scratch }), null);
+  let observed = false;
+  assert.equal(staged.materializeIfMissing({ scratchDir: scratch, onMaterialized() { observed = true; } }), null);
+  assert.equal(observed, false);
   staged.cleanup();
   assert.equal(fs.readFileSync(claudeWrittenPath, "utf8"), "claude-native-turn\n");
 });
