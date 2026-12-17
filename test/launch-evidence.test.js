@@ -34,12 +34,12 @@ function evidenceFile(context, sessionId) {
     "launch-evidence", sessionId, `${context.launchId}.json`);
 }
 
-async function recordClaudeLaunch(t, launchKind) {
+async function recordClaudeLaunch(t, launchKind, env = {}) {
   const homeDir = await temporaryHome(t, "m5");
   const config = path.join(homeDir, ".claude");
   await fs.mkdir(path.join(config, "sessions"), { recursive: true });
   const sessionId = randomUUID(), pid = process.pid;
-  const context = captureLaunch({ runtime: "claude", homeDir, env: {}, mode: "interactive", terminal: true, launchKind });
+  const context = captureLaunch({ runtime: "claude", homeDir, env, mode: "interactive", terminal: true, launchKind });
   const registration = path.join(config, "sessions", `${pid}.json`);
   await fs.writeFile(registration, JSON.stringify({ sessionId, pid, startedAt: context.launchedAtMs - 1 }));
   assert.equal(readClaudeProcessSession(pid, config, context.launchedAtMs), null);
@@ -58,6 +58,15 @@ async function recordClaudeLaunch(t, launchKind) {
   await readWhenWritten(path.join(homeDir, ".aimgr", "session-owners", "local-process", `${pid}.json`));
   return evidence;
 }
+
+test("a delivery terminal records its route without claiming an owner or saving the URL", async t => {
+  const evidence = await recordClaudeLaunch(t, undefined, {
+    POD_RUNTIME_DELIVERY: "claude", POD_DASHBOARD_URL: "https://fixture.invalid"
+  });
+  assert.equal(evidence.runtime_delivery, true);
+  assert.equal(evidence.owner_declared, false);
+  assert.equal(JSON.stringify(evidence).includes("fixture.invalid"), false);
+});
 
 test("an anonymous interactive Claude launch uses the child's native PID registration", async t => {
   const evidence = await recordClaudeLaunch(t);

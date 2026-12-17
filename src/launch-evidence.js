@@ -227,6 +227,7 @@ export function captureLaunch({ runtime, env = process.env, parentEnv = env, hom
       || env.POD_DASHBOARD_AGENT_TOKEN_FILE || env.POD_DASHBOARD_AGENT_TOKEN || env.AGENT_ID),
     scope, approvalPrefix, isRemoteShell,
     sshConnection: sshConnection ? createHash("sha256").update(env.SSH_CONNECTION).digest("hex") : null,
+    runtimeDelivery: env.POD_RUNTIME_DELIVERY === runtime,
     podInteractive: env.POD_INTERACTIVE_OUTBOUND === "1",
     parentEnv: Object.fromEntries(["PD_PARENT_SESSION_ID", "PD_PARENT_RUNTIME", ...PARENT_ENV.map(([, name]) => name)]
       .flatMap(name => matching(parentEnv[name], name === "PD_PARENT_RUNTIME" ? /^(claude|codex|agy)$/ : UUID)
@@ -304,6 +305,7 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
         recorded_at: new Date(nowMs).toISOString(),
         launch_mode: nativeParent ? "native_subagent" : mode, operation: nativeParent ? "start" : actualOperation,
         terminal: !nativeParent && terminal, owner_declared: ownerDeclared,
+        ...(context.runtimeDelivery ? { runtime_delivery: true } : {}),
         ...(podInteractive ? { pod_interactive: true } : {}),
         ...(remoteShell ? { remote_shell: true } : {}),
         ...(matching(launchKind, SLUG) ? { launch_kind: launchKind } : {}),
