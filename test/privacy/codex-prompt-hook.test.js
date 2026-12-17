@@ -68,7 +68,7 @@ test("refuses a launcher mistake: no --disable hooks, other hook trust settings,
   }
 });
 
-test("keeps every other hook out of the launch's list so Codex has nothing to ask about", () => {
+test("installs the hook only when Codex would list no other hook, and otherwise keeps every hook off", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-prompt-hook-list-"));
   try {
     const settingsHome = path.join(root, "settings"), codexHome = path.join(root, "build"), cwd = path.join(root, "repo", "seat");
@@ -83,12 +83,26 @@ test("keeps every other hook out of the launch's list so Codex has nothing to as
     // Above the Git root, so not a project layer of this launch.
     fs.mkdirSync(path.join(root, ".codex"));
     fs.writeFileSync(path.join(root, ".codex", "hooks.json"), "{}");
-    const args = installed("/bin/true", ["--disable", "hooks"], { settingsHome, codexHome, cwd });
-    assert.deepEqual(args.slice(6), ["-c", "plugins.declared@market.enabled=false", "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false"]);
+    // Plugins carrying hooks stay as the user and launcher set them; AIM never switches one off.
+    skipped("/bin/true", ["--disable", "hooks"], { settingsHome, codexHome, cwd },
+      /plugin declared@market, i-have-adhd@i-have-adhd is on and carries hooks Codex would ask to review/);
+    const work = ["--disable", "hooks", "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false"];
+    skipped("/bin/true", work, { settingsHome, codexHome, cwd }, /plugin declared@market is on/);
+    fs.writeFileSync(path.join(settingsHome, "config.toml"), '[plugins."declared@market"]\nenabled = false\n');
+    assert.deepEqual(installed("/bin/true", work, { settingsHome, codexHome, cwd }).slice(6), work.slice(2),
+      "managed Work's own switch stays in the launch and nothing is added");
+    skipped("/bin/true", [...work, "-c", 'plugins."declared@market".enabled=true'], { settingsHome, codexHome, cwd }, /plugin declared@market is on/);
+    fs.writeFileSync(path.join(settingsHome, "yolo.config.toml"), '[plugins."declared@market"]\nenabled = true\n');
+    skipped("/bin/true", ["-p", "yolo", ...work], { settingsHome, codexHome, cwd }, /plugin declared@market is on/);
+    fs.rmSync(path.join(settingsHome, "yolo.config.toml"));
+    skipped("/bin/true", [...work, "-c", 'plugins={"declared@market"={enabled=true}}'], { settingsHome, codexHome, cwd },
+      /the launch sets plugins in a form AIM does not read/);
+    fs.writeFileSync(path.join(settingsHome, "config.toml"), '[plugins."declared@market"]\nenabled = false\n[plugins."i-have-adhd@i-have-adhd"]\nenabled = false\n');
 
+    const userConfig = fs.readFileSync(path.join(settingsHome, "config.toml"), "utf8");
     const refuse = (pattern, setup, undo, options = {}) => {
       setup();
-      try { skipped("/bin/true", ["-p", "yolo", "--disable", "hooks"], { settingsHome, codexHome, cwd, ...options }, pattern); }
+      try { skipped("/bin/true", ["--disable", "hooks"], { settingsHome, codexHome, cwd, ...options }, pattern); }
       finally { undo(); }
     };
     refuse(/0\.178\.0 is not a version this hook was verified on/, () => {}, () => {}, { version: "0.178.0" });
@@ -100,11 +114,12 @@ test("keeps every other hook out of the launch's list so Codex has nothing to as
         () => fs.rmSync(system, { recursive: true }), { systemDir: system });
     }
     refuse(/is not valid TOML/, () => fs.writeFileSync(path.join(settingsHome, "config.toml"), "[hooks\n"),
-      () => fs.rmSync(path.join(settingsHome, "config.toml")));
+      () => fs.writeFileSync(path.join(settingsHome, "config.toml"), userConfig));
     const odd = path.join(codexHome, "plugins", "cache", "market", "dotted.name", "1.0.0", "hooks");
-    refuse(/"dotted\.name@market" carries hooks and cannot be switched off by name/,
+    refuse(/plugin dotted\.name@market is on/,
       () => { fs.mkdirSync(odd, { recursive: true }); fs.writeFileSync(path.join(odd, "hooks.json"), "{}"); },
       () => fs.rmSync(path.join(codexHome, "plugins", "cache", "market", "dotted.name"), { recursive: true }));
+    assert.equal(installed("/bin/true", ["--disable", "hooks"], { settingsHome, codexHome, cwd }).length, 6);
     refuse(/forced com\.openai\.codex requirements_toml_base64 configures hooks/, () => {}, () => {},
       { managed: [{ source: "/etc/codex/requirements.toml", value: {} },
         { source: "forced com.openai.codex requirements_toml_base64", value: { hooks: { allow_managed_hooks_only: true } } }] });
@@ -114,8 +129,8 @@ test("keeps every other hook out of the launch's list so Codex has nothing to as
       const hooks = path.join(plugin, "hooks");
       refuse(/could not be read/, () => fs.chmodSync(hooks, 0o000), () => fs.chmodSync(hooks, 0o755));
     }
-    refuse(/settings define hooks of their own/, () => fs.writeFileSync(path.join(settingsHome, "config.toml"),
-      '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "/bin/true"\n'), () => fs.rmSync(path.join(settingsHome, "config.toml")));
+    refuse(/settings define hooks of their own/, () => fs.appendFileSync(path.join(settingsHome, "config.toml"),
+      '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "/bin/true"\n'), () => fs.writeFileSync(path.join(settingsHome, "config.toml"), userConfig));
     refuse(/settings define hooks of their own/, () => fs.writeFileSync(path.join(codexHome, "hooks.json"), "{}"),
       () => fs.rmSync(path.join(codexHome, "hooks.json")));
     for (const folder of [path.join(cwd, ".codex"), path.join(root, "repo", ".codex")]) {

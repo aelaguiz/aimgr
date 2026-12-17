@@ -10,14 +10,15 @@ import { parseCodexSettings } from "../io/codex-settings-toml.js";
 // plugin hook only when user or session-flag hook state trusts its hash, so
 // every key the user's settings carry is switched off for this launch. Codex's
 // startup screen still asks to review any new or changed hook, even a switched
-// off one, so no other hook may be listed at all: plugins carrying hooks are
-// off for this launch (as managed Work already does for i-have-adhd) and
-// hooks the user or project defines keep this launch's hooks off.
+// off one, and AIM neither accepts trust for a hook nor switches off a plugin
+// the seat uses. So the hook goes in only when no other hook would be listed:
+// no hook-carrying plugin is on (managed Work already switches off
+// i-have-adhd), and the machine, user and project define no hooks.
 //
 // A launcher mistake throws. Anything about the machine, account or project
-// (an unverified Codex version, other hook definitions, unreadable plugins)
-// leaves the launch exactly as asked, with every hook off and no delivery
-// marker, so the seat starts the way an older AIM starts it.
+// (an unverified Codex version, another hook, an unreadable file) leaves the
+// launch exactly as asked, with every hook off and no delivery marker, so the
+// seat starts the way an older AIM starts it.
 export const CODEX_PROMPT_HOOK_ENV = "POD_CODEX_PROMPT_HOOK";
 export const CODEX_PROMPT_HOOK_MARKER = "POD_RUNTIME_DELIVERY";
 // Codex 0.177.1 discovery keys a hook passed with -c by this synthetic source.
@@ -27,6 +28,7 @@ const TIMEOUT_SECONDS = 25;
 export const CODEX_PROMPT_HOOK_VERSIONS = new Set(["0.177.1"]);
 
 class Skip extends Error {}
+const PLUGIN_SETTING = /^\s*plugins\s*\.\s*(?:"([^"]+)"|([A-Za-z0-9_@-]+))\s*\.\s*enabled\s*=\s*(true|false)\s*$/;
 
 function sortedKeys(value) {
   if (Array.isArray(value)) return value.map(sortedKeys);
@@ -58,19 +60,22 @@ function directories(dir) {
   return entries.filter(entry => !entry.name.startsWith(".") && (entry.isDirectory() || entry.isSymbolicLink())).map(entry => entry.name);
 }
 
-function settingsHooks(file) {
+function settingsValue(file) {
   let text;
   try { text = fs.readFileSync(file, "utf8"); }
   catch (error) { if (error.code === "ENOENT") return {}; throw new Skip(`${file} could not be read`); }
-  try { return parseCodexSettings(text).value?.hooks ?? {}; }
+  try { return parseCodexSettings(text).value ?? {}; }
   catch { throw new Skip(`${file} is not valid TOML`); }
 }
+const settingsHooks = file => settingsValue(file).hooks ?? {};
 
 function definesHooks(hooks) {
   return hooks && typeof hooks === "object" && Object.keys(hooks).some(key => key !== "state");
 }
 
 // Codex reads plugin hooks from hooks/hooks.json or the manifest's hooks entry.
+// Which plugins Codex loads also depends on remote installs AIM cannot see, so
+// every hook-carrying plugin in the cache counts as on unless switched off.
 function pluginsWithHooks(codexHome) {
   const cache = path.join(codexHome, "plugins", "cache");
   const ids = new Set();
@@ -85,7 +90,6 @@ function pluginsWithHooks(codexHome) {
       if (declared || isFile(path.join(root, "hooks", "hooks.json"))) ids.add(`${name}@${marketplace}`);
     }
   }
-  for (const id of ids) if (!/^[A-Za-z0-9_@-]+$/.test(id)) throw new Skip(`plugin ${JSON.stringify(id)} carries hooks and cannot be switched off by name`);
   return [...ids].sort();
 }
 
@@ -145,7 +149,8 @@ function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir
   }
   const files = [path.join(settingsHome, "config.toml"),
     ...(remaining.profile ? [path.join(settingsHome, `${remaining.profile}.config.toml`)] : [])];
-  const settings = files.map(settingsHooks);
+  const values = files.map(settingsValue);
+  const settings = values.map(value => value.hooks ?? {});
   if (settings.some(definesHooks) || isFile(path.join(codexHome, "hooks.json"))) {
     throw new Skip("the user's Codex settings define hooks of their own");
   }
@@ -155,11 +160,22 @@ function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir
   keys.delete(CODEX_PROMPT_HOOK_KEY);
   const state = [`${JSON.stringify(CODEX_PROMPT_HOOK_KEY)}={trusted_hash=${JSON.stringify(codexPromptHookHash(command))},enabled=true}`,
     ...[...keys].sort().map(key => `${JSON.stringify(key)}={enabled=false}`)];
+  // Last setting wins: the user's config.toml, its profile file, then the launch's own -c.
+  const enabled = new Map();
+  for (const value of values) for (const [id, plugin] of Object.entries(value.plugins ?? {})) {
+    if (typeof plugin?.enabled === "boolean") enabled.set(id, plugin.enabled);
+  }
+  for (const value of remaining.config.filter(value => /^\s*["']?plugins\b/.test(value))) {
+    const match = PLUGIN_SETTING.exec(value);
+    if (!match) throw new Skip(`the launch sets ${value.split("=")[0].trim()} in a form AIM does not read`);
+    enabled.set(match[1] ?? match[2], match[3] === "true");
+  }
+  const on = pluginsWithHooks(codexHome).filter(id => enabled.get(id) !== false);
+  if (on.length) throw new Skip(`plugin ${on.join(", ")} is on and carries hooks Codex would ask to review`);
   return [
     "--enable", "hooks",
     "-c", `hooks.UserPromptSubmit=[{hooks=[{type="command",command=${JSON.stringify(command)},timeout=${TIMEOUT_SECONDS},additionalContextLimit=0}]}]`,
     "-c", `hooks.state={${state.join(",")}}`,
-    ...pluginsWithHooks(codexHome).flatMap(id => ["-c", `plugins.${id}.enabled=false`]),
     ...rest,
   ];
 }

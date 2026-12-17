@@ -4,7 +4,7 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
-- **[Give Pod Base's message to a Codex seat in the turn it arrives](test/privacy/codex-prompt-hook.test.js).** A seat started with `POD_CODEX_PROMPT_HOOK` runs that one prompt hook and no other, so the agent reads the original words, files and reply route without a lookup command. Without the variable, on an older AIM or Codex version, or when anything else on the machine or project defines hooks, the seat keeps every hook off.
+- **[Give Pod Base's message to a Codex seat in the turn it arrives](test/privacy/codex-prompt-hook.test.js).** A seat started with `POD_CODEX_PROMPT_HOOK` and no hook-carrying plugin on (managed Work today) runs that one prompt hook and no other, so the agent reads the original words, files and reply route without a lookup command. Without the variable, on an older AIM or Codex version, or when anything else on the machine or project defines hooks, the seat keeps every hook off.
 
 - **[Reuse unchanged release dependencies on macOS](test/scripts/release-install.test.py).** The release installer uses a private copy-on-write clone of the active release’s dependencies when the inputs match. It falls back to a clean npm install when they change or cloning is unavailable.
 
