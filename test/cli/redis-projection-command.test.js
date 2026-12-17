@@ -1497,6 +1497,7 @@ test("raw Claude resume stages a cross-account transcript and keeps same-account
   for (const account of (await readSnapshot(store)).credentials) await localClaudeFixture(home, account);
   let stagedPath = null;
   let launches = 0;
+  let explicitFork = false;
   const deps = {
     readClaudeEnvironmentImpl: readClaudeTestEnvironment,
     env: {
@@ -1508,8 +1509,9 @@ test("raw Claude resume stages a cross-account transcript and keeps same-account
     nowImpl: () => nowMs,
     connectRedisStoreImpl: () => connectRedisStore({ client, keyPrefix: PREFIX }),
     resolveExecutableOnPathImpl: buildTestClaudeResolver(),
-    runClaudeCliImpl: ({ homeDir: launchHome, args, env }) => {
+    runClaudeCliImpl: ({ homeDir: launchHome, args, env, continuationOf }) => {
       launches += 1;
+      assert.equal(continuationOf, explicitFork || path.basename(launchHome) === "source" ? undefined : threadId);
       if (path.basename(launchHome) === "source") {
         assert.deepEqual(args, ["--resume", sourcePath]);
         assert.equal(env.ANTHROPIC_CUSTOM_HEADERS, "x-account-link: stable-id");
@@ -1558,7 +1560,9 @@ test("raw Claude resume stages a cross-account transcript and keeps same-account
       "--session-id", "99999999-9999-4999-8999-999999999999"], deps),
     /Cross-account Claude resume cannot reuse an explicit session ID/,
   );
-  assert.equal(launches, 5);
+  explicitFork = true;
+  await runCli(["claude", "run", "dest", "--home", home, "--", "--resume", sourcePath, "--fork-session"], deps);
+  assert.equal(launches, 6);
 });
 
 test("claude resume fails safely when the recorded account is signed out and no destination is available", async () => {

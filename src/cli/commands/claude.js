@@ -149,8 +149,11 @@ function planCrossAccountClaudeResume({ homeDir, label, configDir, cwd, args, se
   };
 }
 
-function stagedClaudeResumeArgs(plan, staged) {
-  if (!staged) return plan.args;
+function stagedClaudeResume(plan, staged, managedSwitch) {
+  if (!staged) return { args: plan.args };
+  // Account switches use a native fork. Preserve a user's explicit fork
+  // as a separate launch even if its account also changes.
+  const continuing = managedSwitch || !plan.args.includes("--fork-session");
   const args = [...plan.args];
   const { index, inline } = plan.resumeOption;
   if (inline) args[index] = `${args[index].split("=")[0]}=${staged.targetTranscriptPath}`;
@@ -159,7 +162,7 @@ function stagedClaudeResumeArgs(plan, staged) {
   if (!args.includes("--name") && !args.some((arg) => arg.startsWith("--name="))) {
     args.push("--name", "Continued session");
   }
-  return args;
+  return continuing ? { args, continuationOf: staged.sourceSessionId } : { args };
 }
 
 function crossAccountClaudeEnvironment(env, staged) {
@@ -335,7 +338,8 @@ async function runBoundClaudeBudgetAccount(context, runtime, record, { launchCwd
     const launched = await (context.runClaudeCliImpl ?? runClaudeCli)({
       assignmentLock, budgetApiKey, command: prepared.command, preparedLaunch: prepared,
       userHomeDir: homeDir, homeDir: claudeHome, configDir, cwd: launchCwd,
-      args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork),
+      ...stagedClaudeResume(plan, stagedSessionFork, Boolean(sessionFork)),
+      env: crossAccountClaudeEnvironment(env, stagedSessionFork),
       modelOnly: Boolean(opts.modelOnly),
       noMcp: Boolean(opts.noMcp),
       onLaunchPrepared: (options) => {
@@ -439,7 +443,8 @@ async function handleRedisClaudeRun(context, { launchCwd = context.cwd ?? proces
     const launched = await (context.runClaudeCliImpl ?? runClaudeCli)({ assignmentLock, egressProfile: profile,
       expectedIdentity: local.nativeClaudeBundle.oauthAccount, command: prepared.command, preparedLaunch: prepared,
       userHomeDir: homeDir, homeDir: claudeHome, configDir, cwd: launchCwd,
-      args: stagedClaudeResumeArgs(plan, stagedSessionFork), env: crossAccountClaudeEnvironment(env, stagedSessionFork),
+      ...stagedClaudeResume(plan, stagedSessionFork, Boolean(sessionFork)),
+      env: crossAccountClaudeEnvironment(env, stagedSessionFork),
       modelOnly: Boolean(opts.modelOnly), noMcp: Boolean(opts.noMcp),
       onLaunchPrepared: (options) => {
         materializeOptions = options;

@@ -998,6 +998,7 @@ export async function runClaudeCli({
   modelOnly = false,
   noMcp = false,
   onLaunchPrepared = null,
+  continuationOf,
   launchKind,
   prepareClaudeCliLaunchImpl = prepareClaudeCliLaunch,
   spawnImpl = spawn,
@@ -1046,7 +1047,7 @@ export async function runClaudeCli({
     : buildClaudeArgs(prepared, args, figmaMcpConfigPath, { noMcp });
   const native = await prepareClaudeNativeInvocationImpl({ preparedLaunch: prepared, args: launchArgs,
     env: egressProfile ? nativeProxyEnvironment(containedEnv) : containedEnv, cwd: resolvedCwd,
-    protectedAccount: true, expectedIdentity, requiredHooks: modelOnly ? {} : requiredHooks, modelOnly, launchKind,
+    protectedAccount: true, expectedIdentity, requiredHooks: modelOnly ? {} : requiredHooks, modelOnly, launchKind, continuationOf,
     ...(budgetApiKey === undefined ? {} : { budgetApiKey }) });
   let child;
   try {

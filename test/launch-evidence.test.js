@@ -59,6 +59,17 @@ async function recordClaudeLaunch(t, launchKind, env = {}) {
   return evidence;
 }
 
+test("an account transfer preserves its original session on the materialized Claude fork", async t => {
+  const homeDir = await temporaryHome(t, "m5");
+  const sessionId = randomUUID(), donor = randomUUID();
+  const context = captureLaunch({ runtime: "claude", env: {}, homeDir, mode: "interactive",
+    operation: "fork", continuationOf: donor, terminal: true });
+  createLaunchObserver(context)({ sessionId, bindingEvidence: "claude_materialized_fork", fileId: "10:20" });
+  const evidence = await readWhenWritten(evidenceFile(context, sessionId));
+  assert.equal(evidence.continuation_of, donor);
+  assert.equal(evidence.file_id, "10:20");
+});
+
 test("a delivery terminal records its route without claiming an owner or saving the URL", async t => {
   const evidence = await recordClaudeLaunch(t, undefined, {
     POD_RUNTIME_DELIVERY: "claude", POD_DASHBOARD_URL: "https://fixture.invalid"

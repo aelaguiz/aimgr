@@ -211,7 +211,7 @@ async function keeperLaunch(home, launcher, launchedAtMs) {
 // Snapshot only the fields attribution may observe. The asynchronous reads and
 // writes begin after spawn, and cannot affect the invocation or grant access.
 export function captureLaunch({ runtime, env = process.env, parentEnv = env, homeDir = os.homedir(), terminal = false,
-  mode, operation = "start", launchedAtMs = Date.now(), serviceName, launchKind = env.PD_LAUNCH_KIND }) {
+  mode, operation = "start", continuationOf, launchedAtMs = Date.now(), serviceName, launchKind = env.PD_LAUNCH_KIND }) {
   const ownerCompany = matching(env.PD_OWNER_COMPANY, SLUG);
   const approvalPrefix = matching(env.POD_DASHBOARD_APPROVAL_PREFIX, /^[A-Z]{1,20}$/i);
   const scope = scopeIds(env.PD_FOR, env.PD_PROCESS, approvalPrefix);
@@ -221,7 +221,7 @@ export function captureLaunch({ runtime, env = process.env, parentEnv = env, hom
   return {
     launchId: randomUUID(), runtime, homeDir, launchedAtMs, terminal: terminal === true,
     ...(runtime === "claude" && mode === "interactive" ? { launcherPid: process.pid } : {}),
-    mode, operation, launchKind: matching(launchKind, SLUG), ownerCompany, serviceName: matching(serviceName, SLUG),
+    mode, operation, continuationOf: matching(continuationOf, UUID), launchKind: matching(launchKind, SLUG), ownerCompany, serviceName: matching(serviceName, SLUG),
     probeAttemptId: matching(env[PROBE_ATTEMPT_ID], UUID)?.toLowerCase(),
     ownerDeclared: Boolean(env.PD_OWNER_SEAT || env.PD_OWNER_MEMBER || env.PD_OWNER_POD || env.PD_OWNER_COMPANY
       || env.POD_DASHBOARD_AGENT_TOKEN_FILE || env.POD_DASHBOARD_AGENT_TOKEN || env.AGENT_ID),
@@ -306,6 +306,9 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
         launch_mode: nativeParent ? "native_subagent" : mode, operation: nativeParent ? "start" : actualOperation,
         terminal: !nativeParent && terminal, owner_declared: ownerDeclared,
         runtime_delivery: context.runtimeDelivery,
+        ...(!nativeParent && runtime === "claude" && actualOperation === "fork"
+          && matching(context.continuationOf, UUID) && context.continuationOf !== id
+          ? { continuation_of: context.continuationOf } : {}),
         ...(podInteractive ? { pod_interactive: true } : {}),
         ...(remoteShell ? { remote_shell: true } : {}),
         ...(matching(launchKind, SLUG) ? { launch_kind: launchKind } : {}),
