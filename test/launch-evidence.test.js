@@ -204,3 +204,39 @@ test("ambiguous launcher variables stay disputed while Codex's native parent is 
   assert.equal(native.launch_mode, "native_subagent");
   assert.equal(native.work_thing, undefined);
 });
+
+test("a detached Claude shell needs a live binding that accounts for both inherited IDs", async t => {
+  const homeDir = await temporaryHome(t);
+  const pid = 90001, codex = randomUUID(), claude = randomUUID();
+  const table = (started = "original") => async () => new Map([
+    [process.pid, { pid: process.pid, parentPid: 1, started: "child", executable: "node" }],
+    [pid, { pid, parentPid: 1, started, executable: "claude" }],
+  ]);
+  const parent = captureLaunch({ runtime: "claude", mode: "headless", homeDir, env: { CODEX_THREAD_ID: codex } });
+  createLaunchObserver(parent, { readProcesses: table() })({
+    pid, sessionId: claude, bindingEvidence: "claude_process_session",
+  });
+  await readWhenWritten(path.join(homeDir, ".aimgr", "session-owners", "local-process", pid + ".json"));
+  async function detached(fields = {}, started) {
+    const env = { CLAUDE_PID: String(pid), CLAUDE_CODE_SESSION_ID: claude, CODEX_THREAD_ID: codex, ...fields };
+    const context = captureLaunch({ runtime: "claude", homeDir, mode: "headless", env });
+    const sessionId = randomUUID();
+    createLaunchObserver(context, { readProcesses: table(started) })({ sessionId, bindingEvidence: "claude_json_result" });
+    return readWhenWritten(evidenceFile(context, sessionId));
+  }
+  const child = await detached();
+  assert.equal(child.parent_session_id, claude);
+  assert.equal(child.parent_runtime, "claude");
+  assert.equal(child.parent_source, "local_process");
+  assert.equal(child.parent_conflict, undefined);
+  for (const disputed of [
+    await detached({}, "reused"),
+    await detached({ CLAUDE_CODE_SESSION_ID: randomUUID() }),
+    await detached({ CODEX_THREAD_ID: randomUUID() }),
+    await detached({ CLAUDE_PID: "" }),
+    await detached({ ANTIGRAVITY_CONVERSATION_ID: randomUUID() }),
+  ]) {
+    assert.equal(disputed.parent_conflict, true);
+    assert.equal(disputed.parent_session_id, undefined);
+  }
+});

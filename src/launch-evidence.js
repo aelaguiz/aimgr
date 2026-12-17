@@ -166,12 +166,16 @@ function sshCommandScope(current, parents, sshd, connection) {
     parents[sshd].pid, parents[sshd].started])).digest("hex");
 }
 
-async function localProcessParent(home, processes, host) {
+async function localProcessParent(home, processes, host, detached) {
   for (const { pid, started } of processes) {
     try {
       const value = await privateJson(path.join(home, ...HOME_STATE, "local-process", `${pid}.json`));
       if (value?.started === started && value.host === host && UUID.test(value.session_id)
           && RUNTIMES.has(value.runtime)) {
+        // A detached shell can retain both Claude's ID and the Codex ID that
+        // Claude inherited. Verify the entire edge, not just a still-live PID.
+        if (detached && (value.runtime !== "claude" || value.session_id !== detached.claude
+            || value.codex_parent !== detached.codex)) continue;
         return { parent_session_id: value.session_id, parent_runtime: value.runtime,
           parent_host: host, parent_source: "local_process" };
       }
@@ -188,7 +192,9 @@ async function registerLocalProcess(home, rows, pid, record) {
   const tmp = path.join(path.dirname(file), `.${randomUUID()}.tmp`);
   try {
     await fs.writeFile(tmp, JSON.stringify({ started: info.started, host: record.host,
-      runtime: record.runtime, session_id: record.session_id }) + "\n", { mode: 0o600, flag: "wx" });
+      runtime: record.runtime, session_id: record.session_id,
+      ...(record.runtime === "claude" && record.parent_runtime === "codex" && record.parent_host === record.host
+        ? { codex_parent: record.parent_session_id } : {}) }) + "\n", { mode: 0o600, flag: "wx" });
     await fs.rename(tmp, file);
   } finally { await fs.unlink(tmp).catch(() => {}); }
 }
@@ -229,6 +235,7 @@ export function captureLaunch({ runtime, env = process.env, parentEnv = env, hom
     sshConnection: sshConnection ? createHash("sha256").update(env.SSH_CONNECTION).digest("hex") : null,
     runtimeDelivery: env.POD_RUNTIME_DELIVERY === runtime,
     podInteractive: env.POD_INTERACTIVE_OUTBOUND === "1",
+    claudePid: matching(parentEnv.CLAUDE_PID, /^[1-9]\d{0,9}$/),
     parentEnv: Object.fromEntries(["PD_PARENT_SESSION_ID", "PD_PARENT_RUNTIME", ...PARENT_ENV.map(([, name]) => name)]
       .flatMap(name => matching(parentEnv[name], name === "PD_PARENT_RUNTIME" ? /^(claude|codex|agy)$/ : UUID)
         ? [[name, parentEnv[name]]] : [])),
@@ -246,8 +253,14 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
     const hosts = await (hostEvidence ??= localHost(homeDir));
     const rows = await (processEvidence ??= readProcesses().catch(() => null));
     const parents = ancestors(rows);
-    const local = await localProcessParent(homeDir, parents, hosts.host);
+    let local = await localProcessParent(homeDir, parents, hosts.host);
     const candidates = environmentParents(parentEnv, hosts.host);
+    if (!local && !remote && candidates.length === 2 && parentEnv.CLAUDE_CODE_SESSION_ID && parentEnv.CODEX_THREAD_ID) {
+      const live = rows?.get(Number(context.claudePid));
+      if (live) local = await localProcessParent(homeDir, [live], hosts.host, {
+        claude: parentEnv.CLAUDE_CODE_SESSION_ID.toLowerCase(), codex: parentEnv.CODEX_THREAD_ID.toLowerCase(),
+      });
+    }
     const current = rows?.get(process.pid);
     const sshd = parents.findIndex(info => /(?:^|\/)sshd(?:-session)?(?:: .+)?$/.test(info.executable));
     return { ...hosts, local, candidates, remoteShell: isRemoteShell || sshd >= 0,
