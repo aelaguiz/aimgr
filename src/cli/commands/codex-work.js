@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isCodexWorkSubscriptionPlan } from "../../core/codex-plan.js";
 import { normalizeLabel } from "../../core/normalize.js";
-import { CODEX_LOCAL_AUTHORITY, readLocalCodexCredential } from "../../credentials/codex-local.js";
+import { CODEX_LOCAL_AUTHORITY, maintainLocalCodexCredential, readLocalCodexCredential } from "../../credentials/codex-local.js";
 import { getRedisConfig } from "../../config/aimgr-config.js";
 import { readCodexAccountMetadata } from "../../coordination/codex-metadata.js";
 import { closeRedisStore, connectRedisStore, REDIS_CONNECTION_POLICY_ONE_SHOT } from "../../coordination/redis-store.js";
@@ -37,6 +37,10 @@ export function workSubscription(items, label) {
   return { accountId: item.accountId, memberBinding: item.memberBinding };
 }
 
+function subscriptionReauthRequired() {
+  return stopAt("account", "reauth_required", "The reserved subscription requires a new Codex sign-in on this machine.");
+}
+
 async function prepareSubscription(context, label, env) {
   const { homeDir, connectRedisStoreImpl = connectRedisStore } = context;
   const environment = (context.readCodexEnvironmentImpl ?? readCodexEnvironment)();
@@ -46,6 +50,7 @@ async function prepareSubscription(context, label, env) {
     const { accountId, memberBinding } = workSubscription(await readCodexAccountMetadata(store), label);
     const binding = { homeDir, env, accountId, memberBinding, environment };
     const local = readLocalCodexCredential(binding);
+    if (local.status === "reauth_required") throw subscriptionReauthRequired();
     if (local.status !== "ready" || local.credential?.authority !== CODEX_LOCAL_AUTHORITY) {
       throw stopAt("account", "no_oauth_grant", "The reserved subscription has no healthy local OAuth grant.");
     }
@@ -53,6 +58,12 @@ async function prepareSubscription(context, label, env) {
       accessToken: local.credential.access, accountId, timeoutMs: 5000, managedSubscription: true,
       fetchJsonWithTimeoutImpl: context.fetchJsonWithTimeoutImpl,
     });
+    if (usage.status === 401) {
+      const current = await maintainLocalCodexCredential(binding, {
+        observedGrant: local, fetchJsonWithTimeoutImpl: context.fetchJsonWithTimeoutImpl, signal: context.signal,
+      }).catch(() => null);
+      if (current?.status === "reauth_required") throw subscriptionReauthRequired();
+    }
     requireSubscriptionAllowance(usage);
     return prepareCodexAccountState({ ...binding, label, legacyMember: local.credential.legacyMember });
   } finally {
@@ -305,10 +316,11 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
         env.PD_LAUNCH_KIND !== "pod_seat") throw new Error("Managed Codex work requires an assigned seat.");
     for (const name of ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
       "CODEX_HOME", "CODEX_SQLITE_HOME", "CODEX_THREAD_ID", "PD_PARENT_SESSION_ID", "PD_PARENT_RUNTIME"]) delete env[name];
-    const recordUnsubmitted = () => {
+    const recordUnsubmitted = ({ reauthRequired = false } = {}) => {
       if (startCheck === undefined) return;
       try {
-        if (JSON.parse(startCheck).duty !== "maker") return;
+        const { duty } = JSON.parse(startCheck);
+        if (duty !== "maker" && (!reauthRequired || !["lead", "checker"].includes(duty))) return;
         writeWorkReceipt(path.join(dir, `${nonce}.unsubmitted.json`), { nonce, owner_binding: binding });
       } catch {
         process.stderr.write("[aim] Work launch evidence could not be retained.\n");
@@ -333,7 +345,7 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
         throw Object.assign(new Error("The Work reservation expired before native launch."), { code: EXPIRED });
       }
     } catch (error) {
-      recordUnsubmitted();
+      recordUnsubmitted({ reauthRequired: error?.workStage?.stage === "account" && error.workStage.reason === "reauth_required" });
       throw error;
     }
     const args = [...skills, "-m", model, "-c", `model_reasoning_effort="${effort}"`,

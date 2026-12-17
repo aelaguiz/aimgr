@@ -10,9 +10,9 @@ import { isCodexPoolSupportedPlan, normalizeCodexPlan } from "../core/codex-plan
 import { isObject } from "../core/normalize.js";
 import { parseExpiresAtToMs, formatExpiresIn } from "../core/time.js";
 import { buildCoordinationView } from "../coordination/snapshot.js";
-import { localCodexRecords } from "../coordination/codex-runtime.js";
+import { localCodexRecords, updateLocalCodexRecord } from "../coordination/codex-runtime.js";
 import { readCodexEnvironment } from "../privacy/codex-environment.js";
-import { readReferencedLocalCodexCredential } from "../credentials/codex-local.js";
+import { maintainLocalCodexCredential, readReferencedLocalCodexCredential } from "../credentials/codex-local.js";
 import { readHeldRedisCredentialLeaseLabels } from "../coordination/redis-credential-lease.js";
 import {
   closeRedisStore,
@@ -585,7 +585,8 @@ export async function buildRedisStatusView({
     const snapshot = await readSnapshot(store, { excludeCodexGrants: true, excludeClaudeGrants: true });
     let environment = null;
     try { environment = readCodexEnvironmentImpl(); } catch { /* Codex setup cannot hide other providers. */ }
-    snapshot.credentials.push(...await localCodexRecords({ store, homeDir, env, environment }));
+    const localGrants = new Map();
+    snapshot.credentials.push(...await localCodexRecords({ store, homeDir, env, environment, localGrants }));
     snapshot.credentials.push(...await readClaudeAccountMetadata(store));
     const agyRoster = await readAgyAccountMetadata(store).catch(() => []);
     localAgyStatus(agyRoster);
@@ -593,7 +594,6 @@ export async function buildRedisStatusView({
     const localState = loadLocalState({ homeDir });
     const state = buildCoordinationView(snapshot, { localState });
     state.codexEnvironment = environment;
-    const targets = readLocalTargetFacts({ state, homeDir, env });
 
     let claudeUsageStatus;
     try {
@@ -636,6 +636,19 @@ export async function buildRedisStatusView({
     } catch {
       usageByProvider = { [OPENAI_CODEX_PROVIDER]: {} };
     }
+    const codexUsageByLabel = usageByProvider?.[OPENAI_CODEX_PROVIDER] ?? {};
+    await Promise.all([...localGrants].map(async ([record, { options, local }]) => {
+      const usage = codexUsageByLabel[record.label];
+      const refused = usage?.liveStatus === 401 || (usage?.source !== "cache" && usage?.status === 401);
+      if (!refused) return;
+      try {
+        const current = await maintainLocalCodexCredential(options, { observedGrant: local, fetchJsonWithTimeoutImpl });
+        updateLocalCodexRecord(record, current);
+      } catch {
+        // A failed confirmation leaves this login and the usage observation as they were.
+      }
+    }));
+    const targets = readLocalTargetFacts({ state, homeDir, env });
 
     const codexLabels = snapshot.credentials
       .filter((record) => record.provider === OPENAI_CODEX_PROVIDER)
@@ -673,7 +686,7 @@ export async function buildRedisStatusView({
     const accounts = [
       ...buildCodexAccounts({
         snapshot,
-        usageByLabel: usageByProvider?.[OPENAI_CODEX_PROVIDER] ?? {},
+        usageByLabel: codexUsageByLabel,
         lockedLabels: lockedCodexLabels,
         lockSource: codexLockSource,
         nowMs,

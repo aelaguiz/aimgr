@@ -8,7 +8,14 @@ import { buildCoordinationView } from "./snapshot.js";
 import { readCodexAccountMetadata } from "./codex-metadata.js";
 import { connectRedisStore, closeRedisStore, readAccountNotes, REDIS_CONNECTION_POLICY_ONE_SHOT } from "./redis-store.js";
 
-export async function localCodexRecords({ store, homeDir, env = {}, environment, maintain = false, fetchJsonWithTimeoutImpl, signal }) {
+export function updateLocalCodexRecord(record, local) {
+  record.localAccountKey = local.paths ? path.basename(local.paths.accountRoot) : null;
+  record.credential = local.credential ?? {};
+  record.policy.reauth = { mode: "manual-callback", required: !local.credential };
+  record.health = { status: local.status === "ready" ? "ready" : "candidate", reason: local.status === "ready" ? null : local.status };
+}
+
+export async function localCodexRecords({ store, homeDir, env = {}, environment, maintain = false, fetchJsonWithTimeoutImpl, signal, localGrants }) {
   const records = [];
   for (const item of await readCodexAccountMetadata(store)) {
     const options = { homeDir, env, environment, accountId: item.accountId, memberBinding: item.memberBinding };
@@ -23,12 +30,11 @@ export async function localCodexRecords({ store, homeDir, env = {}, environment,
         local = { status: "local_auth_unavailable", credential: null };
       }
     }
-    records.push({ provider: OPENAI_CODEX_PROVIDER, label: item.label, identity: { accountId: item.accountId, memberBinding: item.memberBinding, unbound: item.unbound },
-      localAccountKey: local.paths ? path.basename(local.paths.accountRoot) : null,
-      credential: local.credential ?? {}, policy: { ...item.policy,
-        reauth: { mode: "manual-callback", required: !local.credential } },
-      health: { status: local.status === "ready" ? "ready" : "candidate", reason: local.status === "ready" ? null : local.status },
-    });
+    const record = { provider: OPENAI_CODEX_PROVIDER, label: item.label,
+      identity: { accountId: item.accountId, memberBinding: item.memberBinding, unbound: item.unbound }, policy: { ...item.policy } };
+    updateLocalCodexRecord(record, local);
+    if (local.credential) localGrants?.set(record, { options, local });
+    records.push(record);
   }
   return records;
 }

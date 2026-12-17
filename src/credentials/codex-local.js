@@ -9,6 +9,15 @@ import { fetchJsonWithTimeout } from "../io/fetch.js";
 
 export const CODEX_LOCAL_AUTHORITY = "environment-local";
 const generation = raw => createHash("sha256").update(raw ?? "").digest("hex");
+const PERMANENT_REFRESH_ERRORS = new Set([
+  "invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated",
+]);
+
+function refreshErrorCode(body) {
+  if (typeof body?.error === "string") return body.error;
+  if (typeof body?.error?.code === "string") return body.error.code;
+  return body?.code;
+}
 
 export function assertCodexCredentialExportable(credential) {
   if (credential?.authority === CODEX_LOCAL_AUTHORITY || credential?.environmentId) {
@@ -48,13 +57,15 @@ export function readLocalCodexCredential(options) {
   // Existing homes stay in place for running sessions. Reuse one only when
   // the signed-in member matches, never just because the workspace matches.
   if (options.memberBinding && !fs.existsSync(paths.accountRoot)) {
-    const legacy = readLocalCodexCredential({ ...options, memberBinding: null });
-    if (legacy.credential && codexMemberBinding(legacy.credential) === options.memberBinding) {
-      legacy.credential.memberBinding = options.memberBinding;
-      legacy.credential.legacyMember = true;
-      return legacy;
-    }
+    const legacyPaths = codexAccountPaths({ ...options, memberBinding: null });
+    const legacy = readLocalCodexCredentialAtPaths(legacyPaths, options.memberBinding);
+    if (legacy.credential) legacy.credential.legacyMember = true;
+    if (legacy.credential || legacy.status === "reauth_required") return legacy;
   }
+  return readLocalCodexCredentialAtPaths(paths, options.memberBinding);
+}
+
+function readLocalCodexCredentialAtPaths(paths, memberBinding) {
   const expectedOwner = { schema: 1, accountId: paths.accountId, environmentId: paths.environmentId };
   const owner = parse(privateText(path.join(paths.accountRoot, "owner.json")));
   if (owner && Object.keys(expectedOwner).some(key => owner[key] !== expectedOwner[key])) throw new Error("Codex credentials belong to a different account or environment.");
@@ -69,7 +80,6 @@ export function readLocalCodexCredential(options) {
     if (grant.schema !== 1 || grant.accountId !== paths.accountId || grant.environmentId !== paths.environmentId || grant.source !== "manual-oauth" || typeof grant.id !== "string") {
       return { ...result, status: "login_required" };
     }
-    if (grant.failedGeneration === result.generation) return { ...result, status: "reauth_required" };
     const document = parse(raw);
     // Native resolves explicit modes and non-OAuth authorities before tokens.
     // Cached same-account agent_identity metadata is legitimate native state;
@@ -86,12 +96,13 @@ export function readLocalCodexCredential(options) {
         !isLikelyJwt(tokens?.id_token) || typeof tokens?.refresh_token !== "string" || !tokens.refresh_token || !Number.isFinite(expires) || expires <= 0) {
       return { ...result, status: "login_required" };
     }
-    if (options.memberBinding && codexMemberBinding({ access: tokens.access_token, idToken: tokens.id_token, accountId: paths.accountId }) !== options.memberBinding) {
+    if (memberBinding && codexMemberBinding({ access: tokens.access_token, idToken: tokens.id_token, accountId: paths.accountId }) !== memberBinding) {
       return { ...result, status: "login_required" };
     }
+    if (grant.failedGeneration === result.generation) return { ...result, status: "reauth_required" };
     return { ...result, status: expires * 1000 > Date.now() ? "ready" : "expired", credential: {
       access: tokens.access_token, refresh: tokens.refresh_token, idToken: tokens.id_token,
-      ...(options.memberBinding ? { memberBinding: options.memberBinding } : {}), accountId: paths.accountId, expiresAt: new Date(expires * 1000).toISOString(),
+      ...(memberBinding ? { memberBinding } : {}), accountId: paths.accountId, expiresAt: new Date(expires * 1000).toISOString(),
       authority: CODEX_LOCAL_AUTHORITY, environmentId: paths.environmentId,
     } };
   }
@@ -127,11 +138,19 @@ export function logoutLocalCodexCredential(options) {
   return commit(snapshot, { mode: "logout" });
 }
 
-export async function maintainLocalCodexCredential(options, { fetchJsonWithTimeoutImpl = fetchJsonWithTimeout, signal, now = Date.now, refreshBeforeMs = 5 * 60_000 } = {}) {
-  let current = readLocalCodexCredential(options);
-  if (!current.credential || Date.parse(current.credential.expiresAt) > now() + refreshBeforeMs) return current;
+export async function maintainLocalCodexCredential(options, {
+  fetchJsonWithTimeoutImpl = fetchJsonWithTimeout, signal, now = Date.now, refreshBeforeMs = 5 * 60_000, observedGrant,
+} = {}) {
+  const current = readLocalCodexCredential(options);
+  if (!current.credential) return current;
+  if (observedGrant) {
+    // A live usage 401 can confirm only the local grant used for that request.
+    if (current.generation !== observedGrant.generation || current.grantRaw !== observedGrant.grantRaw) return current;
+  } else if (Date.parse(current.credential.expiresAt) > now() + refreshBeforeMs) {
+    return current;
+  }
   // No local/native lock is held across HTTP. If native Codex rotates while we
-  // wait, its exact new generation wins and an old invalid_grant is ignored.
+  // wait, its exact new generation wins and an old rejection is ignored.
   const response = await fetchJsonWithTimeoutImpl("https://auth.openai.com/oauth/token", {
     method: "POST", redirect: "error", signal,
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -139,7 +158,10 @@ export async function maintainLocalCodexCredential(options, { fetchJsonWithTimeo
   }, 8_000);
   let body;
   try { body = await response.json(); } catch { throw new Error("Codex refresh returned malformed JSON."); }
-  if (body?.error === "invalid_grant") {
+  signal?.throwIfAborted();
+  const oauthRefusal = !response.ok && (response.status === 400 || response.status === 401);
+  const legacyInvalidGrant = !observedGrant && body?.error === "invalid_grant";
+  if (legacyInvalidGrant || (oauthRefusal && PERMANENT_REFRESH_ERRORS.has(refreshErrorCode(body)))) {
     commit(current, { mode: "invalidate" });
     return readLocalCodexCredential(options);
   }
@@ -152,7 +174,6 @@ export async function maintainLocalCodexCredential(options, { fetchJsonWithTimeo
       extractOpenAICodexAccountIdFromToken(credential.access) !== options.accountId || (idAccount && idAccount !== options.accountId) || !Number.isFinite(expires) || expires * 1000 <= now()) {
     throw new Error("Codex refresh returned incomplete or foreign credentials.");
   }
-  signal?.throwIfAborted();
   commit(current, { mode: "refresh", credential });
   return readLocalCodexCredential(options);
 }

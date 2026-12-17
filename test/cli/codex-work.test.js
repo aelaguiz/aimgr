@@ -13,7 +13,7 @@ import { claimWorkLaunch, releaseUnsubmittedWorkLaunch } from "../../src/coordin
 import { buildRedisKeys, createApiCredential } from "../../src/coordination/redis-store.js";
 import { requireSubscriptionAllowance, runCodexWork, workSubscription, workTaskArguments } from "../../src/cli/commands/codex-work.js";
 import { codexMemberDigest } from "../../src/credentials/jwt.js";
-import { logoutLocalCodexCredential, saveLocalCodexLogin } from "../../src/credentials/codex-local.js";
+import { logoutLocalCodexCredential, maintainLocalCodexCredential, readLocalCodexCredential, saveLocalCodexLogin } from "../../src/credentials/codex-local.js";
 import { codexAccountPaths } from "../../src/privacy/codex-account-state.js";
 import { prepareCodexNativeInvocation } from "../../src/privacy/codex-native-invocation.js";
 import { runCodexInteractive } from "../../src/targets/codex-runner.js";
@@ -820,10 +820,11 @@ test("native helpers retain their Work assignment and account only on the held C
 
 // A start that stops before Codex runs leaves <nonce>.start-stage.json naming
 // its stage and a fixed reason, with no account, task, host or credential.
-async function stagedStart(t, { duty = "maker", prepare, fetchWork, spawn, before, claimed, until } = {}) {
+async function stagedStart(t, { duty = "maker", prepare, setupAccount, fetchUsage, fetchWork, spawn, before, claimed, until } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-work-stage-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const store = claimFixture(root);
+  await setupAccount?.(root, store);
   const grantFile = path.join(root, "host-grant");
   fs.writeFileSync(grantFile, "fixture-host-grant-0".repeat(2), { mode: 0o600 });
   const nonce = randomUUID();
@@ -840,6 +841,8 @@ async function stagedStart(t, { duty = "maker", prepare, fetchWork, spawn, befor
         PD_LAUNCH_KIND: "pod_seat", ...reservation,
         POD_WORK_HOST_START_CHECK: JSON.stringify({ origin: "https://fixture.invalid", grant_file: grantFile, duty }) },
       connectRedisStoreImpl: async () => store,
+      readCodexEnvironmentImpl: readCodexTestEnvironment,
+      fetchJsonWithTimeoutImpl: fetchUsage,
       setExitCode: assert.fail,
       fetchWorkAuthorityImpl: fetchWork ?? (async () => ({ ok: true, status: 200,
         json: async () => ({ allowed: true, company: "fixture", host: "local" }) })),
@@ -863,12 +866,12 @@ async function stagedStart(t, { duty = "maker", prepare, fetchWork, spawn, befor
           return child;
         }),
       }),
-    }, { prepare: prepare ?? (async (_, label) => ({ label, accountId: "opaque-account" })) });
+    }, { prepare: prepare ?? (setupAccount ? undefined : async (_, label) => ({ label, accountId: "opaque-account" })) });
   } catch (caught) { error = caught; }
   const stageFile = path.join(root, nonce + ".start-stage.json");
   const text = fs.readFileSync(stageFile, "utf8");
   assert.equal(fs.statSync(stageFile).mode & 0o777, 0o600);
-  for (const secret of ["alpha", "W-19", "M-9", "fixture", "opaque-account", "grant", "Check the first", "gpt-6.3"]) {
+  for (const secret of ["alpha", "W-19", "M-9", "fixture", "opaque-account", "grant", "Check the first", "gpt-6.3", "PRIVATE_REFRESH_RESPONSE"]) {
     assert(!text.includes(secret), `stage record leaked ${secret}`);
   }
   const record = JSON.parse(text);
@@ -876,7 +879,10 @@ async function stagedStart(t, { duty = "maker", prepare, fetchWork, spawn, befor
   assert(!Number.isNaN(Date.parse(record.at)));
   const unsubmittedFile = path.join(root, nonce + ".unsubmitted.json");
   const unsubmitted = fs.existsSync(unsubmittedFile) ? JSON.parse(fs.readFileSync(unsubmittedFile)) : null;
-  if (unsubmitted) assert.deepEqual(unsubmitted, { nonce, owner_binding: binding });
+  if (unsubmitted) {
+    assert.equal(fs.statSync(unsubmittedFile).mode & 0o777, 0o600);
+    assert.deepEqual(unsubmitted, { nonce, owner_binding: binding });
+  }
   const { nonce: _, at: __, ...stage } = record;
   return { error, stage, unsubmitted, store };
 }
@@ -891,6 +897,58 @@ test("a start stopped while preparing its account records the account stage and 
   assert.deepEqual(unknown.stage, { stage: "account", reason: "account_failed" });
   const wrong = await stagedStart(t, { prepare: async () => ({ label: "alpha", accountId: "api-provider:openai" }) });
   assert.deepEqual(wrong.stage, { stage: "account", reason: "wrong_account" });
+});
+
+test("managed starts record confirmed local reauthorization without repeating usage or launching", async t => {
+  const accountId = "opaque-account";
+  const token = makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 3600, chatgpt_account_id: accountId });
+  const permanent = async () => ({ ok: false, status: 401,
+    json: async () => ({ error: { code: "refresh_token_invalidated", message: "PRIVATE_REFRESH_RESPONSE" } }) });
+  const cases = [
+    ...["maker", "lead", "checker"].map(duty => ({ name: `${duty} confirmed`, duty, usageStatus: 401,
+      refresh: permanent, expected: "reauth_required" })),
+    { name: "already confirmed", duty: "checker", usageStatus: null, expected: "reauth_required" },
+    { name: "usage 403", duty: "maker", usageStatus: 403, expected: "usage_unread" },
+    { name: "refresh timed out", duty: "lead", usageStatus: 401,
+      refresh: async () => { throw new DOMException("Fixture timeout", "TimeoutError"); }, expected: "usage_unread" },
+    { name: "refresh succeeded", duty: "checker", usageStatus: 401,
+      refresh: async () => ({ ok: true, json: async () => ({ access_token: token, refresh_token: "rotated" }) }), expected: "usage_unread" },
+  ];
+  for (const { name, duty, usageStatus, refresh, expected } of cases) await t.test(name, async t => {
+    let binding;
+    const requests = [];
+    const { error, stage, unsubmitted } = await stagedStart(t, {
+      duty,
+      async setupAccount(homeDir, store) {
+        await ensureCodexAccountMetadata(store, { label: "alpha", accountId });
+        binding = { homeDir, accountId, environment: readCodexTestEnvironment() };
+        const observedGrant = saveLocalCodexLogin(binding, { accountId, access: token, idToken: token, refresh: "fixture-refresh" });
+        if (usageStatus === null) {
+          await maintainLocalCodexCredential(binding, { observedGrant, fetchJsonWithTimeoutImpl: permanent });
+        }
+      },
+      async fetchUsage(url, init) {
+        requests.push(init.method);
+        if (url === "https://chatgpt.com/backend-api/wham/usage") {
+          assert.equal(init.headers["ChatGPT-Account-Id"], accountId);
+          assert.equal(init.headers.Authorization, `Bearer ${token}`);
+          assert.notEqual(usageStatus, null);
+          return { ok: false, status: usageStatus, json: async () => ({}) };
+        }
+        assert.equal(url, "https://auth.openai.com/oauth/token");
+        assert.equal(init.body.get("refresh_token"), "fixture-refresh");
+        return refresh();
+      },
+      fetchWork: assert.fail, spawn: assert.fail,
+    });
+    assert.equal(error.workStage.reason, expected);
+    assert.deepEqual(stage, { stage: "account", reason: expected });
+    assert.equal(unsubmitted !== null, duty === "maker" || expected === "reauth_required");
+    assert.deepEqual(requests, usageStatus === null ? [] : refresh ? ["GET", "POST"] : ["GET"]);
+    const current = readLocalCodexCredential(binding);
+    assert.equal(current.status, expected === "reauth_required" ? "reauth_required" : "ready");
+    if (name === "refresh succeeded") assert.equal(current.credential.refresh, "rotated");
+  });
 });
 
 test("a start whose reservation expires after its claim records the reservation stage", async t => {

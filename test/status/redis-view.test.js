@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { connectRedisStore, createApiCredential, importCredentialsSnapshot, writeApiBudgetSpend } from "../../src/coordination/redis-store.js";
 import { acquireRedisCredentialLease } from "../../src/coordination/redis-credential-lease.js";
+import { ensureCodexAccountMetadata } from "../../src/coordination/codex-metadata.js";
 import { writeAimgrConfig } from "../../src/config/aimgr-config.js";
 import { ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER, OPENAI_CODEX_PROVIDER } from "../../src/core/constants.js";
 import { resolveAimgrRedisCachePath } from "../../src/io/paths.js";
@@ -550,6 +551,76 @@ test("live and offline status report the same local reauthorization requirement"
     assert.equal(view.accounts[0].operator.status, "reauth");
     assert.equal(view.accounts[0].operator.eligible, false);
   }
+});
+
+test("status confirms fresh Codex 401s with and without cached usage and preserves other logins", async t => {
+  const homeDir = mkTempHome(), keyPrefix = "aimgr:status-test", client = new FakeRedisClient();
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  writeAimgrConfig({ homeDir, config: { redis: { url: "redis://fake:6379", keyPrefix } } });
+  await seedRedis(client, homeDir);
+  const connect = () => connectRedisStore({ client, keyPrefix });
+  const store = await connect();
+  const accountId = "synthetic-other", expiresAtMs = Date.now() + 24 * 3600_000;
+  const access = makeFakeJwt({ exp: Math.floor(expiresAtMs / 1000), chatgpt_account_id: accountId });
+  await ensureCodexAccountMetadata(store, { label: "other", accountId });
+  localCodexFixture(homeDir, accountId, { access, idToken: access, refresh: "REFRESH_OTHER", accountId });
+  const claude = { provider: ANTHROPIC_PROVIDER, label: "boss", credential: buildAnthropicClaudeCredential({ expiresAtMs }),
+    identity: { accountUuid: "acct_boss", organizationUuid: "org_boss", emailAddress: "boss@example.com" },
+    policy: { expect: { email: "boss@example.com" }, pool: { enabled: true } } };
+  await importCredentialsSnapshot(store, { credentials: [claude] });
+  await localClaudeFixture(homeDir, claude);
+  const runtime = await loadClaudeRuntime({ homeDir, connectRedisStoreImpl: connect, readClaudeEnvironmentImpl: readClaudeTestEnvironment });
+  await closeRedisRuntime(runtime);
+
+  let nowMs = Date.now(), refused = false;
+  const refreshes = [];
+  const deps = {
+    env: { AIM_CLUSTER_STATUS: "read" }, nowImpl: () => nowMs, connectRedisStoreImpl: connect,
+    readCodexEnvironmentImpl: readCodexTestEnvironment, readClaudeEnvironmentImpl: readClaudeTestEnvironment,
+    readClaudeProxyHealthImpl: async () => ({}),
+    fetchJsonWithTimeoutImpl: async (url, init) => {
+      if (url === "https://api.anthropic.com/api/oauth/usage") {
+        return { ok: true, json: async () => ({ seven_day: { utilization: 12, resets_at: new Date(expiresAtMs).toISOString() } }) };
+      }
+      if (url === "https://auth.openai.com/oauth/token") {
+        const grant = init.body.get("refresh_token");
+        refreshes.push(grant);
+        if (grant === "LOCAL_REFRESH_OTHER") throw new DOMException("Fixture timeout", "TimeoutError");
+        assert.equal(grant, "LOCAL_REFRESH_BOSS");
+        return { ok: false, status: 401, json: async () => ({ error: { code: "refresh_token_invalidated", message: "PRIVATE_REFRESH_RESPONSE" } }) };
+      }
+      assert.equal(url, "https://chatgpt.com/backend-api/wham/usage");
+      if (refused || init.headers["ChatGPT-Account-Id"] === accountId) {
+        return { ok: false, status: refused ? 401 : 403, json: async () => ({}) };
+      }
+      return { ok: true, json: async () => ({ plan_type: "pro", rate_limit: {
+        primary_window: { limit_window_seconds: 604_800, used_percent: 10 },
+      } }) };
+    },
+  };
+  const args = ["status", "--home", homeDir, "--json"];
+  const before = JSON.parse(await runCli(args, deps));
+  assert.equal(before.accounts.find(account => account.label === "other").usage.status, 403);
+  assert.deepEqual(refreshes, []);
+
+  nowMs += 6 * 60_000;
+  refused = true;
+  const output = await runCli([...args, "--all-accounts"], deps);
+  const { view: { accounts } } = JSON.parse(output);
+  const get = (label, provider) => accounts.find(account => account.label === label && account.provider === provider);
+  const boss = get("boss", OPENAI_CODEX_PROVIDER);
+  assert.equal(boss.credentials.status, "reauth_required");
+  assert.deepEqual(boss.operator, { status: "reauth", eligible: false });
+  assert.equal(boss.usage.source, "cache");
+  assert.equal(boss.usage.liveStatus, 401);
+  const other = get("other", OPENAI_CODEX_PROVIDER);
+  assert.equal(other.usage.status, 401);
+  assert.equal(other.credentials.status, "ok");
+  assert.deepEqual(other.operator, { status: "ready", eligible: true });
+  assert.deepEqual(get("boss", ANTHROPIC_PROVIDER).operator, { status: "ready", eligible: true });
+  assert.deepEqual(refreshes.sort(), ["LOCAL_REFRESH_BOSS", "LOCAL_REFRESH_OTHER"]);
+  const cache = fs.readFileSync(resolveAimgrRedisCachePath({ homeDir }), "utf8");
+  assert.doesNotMatch(output + cache, /LOCAL_REFRESH_|PRIVATE_REFRESH_RESPONSE|grantRaw|failedGeneration/);
 });
 
 test("offline status revalidates local login after logout and complete user-state copying", async t => {

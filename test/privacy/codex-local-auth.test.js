@@ -9,6 +9,7 @@ import { codexAccountPaths, prepareCodexAccountState } from "../../src/privacy/c
 import { readLocalCodexCredential, saveLocalCodexLogin, logoutLocalCodexCredential, maintainLocalCodexCredential } from "../../src/credentials/codex-local.js";
 import { buildCodexAuthDotJson } from "../../src/targets/codex-store.js";
 import { buildPortableCodexCredential } from "../../src/credentials/codex-portable.js";
+import { codexMemberBinding, codexMemberDigest } from "../../src/credentials/jwt.js";
 import { publishCredential } from "../../src/coordination/redis-store.js";
 
 function fixture(t, binding = "a") {
@@ -102,6 +103,76 @@ test("refresh and invalid_grant in A cannot replace or block B's independent gra
   assert.equal(readLocalCodexCredential(b).credential.refresh, "healthy-b");
 });
 
+test("a usage refusal can confirm structured permanent refresh errors for an unexpired local grant", async t => {
+  const cases = [
+    [401, { error: "refresh_token_expired" }],
+    [401, { error: { code: "refresh_token_reused" } }],
+    [401, { code: "refresh_token_invalidated" }],
+    [400, { error: { code: "invalid_grant" } }],
+  ];
+  for (const [status, body] of cases) {
+    const options = fixture(t);
+    const observedGrant = saveLocalCodexLogin(options, credential());
+    let calls = 0;
+    const fetchJsonWithTimeoutImpl = async (_url, init, timeout) => {
+      calls++;
+      assert.equal(init.body.get("refresh_token"), "synthetic-local");
+      assert.equal(timeout, 8000);
+      return { ok: false, status, json: async () => body };
+    };
+    assert.equal((await maintainLocalCodexCredential(options, { fetchJsonWithTimeoutImpl })).status, "ready");
+    assert.equal(calls, 0);
+    assert.equal((await maintainLocalCodexCredential(options, { observedGrant, fetchJsonWithTimeoutImpl })).status, "reauth_required");
+    assert.equal((await maintainLocalCodexCredential(options, { observedGrant, fetchJsonWithTimeoutImpl })).status, "reauth_required");
+    assert.equal(calls, 1);
+  }
+});
+
+test("temporary or unstructured refresh failures preserve the exact local grant", async t => {
+  const options = fixture(t), observedGrant = saveLocalCodexLogin(options, credential());
+  const denied = json => async () => ({ ok: false, status: 401, json });
+  for (const fetchJsonWithTimeoutImpl of [
+    async () => { throw new DOMException("Fixture timeout", "TimeoutError"); },
+    denied(async () => { throw new SyntaxError("Fixture malformed JSON"); }),
+    denied(async () => ({ error: { message: "refresh_token_invalidated" } })),
+    denied(async () => ({ error: { code: "server_error" }, code: "refresh_token_invalidated" })),
+    async () => ({ ok: false, status: 503, json: async () => ({ error: { code: "refresh_token_invalidated" } }) }),
+    async () => ({ ok: false, status: 503, json: async () => ({ error: "invalid_grant" }) }),
+  ]) {
+    await assert.rejects(maintainLocalCodexCredential(options, { observedGrant, fetchJsonWithTimeoutImpl }));
+    const current = readLocalCodexCredential(options);
+    assert.equal(current.status, "ready");
+    assert.equal(current.grantRaw, observedGrant.grantRaw);
+    assert.equal(current.generation, observedGrant.generation);
+  }
+});
+
+test("a stale usage refusal skips refresh if either the local auth or grant changed", async t => {
+  const options = fixture(t), observedGrant = saveLocalCodexLogin(options, credential());
+  const fetchJsonWithTimeoutImpl = () => assert.fail("must not refresh a grant changed since the usage probe");
+  nativeWrite(options, credential("native-winner"));
+  const current = await maintainLocalCodexCredential(options, { observedGrant, fetchJsonWithTimeoutImpl });
+  assert.equal(current.grantRaw, observedGrant.grantRaw);
+  assert.equal(current.credential.refresh, "native-winner");
+
+  const file = path.join(current.paths.accountRoot, "grant.json");
+  fs.writeFileSync(file, JSON.stringify(JSON.parse(current.grantRaw), null, 2));
+  const sameAuth = await maintainLocalCodexCredential(options, { observedGrant: current, fetchJsonWithTimeoutImpl });
+  assert.equal(sameAuth.generation, current.generation);
+  assert.notEqual(sameAuth.grantRaw, current.grantRaw);
+  assert.equal(sameAuth.status, "ready");
+});
+
+test("a new manual login wins while usage refusal confirmation is pending", async t => {
+  const options = fixture(t), observedGrant = saveLocalCodexLogin(options, credential());
+  const result = await maintainLocalCodexCredential(options, { observedGrant, fetchJsonWithTimeoutImpl: async () => {
+    saveLocalCodexLogin(options, credential("manual-winner"));
+    return { ok: false, status: 401, json: async () => ({ error: { code: "refresh_token_invalidated" } }) };
+  } });
+  assert.equal(result.status, "ready");
+  assert.equal(result.credential.refresh, "manual-winner");
+});
+
 for (const outcome of ["success", "invalid_grant"]) test(`a native rotation while HTTP is pending wins over stale AIM ${outcome}`, async t => {
   const options = fixture(t);
   saveLocalCodexLogin(options, credential("old", options.accountId, Date.now() + 60_000));
@@ -126,12 +197,16 @@ test("primary auth writes honor a native flock holder and keep the sidecar inode
   assert.equal(fs.statSync(lock).ino, inode);
 });
 
-test("a successful concurrent refresh supersedes an earlier invalid_grant for the same generation", async t => {
+test("a successful concurrent confirmation supersedes refresh_token_reused for the same generation", async t => {
   const options = fixture(t);
-  saveLocalCodexLogin(options, credential("old", options.accountId, Date.now() + 60_000));
+  const observedGrant = saveLocalCodexLogin(options, credential("old"));
   let complete;
-  const pending = maintainLocalCodexCredential(options, { fetchJsonWithTimeoutImpl: () => new Promise(resolve => { complete = resolve; }) });
-  const failed = await maintainLocalCodexCredential(options, { fetchJsonWithTimeoutImpl: async () => reply({ error: "invalid_grant" }) });
+  const pending = maintainLocalCodexCredential(options, {
+    observedGrant, fetchJsonWithTimeoutImpl: () => new Promise(resolve => { complete = resolve; }),
+  });
+  const failed = await maintainLocalCodexCredential(options, { observedGrant,
+    fetchJsonWithTimeoutImpl: async () => ({ ok: false, status: 401, json: async () => ({ error: { code: "refresh_token_reused" } }) }),
+  });
   assert.equal(failed.status, "reauth_required");
   complete(refreshed(credential("successful-new-generation")));
   const winner = await pending;
@@ -172,8 +247,6 @@ test("alternative native auth modes cannot override an admitted local ChatGPT gr
   assert.equal(readLocalCodexCredential(options).status, "ready");
 });
 
-import { codexMemberBinding } from "../../src/credentials/jwt.js";
-
 test("Business members keep independent logins, including an existing workspace home", async t => {
   const options = fixture(t);
   function seat(user) {
@@ -196,4 +269,29 @@ test("Business members keep independent logins, including an existing workspace 
   logoutLocalCodexCredential(one);
   assert.equal(readLocalCodexCredential(one).credential, null);
   assert.equal(readLocalCodexCredential(two).credential.refresh, "two");
+});
+
+test("only the matching member sees reauthorization for a legacy workspace grant", async t => {
+  const options = fixture(t);
+  const claims = { exp: Math.floor(Date.now() / 1000) + 3600,
+    "https://api.openai.com/auth": { chatgpt_user_id: "member", chatgpt_account_id: options.accountId } };
+  const access = `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+  const grant = { ...credential("legacy"), access, idToken: access };
+  saveLocalCodexLogin(options, grant);
+  const matching = { ...options, memberBinding: codexMemberBinding(grant) };
+  const different = { ...options, memberBinding: codexMemberDigest(options.accountId, "different") };
+  const observedGrant = readLocalCodexCredential(matching);
+  assert.equal(observedGrant.credential.legacyMember, true);
+  await maintainLocalCodexCredential(matching, { observedGrant,
+    fetchJsonWithTimeoutImpl: async () => ({ ok: false, status: 401, json: async () => ({ code: "refresh_token_invalidated" }) }),
+  });
+  const revoked = readLocalCodexCredential(matching);
+  assert.equal(revoked.paths.accountRoot, observedGrant.paths.accountRoot);
+  assert.equal(revoked.status, "reauth_required");
+  assert.equal(revoked.credential, null);
+  assert.equal(readLocalCodexCredential(different).status, "login_required");
+  const signedIn = saveLocalCodexLogin(matching, { ...grant, refresh: "new-member-login" });
+  assert.notEqual(signedIn.paths.accountRoot, revoked.paths.accountRoot);
+  assert.equal(signedIn.status, "ready");
+  assert.equal(readLocalCodexCredential(options).status, "reauth_required");
 });
