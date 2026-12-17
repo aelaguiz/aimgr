@@ -81,7 +81,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
   nativeInputs = prepareCodexNativeInputs,
   worktreeOperation,
 } = {}) {
-  let supervisor, skillsSupervisor, scratch, environmentFd, worktree, modelOnlyCodexHome;
+  let supervisor, skillsSupervisor, scratch, environmentFd, worktree, modelOnlyCodexHome, releaseDeliverySkill;
   try {
     if (!prepared?.accountId || prepared.environmentId !== environment.binding) throw new Error("Codex needs the selected account's authorization from this environment.");
     const budget = prepared.budgetCreatedAt !== undefined;
@@ -166,6 +166,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
         const hook = codexPromptHookArgs(promptHook, launchArgs, { settingsHome: budget ? account.codexHome : account.sharedHome,
           codexHome: effectiveAccount.codexHome, cwd: effectiveCwd, version: artifact.version, managed: managed.documents ?? [] });
         nativeArgs = hook.args;
+        releaseDeliverySkill = hook.releaseSkill;
         if (hook.skipped) onNotice(`Pod Base prompt hook not installed (${hook.skipped}); every hook stays off for this launch.`);
         else effectiveEnv[CODEX_PROMPT_HOOK_MARKER] = "codex";
       }
@@ -231,6 +232,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       closeEnvironment() { if (environmentFd !== undefined) { fs.closeSync(environmentFd); environmentFd = undefined; } },
       async close() {
         if (closed) return; closed = true;
+        releaseDeliverySkill?.();
         if (environmentFd !== undefined) { fs.closeSync(environmentFd); environmentFd = undefined; }
         if (worktree && startedAt && endedAt) await finishCodexWorktree({ worktree, nativeInputs, artifact,
           prepared: effectiveAccount, parsedArgs, env: environmentValues, managed, databases: worktreeDatabases,
@@ -248,6 +250,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       },
     };
   } catch (error) {
+    releaseDeliverySkill?.();
     if (environmentFd !== undefined) fs.closeSync(environmentFd);
     skillsSupervisor?.close();
     if (supervisor) await supervisor.close().catch(() => {});

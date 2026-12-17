@@ -146,3 +146,43 @@ test("installs the hook only when Codex would list no other hook, and otherwise 
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test("a Pod Base seat keeps the installed skill while its legacy hook is off", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-prompt-skill-"));
+  try {
+    const home = path.join(root, "codex");
+    const cwd = path.join(root, "seat");
+    const skills = path.join(cwd, ".agents", "skills");
+    const plugin = path.join(home, "plugins", "cache", "i-have-adhd", "i-have-adhd", "0.5.0");
+    const installed = path.join(plugin, "skills", "i-have-adhd");
+    for (const directory of [skills, installed, path.join(plugin, "hooks"), path.join(plugin, ".codex-plugin")]) {
+      fs.mkdirSync(directory, { recursive: true });
+    }
+    fs.writeFileSync(path.join(cwd, ".pod-skills.json"), "{}");
+    fs.writeFileSync(path.join(installed, "SKILL.md"), "--Original skill--");
+    fs.writeFileSync(path.join(plugin, ".codex-plugin", "plugin.json"),
+      '{"name":"i-have-adhd","skills":"./skills/"}');
+    fs.writeFileSync(path.join(plugin, "hooks", "hooks.json"), "{}");
+    const options = { settingsHome: home, cwd };
+    const args = ["--disable", "hooks", "-c", "plugins.i-have-adhd@i-have-adhd.enabled=true", "--", "Original prompt"];
+    const delivery = codexPromptHookArgs("/bin/true", args, options);
+    assert.equal(delivery.skipped, null);
+    assert.deepEqual(delivery.args.slice(-4), ["-c", "plugins.i-have-adhd@i-have-adhd.enabled=false", "--", "Original prompt"]);
+    const aliases = fs.readdirSync(skills);
+    assert.equal(aliases.length, 1);
+    assert.equal(fs.realpathSync(path.join(skills, aliases[0], "SKILL.md")), fs.realpathSync(path.join(installed, "SKILL.md")));
+    const second = codexPromptHookArgs("/bin/true", args, options);
+    delivery.releaseSkill();
+    assert.equal(fs.readdirSync(skills).length, 1, "another invocation owns its own alias");
+    second.releaseSkill();
+    assert.deepEqual(fs.readdirSync(skills), []);
+    const work = codexPromptHookArgs("/bin/true", ["--disable", "hooks", "-c", "plugins.i-have-adhd@i-have-adhd.enabled=false"], options);
+    assert.equal(work.skipped, null);
+    assert.equal(work.releaseSkill, undefined);
+    fs.writeFileSync(path.join(plugin, ".mcp.json"), "{}");
+    const pluginWithMcp = codexPromptHookArgs("/bin/true", args, options);
+    assert.match(pluginWithMcp.skipped, /plugin i-have-adhd@i-have-adhd/);
+    assert.deepEqual(pluginWithMcp.args, args);
+    assert.deepEqual(fs.readdirSync(skills), []);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

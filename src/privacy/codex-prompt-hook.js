@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { codexArguments } from "./codex-arguments.js";
 import { parseCodexSettings } from "../io/codex-settings-toml.js";
 
@@ -10,10 +10,10 @@ import { parseCodexSettings } from "../io/codex-settings-toml.js";
 // plugin hook only when user or session-flag hook state trusts its hash, so
 // every key the user's settings carry is switched off for this launch. Codex's
 // startup screen still asks to review any new or changed hook, even a switched
-// off one, and AIM neither accepts trust for a hook nor switches off a plugin
-// the seat uses. So the hook goes in only when no other hook would be listed:
-// no hook-carrying plugin is on (managed Work already switches off
-// i-have-adhd), and the machine, user and project define no hooks.
+// off one. On a Pod Base-owned seat, Codex can discover the installed
+// i-have-adhd skill by reference while its legacy plugin hook stays off.
+// Other active plugins and all user, project and machine hooks keep the
+// existing launch untouched.
 //
 // A launcher mistake throws. Anything about the machine, account or project
 // (an unverified Codex version, another hook, an unreadable file) leaves the
@@ -24,6 +24,7 @@ export const CODEX_PROMPT_HOOK_MARKER = "POD_RUNTIME_DELIVERY";
 // Codex 0.177.1 discovery keys a hook passed with -c by this synthetic source.
 export const CODEX_PROMPT_HOOK_KEY = "/<session-flags>/config.toml:user_prompt_submit:0:0";
 const TIMEOUT_SECONDS = 25;
+const ADHD_PLUGIN = "i-have-adhd@i-have-adhd";
 // The key and trust hash above were checked against these native versions.
 export const CODEX_PROMPT_HOOK_VERSIONS = new Set(["0.177.1"]);
 
@@ -94,6 +95,48 @@ function pluginsWithHooks(codexHome) {
   return [...ids].sort();
 }
 
+// Pod Base already provisions this directory separately for each seat.
+function referenceInstalledSkill(codexHome, cwd) {
+  try {
+    if (!fs.lstatSync(path.join(cwd, ".pod-skills.json")).isFile()) return;
+    const parent = path.join(cwd, ".agents");
+    const skills = path.join(parent, "skills");
+    if (!fs.lstatSync(parent).isDirectory() || !fs.lstatSync(skills).isDirectory()) return;
+    const cache = path.join(codexHome, "plugins", "cache", "i-have-adhd", "i-have-adhd");
+    const versions = fs.readdirSync(cache, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/.test(entry.name));
+    // Match the native preference for a local install. Avoid projecting
+    // a different release if multiple remote versions remain on disk.
+    const version = versions.find(entry => entry.name === "local") ?? (versions.length === 1 ? versions[0] : undefined);
+    if (!version) return;
+    const plugin = path.join(cache, version.name);
+    const manifest = JSON.parse(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"));
+    if (manifest.name !== "i-have-adhd" || manifest.skills !== "./skills/"
+      || ["apps", "mcpServers", "onboardingSkill", "commands", "agents", "lspServers"].some(key => manifest[key])
+      || [".mcp.json", ".app.json", ".apps.json"].some(file => fs.existsSync(path.join(plugin, file)))) return;
+    const pluginSkills = path.join(plugin, "skills");
+    if (directories(pluginSkills).join() !== "i-have-adhd") return;
+    const installed = fs.realpathSync(path.join(pluginSkills, "i-have-adhd"));
+    if (!fs.statSync(path.join(installed, "SKILL.md")).isFile()) return;
+    const link = path.join(skills, "pod-base-i-have-adhd-" + randomUUID());
+    fs.symlinkSync(installed, link, "dir");
+    return () => {
+      // Only remove the alias created by this invocation. Never clean up a
+      // path that the workspace owner has since replaced.
+      try {
+        if (fs.readlinkSync(link) === installed) fs.unlinkSync(link);
+      } catch (error) {
+        if (!["ENOENT", "EINVAL"].includes(error.code)) {
+          process.emitWarning(`Could not remove Pod Base's Codex skill reference: ${error.message}`);
+        }
+      }
+    };
+  } catch (error) {
+    if (error instanceof SyntaxError || error.code) return;
+    throw error;
+  }
+}
+
 // Project layers come from .codex folders between the working folder and its
 // Git root, or the working folder alone outside Git (config find_project_root).
 function projectDefinesHooks(cwd, codexHome) {
@@ -111,7 +154,7 @@ function projectDefinesHooks(cwd, codexHome) {
   }) ?? null;
 }
 
-/** `{ args, skipped }`: native arguments that run only the named prompt hook,
+/** `{ args, skipped, releaseSkill }`: native arguments that run only the named prompt hook,
  * or the launch's own arguments and the reason the hook was left out.
  * `settingsHome` holds the account's user config.toml and selected profile
  * file; `codexHome` is the CODEX_HOME the launch uses; `version` is the
@@ -139,7 +182,7 @@ export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHo
     if (!CODEX_PROMPT_HOOK_VERSIONS.has(version)) throw new Skip(`Codex ${version} is not a version this hook was verified on`);
     const policy = managed.find(document => document.value && ["hooks", "plugins"].some(key => Object.hasOwn(document.value, key)));
     if (policy) throw new Skip(`${policy.source} configures hooks or plugins`);
-    return { args: hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir }), skipped: null };
+    return hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir });
   } catch (error) {
     if (error instanceof Skip) return { args: launchArgs, skipped: error.message };
     throw error;
@@ -175,12 +218,22 @@ function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir
     if (!match) throw new Skip(`the launch sets ${value.split("=")[0].trim()} in a form AIM does not read`);
     enabled.set(match[1], match[2] === "true");
   }
-  const on = pluginsWithHooks(codexHome).filter(id => enabled.get(id) !== false);
-  if (on.length) throw new Skip(`plugin ${on.join(", ")} is on and carries hooks Codex would ask to review`);
-  return [
+  const on = pluginsWithHooks(codexHome).filter(id => (enabled.get(id) ?? enabled.get("_default")) !== false);
+  const releaseSkill = on.length === 1 && on[0] === ADHD_PLUGIN
+    ? referenceInstalledSkill(codexHome, remaining.cwd) : undefined;
+  if (on.length && !releaseSkill) throw new Skip(`plugin ${on.join(", ")} is on and carries hooks Codex would ask to review`);
+  return { skipped: null, releaseSkill, args: [
     "--enable", "hooks",
     "-c", `hooks.UserPromptSubmit=[{hooks=[{type="command",command=${JSON.stringify(command)},timeout=${TIMEOUT_SECONDS},additionalContextLimit=0}]}]`,
     "-c", `hooks.state={${state.join(",")}}`,
-    ...rest,
-  ];
+    ...withSkillOverride(rest, remaining, releaseSkill),
+  ] };
+}
+
+function withSkillOverride(args, parsed, releaseSkill) {
+  if (!releaseSkill) return args;
+  const override = ["-c", `plugins.${ADHD_PLUGIN}.enabled=false`];
+  const prior = parsed.optionSpans.filter(span => span.kind === "config").at(-1);
+  const index = prior?.end ?? 0;
+  return [...args.slice(0, index), ...override, ...args.slice(index)];
 }
