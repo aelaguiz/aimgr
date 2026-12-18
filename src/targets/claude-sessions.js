@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileLines } from "../io/file-lines.js";
 import {
   rekeyClaudeTranscriptFile,
@@ -12,6 +12,7 @@ import {
   readUsageOriginSource,
   recordNativeClaudeUsageOrigin,
   usageOriginPath,
+  verifiedClaudeStagedReceipt,
 } from "./claude-usage-origin.js";
 import { normalizeLabel } from "../core/normalize.js";
 import { formatDurationRough } from "../core/time.js";
@@ -348,11 +349,14 @@ function copyRekeyedClaudeCompanion(sourceDir, targetDir, mapping, receipts) {
     } else if (stat.isFile()) {
       const extension = path.extname(entry.name).toLowerCase();
       if (COMPANION_TEXT_EXTENSIONS.has(extension)) {
-        const writeCopy = (outputPath) => {
+        const writeCopy = (outputPath, sourcePrefix) => {
           const fd = fs.openSync(outputPath, "wx", stat.mode & 0o777);
           let position = 0;
           let sourceOffset = 0;
           let copiedOffset = 0;
+          let copiedPrefixOffset;
+          const outputDigest = extension === ".jsonl" && createHash("sha256");
+          const prefixDigest = sourcePrefix && createHash("sha256");
           try {
             for (const source of readFileLines(sourcePath, { end: stat.size })) {
               position += source.length;
@@ -367,12 +371,19 @@ function copyRekeyedClaudeCompanion(sourceDir, targetDir, mapping, receipts) {
               if (newline) {
                 sourceOffset = position;
                 copiedOffset += row.length;
+                if (outputDigest) outputDigest.update(row);
+                if (prefixDigest && sourceOffset <= sourcePrefix.offset) {
+                  prefixDigest.update(source).update("\n");
+                  if (sourceOffset === sourcePrefix.offset && prefixDigest.digest("hex") === sourcePrefix.sha256) {
+                    copiedPrefixOffset = copiedOffset;
+                  }
+                }
               }
             }
           } finally {
             fs.closeSync(fd);
           }
-          return { sourceOffset, copiedOffset };
+          return { sourceOffset, copiedOffset, copiedPrefixOffset, copiedSha256: outputDigest ? outputDigest.digest("hex") : undefined };
         };
         if (extension === ".jsonl") receipts({ sourcePath, targetPath, writeCopy });
         else writeCopy(targetPath);
@@ -458,35 +469,40 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
   );
   const projectsMarkerPath = path.join(targetProjectsRoot, path.basename(targetMarkerPath));
   const receiptHome = homeDir ?? path.resolve(resolvedTargetConfigDir, "../../../..");
-  const stagedOrigins = new Map();
-  let stagedTranscriptPrefix;
+  const stagedCopies = new Map();
   const publishStagedCopy = ({ sourcePath: originalPath, targetPath, writeCopy }) => {
     const source = readUsageOriginSource(receiptHome, originalPath);
     return publishClaudeUsageCopy({
       targetPath,
       writeCopy,
-      resolveOrigin: ({ sourceOffset, copiedOffset }) => {
+      resolveOrigin: ({ sourceOffset, copiedOffset, copiedSha256 }) => {
         const origin = source ? { ...source, source_offset: sourceOffset, copied_offset: copiedOffset } : null;
-        stagedOrigins.set(targetPath, origin);
+        stagedCopies.set(targetPath, { origin, stagedPrefix: { offset: copiedOffset, sha256: copiedSha256 } });
         return origin;
       },
     });
   };
-  const publishMaterializedCopy = ({ sourcePath: stagedPath, targetPath, writeCopy }) => (
-    publishClaudeUsageCopy({
+  const publishMaterializedCopy = ({ sourcePath: stagedPath, targetPath, writeCopy }) => {
+    const stagedCopy = stagedCopies.get(stagedPath);
+    const proof = { stagedPath, ...stagedCopy };
+    const before = verifiedClaudeStagedReceipt(proof);
+    return publishClaudeUsageCopy({
       targetPath,
-      writeCopy,
-      resolveOrigin: ({ sourceOffset, copiedOffset, copiedPrefixOffset }) => {
+      writeCopy: (outputPath) => {
+        const copy = writeCopy(outputPath, before ? stagedCopy.stagedPrefix : null);
+        const after = before && verifiedClaudeStagedReceipt(proof);
+        if (!after || before.dev !== after.dev || before.ino !== after.ino || before.birthtimeNs !== after.birthtimeNs) {
+          return { ...copy, copiedPrefixOffset: undefined };
+        }
+        return copy;
+      },
+      resolveOrigin: ({ copiedPrefixOffset }) => {
         // The staged transcript is removed on exit. Point to the exact
         // persistent source that was read to create it.
-        const origin = stagedOrigins.get(stagedPath);
-        if (stagedPath === targetTranscriptPath) {
-          return origin && copiedPrefixOffset ? { ...origin, copied_offset: copiedPrefixOffset } : null;
-        }
-        return origin?.copied_offset === sourceOffset ? { ...origin, copied_offset: copiedOffset } : null;
+        return copiedPrefixOffset ? { ...stagedCopy.origin, copied_offset: copiedPrefixOffset } : null;
       },
-    })
-  );
+    });
+  };
   if (
     fs.existsSync(targetTranscriptPath)
     || fs.existsSync(targetCompanionPath)
@@ -572,7 +588,6 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
       }),
     });
     transcriptCreated = true;
-    stagedTranscriptPrefix = { offset: rekeyed.copiedOffset, sha256: rekeyed.copiedSha256 };
     sourceSessionId = rekeyed.sourceSessionId;
     const sourceCompanionPath = path.join(path.dirname(sourcePath), sourceSessionId);
 
@@ -610,7 +625,8 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
     if (forkedTranscriptPath === targetTranscriptPath) return;
     const recorded = recordNativeClaudeUsageOrigin({
       stagedPath: targetTranscriptPath, targetPath: forkedTranscriptPath, stagedSessionId, startedAtMs,
-      origin: stagedOrigins.get(targetTranscriptPath), knownTarget, finished, stagedUsageCache,
+      ...stagedCopies.get(targetTranscriptPath),
+      knownTarget, finished, stagedUsageCache,
     });
     if (recorded) {
       observedNativeCopies.add(forkedTranscriptPath);
@@ -618,11 +634,11 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
     }
     if (!finished || (!observedNativeCopies.has(forkedTranscriptPath) && !knownTarget)) return;
     const forkedCompanionPath = forkedTranscriptPath.slice(0, -".jsonl".length);
-    for (const [stagedPath, origin] of stagedOrigins) {
+    for (const [stagedPath, stagedCopy] of stagedCopies) {
       if (stagedPath === targetTranscriptPath) continue;
       const targetPath = path.join(forkedCompanionPath, path.relative(targetCompanionPath, stagedPath));
       recordNativeClaudeUsageOrigin({
-        stagedPath, targetPath, stagedSessionId, startedAtMs, origin, knownTarget: true, finished, stagedUsageCache,
+        stagedPath, targetPath, stagedSessionId, startedAtMs, ...stagedCopy, knownTarget: true, finished, stagedUsageCache,
       });
     }
   };
@@ -672,14 +688,14 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
     }
     const rekeyedFork = publishMaterializedCopy({
       sourcePath: targetTranscriptPath, targetPath: forkedTranscriptPath,
-      writeCopy: (outputPath) => rekeyClaudeTranscriptFile({
+      writeCopy: (outputPath, sourcePrefix) => rekeyClaudeTranscriptFile({
         sourcePath: targetTranscriptPath, targetPath: outputPath,
-        expectedSessionId: stagedSessionId, stagedSessionId: forkedSessionId, sourcePrefix: stagedTranscriptPrefix,
+        expectedSessionId: stagedSessionId, stagedSessionId: forkedSessionId, sourcePrefix,
       }),
     });
     // Publication completed with a translated copy boundary. The reader
     // checks this same physical generation against the usage origin receipt.
-    if (onMaterialized && rekeyedFork.copiedPrefixOffset && stagedOrigins.get(targetTranscriptPath)) {
+    if (onMaterialized && rekeyedFork.copiedPrefixOffset) {
       try {
         const stat = fs.lstatSync(forkedTranscriptPath, { bigint: true });
         if (stat.isFile()) onMaterialized({ sessionId: forkedSessionId, fileId: `${stat.dev}:${stat.ino}` });

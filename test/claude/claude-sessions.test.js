@@ -987,6 +987,195 @@ test("native fork receipt covers reordered and repeated zeroed copies only withi
   assert.equal(fs.existsSync(missingStageLink), false);
 });
 
+test("native fork of an earlier native fork proves preserved request-session pointers against its chosen donor", (t) => {
+  const home = mkTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const [sourceId, donorId, targetId] = THREAD_IDS;
+  const usage = { input_tokens: 12, output_tokens: 4, cache_creation_input_tokens: 17, cache_read_input_tokens: 33 };
+  const sourcePath = writeManagedSession({
+    home, account: "source", threadId: sourceId, cwd: path.join(home, "workspace"),
+    events: [{
+      type: "assistant", sessionId: sourceId, uuid: THREAD_IDS[3],
+      timestamp: new Date(NOW_MS).toISOString(), requestId: "req_original_fixture",
+      message: { id: "msg_original_fixture", model: "claude-fable-1", usage },
+    }],
+  });
+  const stage = (transcriptPath, threadId, account) => stageManagedClaudeSessionFork({
+    session: { transcriptPath, threadId },
+    targetConfigDir: path.join(home, ".aimgr", "claude-homes", account, ".claude"), homeDir: home,
+  });
+  const readRows = (filePath) => fs.readFileSync(filePath, "utf8").trimEnd().split("\n").map(JSON.parse);
+  const jsonl = (rows, sessionId) => rows.map((row) => JSON.stringify({ ...row, sessionId }) + "\n").join("");
+  const receiptFor = (filePath) => JSON.parse(fs.readFileSync(filePath + ".usage-origin.json", "utf8"));
+  const firstStage = stage(sourcePath, sourceId, "donor");
+  const [, original] = readRows(firstStage.targetTranscriptPath);
+  const inherited = { ...original, requestSessionId: firstStage.stagedSessionId };
+  const fresh = {
+    ...original, uuid: THREAD_IDS[4], requestId: "req_donor_fixture",
+    timestamp: new Date(fs.statSync(firstStage.targetMarkerPath).mtimeMs + 1000).toISOString(),
+    message: { ...original.message, id: "msg_donor_fixture" },
+  };
+  const donorPath = path.join(path.dirname(firstStage.targetTranscriptPath), `${donorId}.jsonl`);
+  fs.writeFileSync(donorPath, jsonl([inherited, fresh], donorId));
+  firstStage.materializeIfMissing();
+  firstStage.cleanup();
+  const donorReceipt = receiptFor(donorPath);
+  assert.equal(donorReceipt.copied_offset, Buffer.byteLength(jsonl([inherited], donorId)));
+
+  const secondStage = stage(donorPath, donorId, "target");
+  const [stagedInherited, stagedFresh] = readRows(secondStage.targetTranscriptPath);
+  assert.notEqual(stagedInherited.requestSessionId, firstStage.stagedSessionId);
+  assert.notEqual(stagedInherited.requestSessionId, secondStage.stagedSessionId);
+  const zeroed = {
+    ...stagedInherited, message: { ...stagedInherited.message, usage: Object.fromEntries(Object.keys(usage).map(key => [key, 0])) },
+  };
+  const copiedFresh = { ...stagedFresh, requestSessionId: secondStage.stagedSessionId };
+  const compaction = { type: "system", subtype: "compact_boundary", uuid: THREAD_IDS[5] };
+  const newReply = {
+    ...fresh, uuid: THREAD_IDS[6], requestId: "req_target_fixture",
+    timestamp: new Date(fs.statSync(secondStage.targetMarkerPath).mtimeMs + 2000).toISOString(),
+    message: { ...fresh.message, id: "msg_target_fixture" },
+  };
+  const writeTarget = (id, rows) => {
+    const targetPath = path.join(path.dirname(secondStage.targetTranscriptPath), `${id}.jsonl`);
+    fs.writeFileSync(targetPath, jsonl(rows, id));
+    return targetPath;
+  };
+  const copied = [compaction, zeroed, copiedFresh];
+  const destination = writeTarget(targetId, [...copied, newReply]);
+  const wrongPointer = writeTarget(THREAD_IDS[7], [{ ...zeroed, requestSessionId: THREAD_IDS[8] }, newReply]);
+  const wrongTimestamp = writeTarget(THREAD_IDS[9], [{ ...zeroed, timestamp: newReply.timestamp }, newReply]);
+  const rawDonor = writeTarget(THREAD_IDS[10], [inherited, newReply]);
+  const wrongOriginUuid = writeTarget(THREAD_IDS[12], [{
+    ...zeroed, forkedFrom: { sessionId: zeroed.requestSessionId, messageUuid: THREAD_IDS[8] },
+  }, newReply]);
+  // An assistant written to the stage after the copy was published is never
+  // evidence that usage was inherited from the persistent donor.
+  const lateStagedRow = { ...newReply, sessionId: secondStage.stagedSessionId };
+  fs.appendFileSync(secondStage.targetTranscriptPath, JSON.stringify(lateStagedRow) + "\n");
+  const outsidePrefix = writeTarget(THREAD_IDS[11], [zeroed, { ...lateStagedRow, requestSessionId: secondStage.stagedSessionId }]);
+
+  secondStage.materializeIfMissing();
+  const receipt = receiptFor(destination);
+  assert.equal(receipt.source_path, path.relative(home, donorPath));
+  assert.equal(receipt.source_identity, donorReceipt.target_identity);
+  assert.equal(receipt.source_offset, fs.statSync(donorPath).size);
+  assert.equal(receipt.copied_offset, Buffer.byteLength(jsonl(copied, targetId)));
+  assert.deepEqual(readRows(destination).at(-1), { ...newReply, sessionId: targetId });
+  for (const unproven of [wrongPointer, wrongTimestamp, rawDonor, wrongOriginUuid]) {
+    assert.equal(fs.existsSync(unproven + ".usage-origin.json"), false);
+  }
+  assert.equal(receiptFor(outsidePrefix).status, "pending");
+  secondStage.cleanup();
+  assert.equal(fs.existsSync(secondStage.targetTranscriptPath), false);
+  assert.deepEqual(receiptFor(destination), receipt);
+});
+
+test("native fork cannot publish a copied boundary after its staged receipt or witnessed prefix changes", (t) => {
+  const home = mkTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const sourceId = THREAD_IDS[0];
+  const sourcePath = writeManagedSession({
+    home, account: "source", threadId: sourceId, cwd: path.join(home, "workspace"),
+    events: [{
+      type: "assistant", sessionId: sourceId, uuid: THREAD_IDS[3],
+      timestamp: new Date(NOW_MS).toISOString(), requestId: "req_receipt_fixture",
+      message: { id: "msg_receipt_fixture", model: "claude-fable-1", usage: { input_tokens: 12, output_tokens: 4 } },
+    }],
+  });
+  for (const change of ["missing receipt", "wrong identity", "same inode changed bytes", "replaced inode"]) {
+    const targetConfigDir = path.join(home, ".aimgr", "claude-homes", change, ".claude");
+    const staged = stageManagedClaudeSessionFork({ session: { transcriptPath: sourcePath, threadId: sourceId }, targetConfigDir });
+    try {
+      // Populate the watcher's cached witnesses before invalidating the proof.
+      const targetPath = path.join(path.dirname(staged.targetTranscriptPath), `${THREAD_IDS[1]}.jsonl`);
+      const [, row] = fs.readFileSync(staged.targetTranscriptPath, "utf8").trimEnd().split("\n").map(JSON.parse);
+      fs.writeFileSync(targetPath, JSON.stringify({ ...row, sessionId: THREAD_IDS[1], requestSessionId: staged.stagedSessionId }) + "\n");
+      staged.observeNativeUsage();
+      const receiptPath = staged.targetTranscriptPath + ".usage-origin.json";
+      if (change === "missing receipt") fs.unlinkSync(receiptPath);
+      if (change === "wrong identity") {
+        const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+        fs.writeFileSync(receiptPath, JSON.stringify({ ...receipt, target_identity: "0:0:0" }));
+      }
+      if (change === "same inode changed bytes") {
+        const content = fs.readFileSync(staged.targetTranscriptPath, "utf8");
+        fs.writeFileSync(staged.targetTranscriptPath, content.replace('"input_tokens":12', '"input_tokens":99'));
+      }
+      if (change === "replaced inode") {
+        const replacement = staged.targetTranscriptPath + ".replacement";
+        fs.copyFileSync(staged.targetTranscriptPath, replacement);
+        fs.renameSync(replacement, staged.targetTranscriptPath);
+      }
+      staged.materializeIfMissing();
+      assert.equal(JSON.parse(fs.readFileSync(targetPath + ".usage-origin.json", "utf8")).status, "pending", change);
+    } finally {
+      staged.cleanup();
+    }
+  }
+});
+
+test("Claude native and materialized forks verify the staged companion's copied prefix", (t) => {
+  const home = mkTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const [sourceId, targetId, uuid] = THREAD_IDS;
+  const assistant = {
+    type: "assistant", sessionId: sourceId, uuid,
+    timestamp: new Date(NOW_MS).toISOString(), requestId: "req_companion_fixture",
+    message: { id: "msg_companion_fixture", model: "claude-fable-1", usage: { input_tokens: 12, output_tokens: 4 } },
+  };
+  const sourcePath = writeManagedSession({
+    home, account: "source", threadId: sourceId, cwd: path.join(home, "workspace"), events: [assistant],
+  });
+  const companionName = "agent-fixture.jsonl";
+  const sourceCompanion = path.join(path.dirname(sourcePath), sourceId, "subagents", companionName);
+  fs.mkdirSync(path.dirname(sourceCompanion), { recursive: true });
+  fs.writeFileSync(sourceCompanion, JSON.stringify(assistant) + "\n");
+
+  for (const scenario of ["native", "native changed prefix", "materialized", "materialized changed prefix", "materialized appended"]) {
+    const configDir = path.join(home, ".aimgr", "claude-homes", scenario, ".claude");
+    const staged = stageManagedClaudeSessionFork({ session: { transcriptPath: sourcePath, threadId: sourceId }, targetConfigDir: configDir });
+    try {
+      const stageCompanion = path.join(staged.targetCompanionPath, "subagents", companionName);
+      const originalReceipt = JSON.parse(fs.readFileSync(stageCompanion + ".usage-origin.json", "utf8"));
+      const targetPath = path.join(path.dirname(staged.targetTranscriptPath), `${targetId}.jsonl`);
+      const targetCompanion = path.join(path.dirname(targetPath), targetId, "subagents", companionName);
+      const scratchDir = path.join(configDir, "scratch");
+      fs.mkdirSync(path.join(scratchDir, "claude-501", "project", targetId), { recursive: true });
+      if (scenario.endsWith("changed prefix")) {
+        const original = fs.readFileSync(stageCompanion, "utf8");
+        fs.writeFileSync(stageCompanion, original.replace('"input_tokens":12', '"input_tokens":99'));
+      }
+      if (scenario.endsWith("appended")) {
+        const newUsage = { ...assistant, sessionId: staged.stagedSessionId, uuid: THREAD_IDS[3], requestId: "req_companion_new" };
+        fs.appendFileSync(stageCompanion, JSON.stringify(newUsage) + "\n");
+      }
+      if (scenario.startsWith("native")) {
+        const [, mainRow] = fs.readFileSync(staged.targetTranscriptPath, "utf8").trimEnd().split("\n").map(JSON.parse);
+        fs.writeFileSync(targetPath, JSON.stringify({ ...mainRow, sessionId: targetId, requestSessionId: staged.stagedSessionId }) + "\n");
+        const companionRow = JSON.parse(fs.readFileSync(stageCompanion, "utf8"));
+        fs.mkdirSync(path.dirname(targetCompanion), { recursive: true });
+        fs.writeFileSync(targetCompanion, JSON.stringify({ ...companionRow, sessionId: targetId, requestSessionId: staged.stagedSessionId }) + "\n");
+      }
+
+      staged.materializeIfMissing({ scratchDir });
+      const receipt = JSON.parse(fs.readFileSync(targetCompanion + ".usage-origin.json", "utf8"));
+      if (scenario.endsWith("changed prefix")) {
+        assert.equal(receipt.status, "pending", scenario);
+      } else {
+        assert.equal(receipt.source_path, path.relative(home, sourceCompanion), scenario);
+        assert.equal(receipt.source_identity, originalReceipt.source_identity, scenario);
+        assert.equal(receipt.source_offset, fs.statSync(sourceCompanion).size, scenario);
+        const content = fs.readFileSync(targetCompanion);
+        assert.equal(receipt.copied_offset, content.indexOf(10) + 1, scenario);
+        assert.equal(content.length > receipt.copied_offset, scenario.endsWith("appended"), scenario);
+      }
+    } finally {
+      staged.cleanup();
+    }
+  }
+});
+
 test("a log moved to the archive drive lists, resolves and forks through its link; other links stay refused", () => {
   const home = mkTempHome();
   const threadId = THREAD_IDS[1];
