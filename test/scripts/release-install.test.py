@@ -256,6 +256,67 @@ class CloneTests(unittest.TestCase):
         self.assertEqual((dest / 'package').read_text(), 'new')
         self.assertEqual((self.src / 'package').read_text(), 'original')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux read-only dependency links')
+    def test_sealed_linux_release(self):
+        node = str(self.tmp.name) + '/node'
+        executable(Path(node), '#!/bin/sh\necho v22\n')
+        self.wrapper.write_text(self.wrapper.read_text().replace('/bin/node', node))
+        self.assertNotEqual(self.run_clone(node), 0)
+        package = self.src / 'package'
+        self.assertTrue(package.stat().st_mode & 0o200)
+        # The installer only seals fresh npm output before publication.
+        marker = self.old / '.aimgr-release'
+        marker.unlink()
+        subprocess.run([sys.executable, '-I', str(REPO / 'scripts/clone-dependencies.py'),
+                        '--seal', self.old, node], check=True)
+        marker.write_text(self.old.name)
+        dest = self.build / 'node_modules'
+
+        def rejected():
+            self.assertNotEqual(self.run_clone(node), 0)
+            self.assertFalse(dest.exists())
+
+        executable(Path(node), '#!/bin/sh\necho v23\n')
+        rejected()
+        executable(Path(node), '#!/bin/sh\necho v22\n')
+        original_mode = stat.S_IMODE(package.stat().st_mode)
+        package.chmod(0o644)
+        rejected()
+        package.write_text('tampered')
+        package.chmod(original_mode)
+        rejected()
+        package.chmod(0o644)
+        package.write_text('original')
+        package.chmod(original_mode)
+        alias = self.src / 'alias'
+        alias.unlink()
+        alias.symlink_to('../package.json')
+        rejected()
+        alias.unlink()
+        alias.symlink_to('package')
+        self.src.chmod(0o555)
+        try:
+            rejected()
+        finally:
+            self.src.chmod(0o755)
+        dest.mkdir()
+        (dest / 'existing').touch()
+        self.assertNotEqual(self.run_clone(node), 0)
+        self.assertFalse((self.build / '.aimgr-deps-seal').exists())
+        shutil.rmtree(dest)
+        link = self.build.parent / 'alias-parent'
+        link.symlink_to(self.build.parent)
+        self.build = link / self.build.name
+        self.assertEqual(self.run_clone(node), 0)
+        self.assertFalse(dest.is_symlink())
+        self.assertTrue((dest / 'package').samefile(package))
+        self.assertFalse(package.stat().st_mode & 0o222)
+        if os.getuid():
+            with self.assertRaises(PermissionError):
+                (dest / 'alias').write_text('overwrite')
+        shutil.rmtree(self.old)
+        self.assertEqual((dest / 'alias').read_text(), 'original')
+
     def test_changed_or_incomplete_donor_uses_npm(self):
         self.assertNotEqual(self.run_clone('/other/node'), 0)
         for file in ['package-lock.json', 'package.json', '.npmrc']:

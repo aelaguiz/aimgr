@@ -25,8 +25,12 @@ Amir's machines devcluster runs both every time `main` moves, and puts the check
 last commit that passed if either fails. The installer:
 
 1. Builds a fixed release from the checkout's commit in
-   `~/.local/share/aimgr/releases/<commit>`, with its own `npm ci`. Uncommitted edits never go
+   `~/.local/share/aimgr/releases/<commit>`, with its own dependency tree. Uncommitted edits never go
    live, and pulling `main` changes nothing until the new release has installed.
+   When inputs match, macOS clones dependencies on APFS. Linux verifies the Node version,
+   paths, permissions and contents, then shares read-only package files through hard links.
+   Each release owns its directories and relative links. Leave installed packages untouched,
+   including their permissions. A changed or unverifiable installation falls back to `npm ci`.
 2. Activates the newest normal-use approved bundle for Claude, Codex and Antigravity in
    `~/.local/share/aimgr/runtime-bundles/` when its active runtime is older or unavailable.
    Antigravity on Linux x64 is activated the same way. A Mac runs Antigravity straight from

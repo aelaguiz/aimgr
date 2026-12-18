@@ -56,10 +56,14 @@ if [[ ! -f $release/.aimgr-release ]]; then
   git -C "$repo" archive --format=tar --output="$archive" "$commit"
   tar -xf "$archive" -C "$building"
   rm -- "$archive"
-  if [[ $(uname -s) == Darwin ]] && /usr/bin/python3 -I "$building/scripts/clone-dependencies.py" "$building" "$bin_dir/aim" "$node_bin"; then
+  if /usr/bin/python3 -I "$building/scripts/clone-dependencies.py" "$building" "$bin_dir/aim" "$node_bin"; then
     say "Cloned unchanged dependencies"
   else
     (cd "$building" && npm ci --no-audit --no-fund --loglevel=error >/dev/null) || fail "npm ci failed in the release for $commit"
+    if [[ $(uname -s) == Linux ]]; then
+      /usr/bin/python3 -I "$building/scripts/clone-dependencies.py" --seal "$building" "$node_bin" ||
+        say "Dependencies will not be reused on the next install"
+    fi
   fi
   printf '%s\n' "$commit" >"$building/.aimgr-release"
   [[ -e $release ]] && mv -- "$release" "$data/releases/.incomplete-$commit-$$"
