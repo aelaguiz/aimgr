@@ -841,18 +841,28 @@ function renderCodexLoginHook({ codexBinDir, targetPath }) {
     `  aimgr_codex_bin_dir=${quotedCodexBinDir}`,
     `  aimgr_codex_target=${quotedTarget}`,
     '  if [ -x "$aimgr_codex_bin_dir/codex" ]; then',
-    '    case ":${PATH:-}:" in',
-    '      *":$aimgr_codex_bin_dir:"*) ;;',
-    '      *)',
-    '        aimgr_codex_resolved="$(command -v codex 2>/dev/null || true)"',
-    '        if [ -n "$aimgr_codex_resolved" ] && [ ! "$aimgr_codex_resolved" -ef "$aimgr_codex_bin_dir/codex" ] && [ "$aimgr_codex_resolved" -ef "$aimgr_codex_target" ]; then',
-    '          PATH="$aimgr_codex_bin_dir${PATH:+:$PATH}"',
+    '    aimgr_codex_resolved="$(command -v codex 2>/dev/null || true)"',
+    '    case "$aimgr_codex_resolved" in',
+    '      /*)',
+    '        if [ ! "$aimgr_codex_resolved" -ef "$aimgr_codex_bin_dir/codex" ] && [ "$aimgr_codex_resolved" -ef "$aimgr_codex_target" ]; then',
+    '          aimgr_codex_new_path="$aimgr_codex_bin_dir"',
+    '          if [ -n "${PATH:-}" ]; then',
+    '            aimgr_codex_rest="$PATH:"',
+    '            while [ -n "$aimgr_codex_rest" ]; do',
+    '              aimgr_codex_entry=${aimgr_codex_rest%%:*}',
+    '              aimgr_codex_rest=${aimgr_codex_rest#*:}',
+    '              if [ "$aimgr_codex_entry" != "$aimgr_codex_bin_dir" ]; then',
+    '                aimgr_codex_new_path="$aimgr_codex_new_path:$aimgr_codex_entry"',
+    '              fi',
+    '            done',
+    '          fi',
+    '          PATH="$aimgr_codex_new_path"',
     '          export PATH',
     '        fi',
     '        ;;',
     '    esac',
     '  fi',
-    '  unset aimgr_codex_bin_dir aimgr_codex_target aimgr_codex_resolved',
+    '  unset aimgr_codex_bin_dir aimgr_codex_target aimgr_codex_resolved aimgr_codex_new_path aimgr_codex_rest aimgr_codex_entry',
     'fi',
     "",
   ].join("\n");
@@ -985,12 +995,39 @@ function computeStartupWithoutCodexLoginHook(raw, { insertedLeadingNewline = fal
   };
 }
 
+const CODEX_LOGIN_PROBE_MARKER = "__AIMGR_CODEX__=";
+
+function formatProbeError(error) {
+  if (!error) return "unknown error";
+  const parts = [];
+  if (error.code === "ETIMEDOUT") {
+    parts.push(error.signal ? `timed out (${error.signal})` : "timed out");
+  } else if (typeof error.status === "number") {
+    parts.push(`exit ${error.status}`);
+  } else if (error.signal) {
+    parts.push(`signal ${error.signal}`);
+  } else if (error.code) {
+    parts.push(String(error.code));
+  }
+  const stderr = typeof error.stderr === "string"
+    ? error.stderr.trim()
+    : Buffer.isBuffer(error.stderr) ? error.stderr.toString("utf8").trim() : "";
+  if (stderr) {
+    const firstLine = stderr.split(/\r?\n/).find(Boolean);
+    if (firstLine) parts.push(firstLine.slice(0, 200));
+  } else if (error.message && parts.length === 0) {
+    parts.push(error.message.split(/\r?\n/)[0].slice(0, 200));
+  }
+  return parts.join(": ") || "unknown error";
+}
+
 function probeBashLoginCodex({ homeDir, pathEnv, execFileSyncImpl = execFileSync }) {
   const runProbe = env => {
+    let out;
     try {
-      const out = execFileSyncImpl(
+      out = execFileSyncImpl(
         "/bin/bash",
-        ["-lc", 'printf "\\n__AIMGR_CODEX__=%s\\n" "$(command -v codex 2>/dev/null || true)"'],
+        ["-lc", `printf "\\n${CODEX_LOGIN_PROBE_MARKER}%s\\n" "$(command -v codex 2>/dev/null || true)"`],
         {
           encoding: "utf8",
           env,
@@ -999,16 +1036,27 @@ function probeBashLoginCodex({ homeDir, pathEnv, execFileSyncImpl = execFileSync
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
-      const lines = String(out ?? "").split(/\r?\n/);
-      for (let i = lines.length - 1; i >= 0; i -= 1) {
-        if (lines[i].startsWith("__AIMGR_CODEX__=")) {
-          return lines[i].slice("__AIMGR_CODEX__=".length).trim();
-        }
-      }
-      return "";
-    } catch {
-      return "";
+    } catch (error) {
+      return {
+        ok: false,
+        resolved: null,
+        reason: `failed to probe login Bash for codex (${formatProbeError(error)})`,
+      };
     }
+    const lines = String(out ?? "").split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i].startsWith(CODEX_LOGIN_PROBE_MARKER)) {
+        return {
+          ok: true,
+          resolved: lines[i].slice(CODEX_LOGIN_PROBE_MARKER.length).trim(),
+        };
+      }
+    }
+    return {
+      ok: false,
+      resolved: null,
+      reason: "failed to observe login Bash for codex (probe marker missing from output)",
+    };
   };
   const baseEnv = {
     HOME: homeDir,
@@ -1016,9 +1064,10 @@ function probeBashLoginCodex({ homeDir, pathEnv, execFileSyncImpl = execFileSync
     LOGNAME: process.env.LOGNAME ?? "",
   };
   const clean = runProbe(baseEnv);
-  if (clean) return clean;
+  if (!clean.ok) return clean;
+  if (clean.resolved) return clean;
   if (pathEnv) return runProbe({ ...baseEnv, PATH: pathEnv });
-  return "";
+  return clean;
 }
 
 /** Ensure bare `codex` in macOS login Bash/sh resolves the user's managed Codex
@@ -1059,9 +1108,35 @@ export async function ensureNativeCodexLoginHook({
   const stateDir = resolveAimgrStateDir({ homeDir });
   const lockPath = path.join(stateDir, "settings-locks", `codex-login-${digest(path.resolve(homeDir))}`);
   const startupLockPathFor = target => path.join(stateDir, "settings-locks", `shell-startup-${digest(target)}`);
-  const probe = () => (probeLoginCodex
-    ? probeLoginCodex({ homeDir, pathEnv })
-    : probeBashLoginCodex({ homeDir, pathEnv, execFileSyncImpl }));
+  const probe = () => {
+    if (!probeLoginCodex) {
+      return probeBashLoginCodex({ homeDir, pathEnv, execFileSyncImpl });
+    }
+    try {
+      const result = probeLoginCodex({ homeDir, pathEnv });
+      if (typeof result === "string") {
+        return { ok: true, resolved: result };
+      }
+      if (isPlainObject(result) && typeof result.ok === "boolean") {
+        return result.ok
+          ? { ok: true, resolved: typeof result.resolved === "string" ? result.resolved : "" }
+          : {
+            ok: false,
+            resolved: null,
+            reason: typeof result.reason === "string" && result.reason
+              ? result.reason
+              : "failed to probe login Bash for codex",
+          };
+      }
+      return { ok: false, resolved: null, reason: "invalid login Bash probe result" };
+    } catch (error) {
+      return {
+        ok: false,
+        resolved: null,
+        reason: `failed to probe login Bash for codex (${formatProbeError(error)})`,
+      };
+    }
+  };
 
   if (!wrapperActive) {
     const linkStat = fsImpl.lstatSync(codexBinLink, { throwIfNoEntry: false });
@@ -1173,19 +1248,28 @@ export async function ensureNativeCodexLoginHook({
   const linkStat = fsImpl.lstatSync(codexBinLink, { throwIfNoEntry: false });
   const linkMatches = Boolean(linkStat?.isSymbolicLink() && fsImpl.readlinkSync(codexBinLink) === wrapperPath);
   const probedBefore = probe();
-
-  const resolvedToWrapper = Boolean(probedBefore && sameRealPath(probedBefore, wrapperPath, fsImpl));
-  const resolvedToTarget = Boolean(probedBefore && sameRealPath(probedBefore, parsedWrapper.target, fsImpl));
+  if (!probedBefore.ok) {
+    return {
+      ok: false,
+      changed: false,
+      startupFile: startup.path,
+      resolved: null,
+      reason: probedBefore.reason,
+    };
+  }
+  const resolvedBefore = probedBefore.resolved;
+  const resolvedToWrapper = Boolean(resolvedBefore && sameRealPath(resolvedBefore, wrapperPath, fsImpl));
+  const resolvedToTarget = Boolean(resolvedBefore && sameRealPath(resolvedBefore, parsedWrapper.target, fsImpl));
 
   // If login Bash already resolves the wrapper without our hook, leave the user's
   // existing startup setup (for example m3-max dotfiles or studio .bash_profile) untouched.
   if (resolvedToWrapper && !hookInstalled && !startupState.hasActiveSource) {
-    return { ok: true, changed: false, skipped: "already_resolved", resolved: probedBefore };
+    return { ok: true, changed: false, skipped: "already_resolved", resolved: resolvedBefore };
   }
   // If login Bash finds no unwrapped underlying Codex binary at all (for example m3-36gb
   // with no Homebrew codex) and our hook was never installed, leave startup files untouched.
   if (!resolvedToWrapper && !resolvedToTarget && !hookInstalled && !startupState.hasActiveSource) {
-    return { ok: true, changed: false, skipped: "not_affected", resolved: probedBefore || null };
+    return { ok: true, changed: false, skipped: "not_affected", resolved: resolvedBefore || null };
   }
 
   const hookUpToDate = hookText === desiredHook;
@@ -1196,14 +1280,14 @@ export async function ensureNativeCodexLoginHook({
       startupFile: startup.path,
       hookScript: hookScriptPath,
       codexBinDir,
-      resolved: probedBefore,
+      resolved: resolvedBefore,
     };
   }
 
   if (!apply) {
     const reasons = [];
     if (!resolvedToWrapper) {
-      reasons.push(`login Bash resolves ${probedBefore || "nothing"} instead of managed ${wrapperPath}`);
+      reasons.push(`login Bash resolves ${resolvedBefore || "nothing"} instead of managed ${wrapperPath}`);
     }
     if (!linkMatches) reasons.push(`missing or outdated ${codexBinLink}`);
     if (!hookUpToDate) reasons.push(`missing or outdated ${hookScriptPath}`);
@@ -1212,7 +1296,7 @@ export async function ensureNativeCodexLoginHook({
       ok: false,
       changed: false,
       startupFile: startup.path,
-      resolved: probedBefore || null,
+      resolved: resolvedBefore || null,
       reason: reasons.join("; "),
     };
   }
@@ -1268,9 +1352,14 @@ export async function ensureNativeCodexLoginHook({
   }
 
   const probedAfter = probe();
-  if (!probedAfter || !sameRealPath(probedAfter, wrapperPath, fsImpl)) {
+  if (!probedAfter.ok) {
     throw new Error(
-      `Codex login hook installed in ${startup.path}, but login Bash still resolves ${probedAfter || "nothing"} instead of ${wrapperPath}.`,
+      `Codex login hook installed in ${startup.path}, but login Bash probe failed: ${probedAfter.reason}.`,
+    );
+  }
+  if (!probedAfter.resolved || !sameRealPath(probedAfter.resolved, wrapperPath, fsImpl)) {
+    throw new Error(
+      `Codex login hook installed in ${startup.path}, but login Bash still resolves ${probedAfter.resolved || "nothing"} instead of ${wrapperPath}.`,
     );
   }
   return {
@@ -1279,7 +1368,7 @@ export async function ensureNativeCodexLoginHook({
     startupFile: startup.path,
     hookScript: hookScriptPath,
     codexBinDir,
-    resolved: probedAfter,
+    resolved: probedAfter.resolved,
   };
 }
 
