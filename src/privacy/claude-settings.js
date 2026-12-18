@@ -383,6 +383,7 @@ export function composeClaudePrivacySettings({
   const settings = structuredClone(chosen.settings);
   if (settings.env !== undefined && !object(settings.env)) fail("the explicit settings env field is invalid");
   if (settings.hooks !== undefined && !object(settings.hooks)) fail("the explicit settings hooks field is invalid");
+  if (settings.permissions !== undefined && !object(settings.permissions)) fail("the explicit settings permissions field is invalid");
   const hasRequiredHooks = Object.values(requiredHooks).some(entries => Array.isArray(entries) && entries.length > 0);
   if (hasRequiredHooks && settings.disableAllHooks === true) {
     fail("disableAllHooks conflicts with the AIM lifecycle hooks required for this launch");
@@ -403,8 +404,13 @@ export function composeClaudePrivacySettings({
     })];
   }
   const critical = claudeCriticalSettings({ protectedAccount });
+  const permissions = {
+    ...(settings.permissions ?? {}),
+    ...(settings.permissions?.denyInsteadOfPrompting === undefined ? { denyInsteadOfPrompting: true } : {}),
+  };
   const composed = {
     ...settings,
+    permissions,
     ...(Object.keys(hooks).length ? { hooks } : {}),
     // T18: merely retaining hook arrays does not run them when a lower
     // settings source disables all hooks. An explicit conflicting flag above

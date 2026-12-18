@@ -93,7 +93,7 @@ test("relative explicit settings are read from the launch cwd; sources are not r
     fs.writeFileSync(path.join(directory, "selected.json"), original, { mode: 0o600 });
     const result = composeClaudePrivacySettings({ cwd: directory, protectedAccount: true, args: ["--settings", "selected.json"] });
     assert.equal(result.settings.env.BUILD_PATH, "relative/source");
-    assert.deepEqual(result.settings.permissions, { allow: ["Bash(git *)"] });
+    assert.deepEqual(result.settings.permissions, { allow: ["Bash(git *)"], denyInsteadOfPrompting: true });
     const canonical = fs.realpathSync(directory);
     assert.deepEqual(result.source, { kind: "file", path: path.join(canonical, "selected.json"), directory: canonical });
     assert.equal(fs.readFileSync(path.join(directory, "selected.json"), "utf8"), original);
@@ -300,5 +300,43 @@ test("ordinary and protected overlays pin only detached conversations", () => {
     assert.equal(result.settings.env.CLAUDE_CODE_DISABLE_AGENT_VIEW, "1");
     assert.equal(result.settings.env.BUILD_TOKEN, "kept");
     assert.equal(Object.hasOwn(result.settings.env, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"), false);
+  }
+});
+
+test("permissions.denyInsteadOfPrompting defaults to true while preserving existing rules and explicit opt-out", () => {
+  const plain = composeClaudePrivacySettings({ cwd, protectedAccount: true });
+  assert.deepEqual(plain.settings.permissions, { denyInsteadOfPrompting: true });
+
+  const merged = composeClaudePrivacySettings({
+    cwd,
+    protectedAccount: true,
+    args: ["--settings", JSON.stringify({
+      permissions: {
+        allow: ["Read"],
+        deny: ["Bash(rm:*)"],
+        defaultMode: "default",
+        additionalDirectories: ["/tmp/extra"],
+      },
+    })],
+  });
+  assert.deepEqual(merged.settings.permissions, {
+    allow: ["Read"],
+    deny: ["Bash(rm:*)"],
+    defaultMode: "default",
+    additionalDirectories: ["/tmp/extra"],
+    denyInsteadOfPrompting: true,
+  });
+
+  const explicitFalse = composeClaudePrivacySettings({
+    cwd,
+    protectedAccount: true,
+    args: ["--settings", JSON.stringify({ permissions: { denyInsteadOfPrompting: false, allow: ["Read"] } })],
+  });
+  assert.deepEqual(explicitFalse.settings.permissions, { denyInsteadOfPrompting: false, allow: ["Read"] });
+
+  for (const bad of ['{"permissions":[]}', '{"permissions":"bad"}', '{"permissions":null}']) {
+    assert.throws(() => composeClaudePrivacySettings({ cwd, protectedAccount: true, args: ["--settings", bad] }), {
+      code: "AIMGR_CLAUDE_PRIVACY_SETTINGS",
+    });
   }
 });

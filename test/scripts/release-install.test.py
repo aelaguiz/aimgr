@@ -359,7 +359,17 @@ class ReleaseTests(unittest.TestCase):
         executable(self.bin / 'sudo', '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')
         executable(self.bin / 'node', '#!' + sys.executable + '''
 import json, os, pathlib, sys
-status = pathlib.Path(os.environ['HOME']) / ('status-' + sys.argv[2] + '.json')
+home = pathlib.Path(os.environ['HOME'])
+if sys.argv[1].endswith('ensure-default-settings.mjs'):
+    marker = home / 'default-settings-ok'
+    if '--apply' in sys.argv[2:]:
+        with (home / 'events').open('a') as f:
+            f.write('settings\\n')
+        marker.write_text('ok')
+        sys.exit(0)
+    if '--check' in sys.argv[2:]:
+        sys.exit(0 if marker.exists() else 1)
+status = home / ('status-' + sys.argv[2] + '.json')
 print(status.read_text() if status.exists() else '{}')
 ''')
         # Map only the fixed system paths into this fixture. Selection is the real code.
@@ -456,7 +466,7 @@ done
         first = self.run_install()
         self.assertEqual(first.returncode, 0, first.stderr)
         events = (self.home / 'events').read_text().splitlines()
-        self.assertEqual(events, ['claude activate', 'codex activate', 'agy activate', 'claude ensure', 'wrappers', 'services'])
+        self.assertEqual(events, ['claude activate', 'codex activate', 'agy activate', 'claude ensure', 'wrappers', 'services', 'settings'])
         anchor = self.home / 'environment.json'
         before = anchor.read_bytes()
         # A second release uses the same runtime and must retain existing grants.
@@ -465,7 +475,7 @@ done
         (self.home / 'events').write_text('')
         again = self.run_install()
         self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertEqual((self.home / 'events').read_text().splitlines(), ['claude ensure', 'wrappers', 'services'])
+        self.assertEqual((self.home / 'events').read_text().splitlines(), ['claude ensure', 'wrappers', 'services', 'settings'])
         self.assertEqual(anchor.read_bytes(), before)
         # Older active Claude bundles may have no anchor; no runtime needs reactivation.
         anchor.unlink()
@@ -473,7 +483,7 @@ done
         repaired = self.run_install()
         self.assertEqual(repaired.returncode, 0, repaired.stderr)
         self.assertEqual(anchor.read_bytes(), before)
-        self.assertEqual((self.home / 'events').read_text().splitlines(), ['claude ensure', 'wrappers', 'services'])
+        self.assertEqual((self.home / 'events').read_text().splitlines(), ['claude ensure', 'wrappers', 'services', 'settings'])
 
     def test_new_commit_uses_clean_install_after_lock_change(self):
         # Start the prior release, then archive a new commit in this fake home.
@@ -537,6 +547,14 @@ printf fresh > node_modules/sample
         self.assertEqual(result.returncode, 0, result.stderr)
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_check_fails_when_native_default_settings_are_missing(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.home / 'default-settings-ok').unlink()
+        result = self.run_check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('native default permission settings are not configured', result.stderr)
 
 
 if __name__ == '__main__':

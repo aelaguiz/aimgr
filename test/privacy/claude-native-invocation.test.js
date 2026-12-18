@@ -87,6 +87,7 @@ test("native preparation admits, validates exact composed bytes, then transfers 
   try {
     assert.deepEqual(f.counters(), { admitted: 1, validated: 1 });
     assert.equal(f.composed().disableRemoteControl, true); assert.equal(f.composed().env.DISABLE_GROWTHBOOK, "1");
+    assert.equal(f.composed().permissions.denyInsteadOfPrompting, true);
     assert.equal(f.composed().env.REQUIRED_BUILD_INPUT, "kept");
     assert.equal(prepared.command, f.artifact.launcher); assert.equal(prepared.vendorCommand, f.artifact.command);
     assert.equal(path.dirname(prepared.retainedPaths.settings), path.join(f.root, `claude-${process.getuid()}`));
@@ -125,6 +126,21 @@ test("a native headless JSON invocation keeps the exact Codex parent in supervis
     assert.equal(help.launchEvidence, undefined);
   } finally {
     help.disposeBeforeStart();
+  }
+  const modelOnly = await prepareClaudeNativeInvocation({
+    ...f.options,
+    args: ["-p", "task"],
+    modelOnly: true,
+    requiredHooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "/usr/bin/true" }] }] },
+  });
+  try {
+    assert.deepEqual(f.composed().permissions, { denyInsteadOfPrompting: true });
+    assert.equal(f.composed().disableAllHooks, true);
+    assert.deepEqual(f.composed().enabledPlugins, {});
+    assert.equal(f.composed().enableAllProjectMcpServers, false);
+    assert.equal(f.composed().hooks, undefined);
+  } finally {
+    modelOnly.disposeBeforeStart();
   }
 });
 
@@ -171,6 +187,7 @@ test("budget preparation keeps full API key in the final environment only and pr
     assert.equal(settings.apiKeyHelper, "");
     assert.equal(settings.disableRemoteControl, true);
     assert.equal(settings.disableAgentView, true);
+    assert.equal(settings.permissions.denyInsteadOfPrompting, true);
     assert.deepEqual(settings.hooks, f.options.requiredHooks);
     assert.equal(Object.hasOwn(settings.env, "ANTHROPIC_API_KEY"), false);
     assert.equal(Object.hasOwn(settings.env, "CLAUDE_CODE_SUBSCRIPTION_TYPE"), false);

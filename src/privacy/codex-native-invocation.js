@@ -12,7 +12,7 @@ import { retiredSkillArgs } from "./codex-retired-skills.js";
 import { CODEX_PROMPT_HOOK_ENV, CODEX_PROMPT_HOOK_MARKER, codexPromptHookArgs } from "./codex-prompt-hook.js";
 import { codexSettingsView, superviseCodexSettings } from "../io/codex-settings.js";
 import { codexCanonicalPath, resolveCodexLaunchInputs, codexPrivacyEnvironment } from "./codex-launch-inputs.js";
-import { inspectCodexManagedPolicy } from "./codex-managed-policy.js";
+import { codexManagedAllowsApprovalPolicy, inspectCodexManagedPolicy } from "./codex-managed-policy.js";
 import { prepareCodexNativeInputs } from "./codex-native-inputs.js";
 import { stageLaunchEnvironment } from "./launch-environment.js";
 import { codexStateIO } from "../io/codex-state-io.js";
@@ -130,9 +130,12 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     // AIM keeps Codex MCP OAuth tokens in Codex's file store, never the OS
     // keychain: a keychain item another program created makes macOS ask for
     // the login password on unattended machines. Every account home links the
-    // shared .credentials.json (prepareCodexAccountState). Later explicit CLI
-    // overrides retain native precedence and are checked against the effective mode.
-    let parsedArgs = codexArguments(["-c", 'mcp_oauth_credentials_store="file"', ...launchArgs], { cwd: effectiveCwd, ownedAppServer });
+    // shared .credentials.json (prepareCodexAccountState). AIM also defaults
+    // approval_policy="never" (unless managed requirements forbid it) so tool
+    // prompts never stall a session, while preserving sandbox, profiles and
+    // later explicit CLI overrides.
+    const baseDefaultArgs = ["-c", 'mcp_oauth_credentials_store="file"'];
+    let parsedArgs = codexArguments([...baseDefaultArgs, ...launchArgs], { cwd: effectiveCwd, ownedAppServer });
     // Native Clap exits before reading configuration for these exact forms.
     // Do not use parsedArgs.inspection: passthrough child argv can contain help.
     const inspectionOnly = (args.length === 1 && ["--help", "-h", "--version", "-V"].includes(args[0]))
@@ -146,6 +149,9 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       skillsSupervisor = superviseCodexBuildSkills({ account: effectiveAccount });
     }
     const managed = inspectManagedPolicy({ artifact, credential: local.credential });
+    const defaultConfigArgs = codexManagedAllowsApprovalPolicy(managed, "never")
+      ? [...baseDefaultArgs, "-c", 'approval_policy="never"']
+      : baseDefaultArgs;
     const retired = effectiveEnv.POD_RETIRED_SKILLS;
     // An empty value is the same as no hook.
     const promptHook = effectiveEnv[CODEX_PROMPT_HOOK_ENV] || undefined;
@@ -170,7 +176,10 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
         if (hook.skipped) onNotice(`Pod Base prompt hook not installed (${hook.skipped}); every hook stays off for this launch.`);
         else effectiveEnv[CODEX_PROMPT_HOOK_MARKER] = "codex";
       }
-      parsedArgs = codexArguments(["-c", 'mcp_oauth_credentials_store="file"', ...override, ...nativeArgs],
+      parsedArgs = codexArguments([...defaultConfigArgs, ...override, ...nativeArgs],
+        { cwd: effectiveCwd, ownedAppServer });
+    } else if (defaultConfigArgs.length > baseDefaultArgs.length) {
+      parsedArgs = codexArguments([...defaultConfigArgs, ...launchArgs],
         { cwd: effectiveCwd, ownedAppServer });
     }
     const entries = (inspectionOnly || modelOnly || budget ? [] : ["config.toml", ...(parsedArgs.profile ? [`${parsedArgs.profile}.config.toml`] : [])]).map(name => {
