@@ -116,5 +116,11 @@ fi
 
 # 6. Default non-prompting permissions for native claude and codex.
 AIMGR_NODE_BIN="$node_bin" "$node_bin" "$release/scripts/ensure-default-settings.mjs" --apply --bin-dir "$bin_dir"
+if [[ $(uname -s) == Darwin ]]; then
+  if ! /usr/bin/python3 -I "$release/scripts/install-codex-path.py" --check --bin-dir "$bin_dir" --user "$(id -un)" >/dev/null 2>&1; then
+    sudo -n true 2>/dev/null || fail "installing the managed Codex login-shell path shim needs passwordless sudo on this machine"
+    sudo -n /usr/bin/python3 -I "$release/scripts/install-codex-path.py" --apply --bin-dir "$bin_dir" --user "$(id -un)"
+  fi
+fi
 
 say "AI Manager ${commit:0:12} installed from $repo"

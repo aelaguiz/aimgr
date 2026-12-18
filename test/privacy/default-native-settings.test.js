@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  CODEX_SYSTEM_SHIM_MARKER,
   CODEX_WRAPPER_MARKER,
   ensureNativeClaudeDefaultSettings,
   ensureNativeCodexCommandWrapper,
@@ -525,4 +526,29 @@ test("bare Codex command wrapper covers Homebrew-absent, symlinked, and Linux NV
   await assert.rejects(ensureNativeCodexCommandWrapper({
     homeDir: badHome, binDir: badBin, apply: true, pathEnv: "", fallbackPaths: [], etcDirectory: etcDir,
   }), /dangling or non-executable symlink/);
+
+  // 8. System login-shell path shim ahead on PATH is skipped so ~/.local/bin/codex never wraps it recursively.
+  const sysShimDir = path.join(root, "opt-aimgr-codex-bin");
+  fs.mkdirSync(sysShimDir, { recursive: true });
+  const sysShim = path.join(sysShimDir, "codex");
+  fs.writeFileSync(sysShim, `#!/bin/sh\n${CODEX_SYSTEM_SHIM_MARKER}\nexit 0\n`, { mode: 0o755 });
+  const sysHome = path.join(root, "sys-shim-home");
+  const sysBin = path.join(sysHome, ".local", "bin");
+  const sysApplied = await ensureNativeCodexCommandWrapper({
+    homeDir: sysHome,
+    binDir: sysBin,
+    apply: true,
+    pathEnv: `${sysShimDir}${path.delimiter}${fakeBin}`,
+    fallbackPaths: [],
+    etcDirectory: etcDir,
+  });
+  assert.equal(sysApplied.ok, true);
+  assert.equal(sysApplied.target, fakeCodex);
+  const recHome = path.join(root, "sys-shim-link-home");
+  const recBin = path.join(recHome, ".local", "bin");
+  fs.mkdirSync(recBin, { recursive: true });
+  fs.symlinkSync(sysShim, path.join(recBin, "codex"));
+  await assert.rejects(ensureNativeCodexCommandWrapper({
+    homeDir: recHome, binDir: recBin, apply: true, pathEnv: "", fallbackPaths: [], etcDirectory: etcDir,
+  }), /recursive AI Manager wrapper/);
 });

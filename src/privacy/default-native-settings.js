@@ -12,9 +12,15 @@ const isPlainObject = value => value !== null && typeof value === "object" && !A
 const digest = text => createHash("sha256").update(text).digest("hex");
 const MAX_CONCURRENT_ATTEMPTS = 5;
 export const CODEX_WRAPPER_MARKER = "# Managed by AI Manager: default-codex-approval-policy-v1";
+export const CODEX_SYSTEM_SHIM_MARKER = "# Managed by AI Manager: system-codex-path-shim-v1";
 const CODEX_PRESERVED_NAME = ".codex.aimgr-native";
 const DEFAULT_CODEX_FALLBACK_PATHS = ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"];
 const DEFAULT_CODEX_PROFILE_HELPER = fileURLToPath(new URL("../../scripts/codex-profile-policy.mjs", import.meta.url));
+
+function isAimgrManagedCodexShimText(text) {
+  return typeof text === "string"
+    && (text.includes(CODEX_WRAPPER_MARKER) || text.includes(CODEX_SYSTEM_SHIM_MARKER));
+}
 
 function shellSingleQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -182,7 +188,7 @@ function isValidWrapperTarget(candidate, wrapperPath, fsImpl) {
   if (!isExecutableRegularFile(candidate, fsImpl)) return false;
   if (sameRealPath(candidate, wrapperPath, fsImpl)) return false;
   const text = readSmallTargetText(candidate, fsImpl);
-  if (text && text.includes(CODEX_WRAPPER_MARKER)) return false;
+  if (isAimgrManagedCodexShimText(text)) return false;
   return true;
 }
 
@@ -201,7 +207,7 @@ function findUnderlyingCodexOnPath({ binDir, pathEnv, fallbackPaths = DEFAULT_CO
     if (candidateDir === canonicalBinDir) continue;
     if (!isExecutableRegularFile(resolved, fsImpl)) continue;
     const text = readSmallTargetText(resolved, fsImpl);
-    if (text && text.includes(CODEX_WRAPPER_MARKER)) continue;
+    if (isAimgrManagedCodexShimText(text)) continue;
     return resolved;
   }
   return null;
@@ -771,7 +777,7 @@ export async function ensureNativeCodexCommandWrapper({
         throw new Error(`Refusing to wrap dangling or non-executable symlink ${wrapperPath} -> ${rawLink}.`);
       }
       const linkText = readSmallTargetText(resolvedLink, fsImpl);
-      if (linkText && linkText.includes(CODEX_WRAPPER_MARKER)) {
+      if (isAimgrManagedCodexShimText(linkText)) {
         throw new Error(`Refusing to wrap recursive AI Manager wrapper ${wrapperPath}.`);
       }
       // Preserve the original symlink verbatim for inspection and clean rollback.

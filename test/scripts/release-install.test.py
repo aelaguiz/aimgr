@@ -24,6 +24,9 @@ CHOOSER = REPO / 'scripts/choose-runtime.py'
 spec = importlib.util.spec_from_file_location('installer', REPO / 'scripts/install-claude-runtime.py')
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
+codex_path_spec = importlib.util.spec_from_file_location('codex_path', REPO / 'scripts/install-codex-path.py')
+codex_path = importlib.util.module_from_spec(codex_path_spec)
+codex_path_spec.loader.exec_module(codex_path)
 SYSTEM = {'Darwin': 'darwin', 'Linux': 'linux'}[platform.system()]
 ARCH = {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'x64'}[platform.machine()]
 
@@ -420,6 +423,23 @@ for name in aim aimgr; do
 done
 ''')
         (scripts / 'follow-release.py').write_text("import os, pathlib\nwith (pathlib.Path(os.environ['HOME'])/'events').open('a') as f: f.write('services\\n')\n")
+        (scripts / 'install-codex-path.py').write_text('''import os, pathlib, sys
+home = pathlib.Path(os.environ['HOME'])
+marker = home / 'codex-path-ok'
+expected_bin = os.environ.get('XDG_BIN_HOME') or str(home / '.local' / 'bin')
+args = sys.argv[1:]
+if '--bin-dir' not in args or args[args.index('--bin-dir') + 1] != expected_bin:
+    sys.stderr.write('missing expected --bin-dir argument\\n')
+    sys.exit(2)
+if '--apply' in args:
+    with (home / 'events').open('a') as f:
+        f.write('codex-path\\n')
+    marker.write_text('ok')
+    sys.exit(0)
+if '--check' in args:
+    sys.exit(0 if marker.exists() else 1)
+sys.exit(2)
+''')
 
     def run_install(self):
         return subprocess.run(['bash', str(self.checkout / 'scripts/install-release.sh')],
@@ -471,7 +491,10 @@ done
         first = self.run_install()
         self.assertEqual(first.returncode, 0, first.stderr)
         events = (self.home / 'events').read_text().splitlines()
-        self.assertEqual(events, ['claude activate', 'codex activate', 'agy activate', 'claude ensure', 'wrappers', 'services', 'settings'])
+        expected_first = ['claude activate', 'codex activate', 'agy activate', 'claude ensure', 'wrappers', 'services', 'settings']
+        if sys.platform == 'darwin':
+            expected_first.append('codex-path')
+        self.assertEqual(events, expected_first)
         anchor = self.home / 'environment.json'
         before = anchor.read_bytes()
         # A second release uses the same runtime and must retain existing grants.
@@ -560,6 +583,234 @@ printf fresh > node_modules/sample
         result = self.run_check()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('native default permission settings are not configured', result.stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS login-shell Codex path shim')
+    def test_check_fails_when_codex_login_path_shim_is_missing(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.home / 'codex-path-ok').unlink()
+        result = self.run_check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('managed Codex login-shell path shim is not configured', result.stderr)
+
+
+class CodexPathTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.opt = self.root / 'opt'
+        self.opt.mkdir(mode=0o755)
+        self.shim_dir = self.opt / 'aimgr-codex-bin'
+        self.paths_d = self.root / 'etc' / 'paths.d'
+        self.paths_d.mkdir(parents=True, mode=0o755)
+        self.user_home = self.root / 'home'
+        self.user_bin = self.user_home / '.local' / 'bin'
+        self.user_bin.mkdir(parents=True, mode=0o755)
+        self.real_uid = os.getuid()
+        self.user = SimpleNamespace(pw_name='tester', pw_uid=self.real_uid, pw_gid=os.getgid(), pw_dir=str(self.user_home))
+        self.wrapper = self.user_bin / 'codex'
+        executable(self.wrapper, f'#!/bin/sh\n{codex_path.WRAPPER_MARKER}\nexec /opt/homebrew/bin/codex "$@"\n')
+
+        orig_lstat = Path.lstat
+        admin_roots = (self.opt, self.paths_d)
+
+        def fake_lstat(path_obj):
+            st = orig_lstat(path_obj)
+            fields = list(st)
+            resolved = path_obj.resolve() if path_obj.is_dir() else path_obj.parent.resolve()
+            if any(resolved == ar or resolved.is_relative_to(ar) for ar in admin_roots):
+                fields[4] = 0
+                if stat.S_ISDIR(fields[0]):
+                    fields[0] = (fields[0] & ~0o777) | 0o755
+            return os.stat_result(fields)
+
+        self.patches = [
+            patch.object(Path, 'lstat', fake_lstat),
+            patch.object(os, 'geteuid', lambda: 0),
+            patch.object(os, 'chown', lambda *a, **kw: None),
+            patch.object(os, 'fchown', lambda *a, **kw: None),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _helper_ok(self):
+        return ['/usr/local/bin', '/usr/bin', str(self.shim_dir), '/opt/homebrew/bin']
+
+    def test_apply_check_idempotent_and_path_helper_order(self):
+        before = codex_path.ensure_codex_login_path(
+            user=self.user, bin_dir=str(self.user_bin), apply=False,
+            shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            path_helper_entries_fn=self._helper_ok,
+        )
+        self.assertFalse(before['ok'])
+
+        applied = codex_path.ensure_codex_login_path(
+            user=self.user, bin_dir=str(self.user_bin), apply=True,
+            shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            path_helper_entries_fn=self._helper_ok,
+        )
+        self.assertTrue(applied['ok'])
+        self.assertTrue(applied['changed'])
+        shim_file = self.shim_dir / 'codex'
+        paths_file = self.paths_d / codex_path.PATHS_D_ENTRY_NAME
+        self.assertEqual(stat.S_IMODE(shim_file.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(paths_file.stat().st_mode), 0o644)
+        self.assertEqual(paths_file.read_text(), f'{self.shim_dir}\n')
+        shim_ino, paths_ino = shim_file.stat().st_ino, paths_file.stat().st_ino
+
+        again = codex_path.ensure_codex_login_path(
+            user=self.user, bin_dir=str(self.user_bin), apply=True,
+            shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            path_helper_entries_fn=self._helper_ok,
+        )
+        self.assertTrue(again['ok'])
+        self.assertFalse(again['changed'])
+        self.assertEqual(shim_file.stat().st_ino, shim_ino)
+        self.assertEqual(paths_file.stat().st_ino, paths_ino)
+
+        checked = codex_path.ensure_codex_login_path(
+            user=self.user, bin_dir=str(self.user_bin), apply=False,
+            shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            path_helper_entries_fn=self._helper_ok,
+        )
+        self.assertTrue(checked['ok'])
+
+        bad_order = codex_path.ensure_codex_login_path(
+            user=self.user, bin_dir=str(self.user_bin), apply=False,
+            shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            path_helper_entries_fn=lambda: ['/opt/homebrew/bin', str(self.shim_dir)],
+        )
+        self.assertFalse(bad_order['ok'])
+        self.assertIn('ahead of', bad_order['reason'])
+
+    def test_wrapper_absent_removes_stale_aimgr_shim_and_passes_check(self):
+        codex_path.ensure_codex_login_path(
+            user=self.user, bin_dir=str(self.user_bin), apply=True,
+            shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            path_helper_entries_fn=self._helper_ok,
+        )
+        # Simulate managed policy restoring/removing ~/.local/bin/codex.
+        self.wrapper.unlink()
+        stale_check = codex_path.ensure_codex_login_path(
+            user=self.user, bin_dir=str(self.user_bin), apply=False,
+            shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            path_helper_entries_fn=self._helper_ok,
+        )
+        self.assertFalse(stale_check['ok'])
+        cleaned = codex_path.ensure_codex_login_path(
+            user=self.user, bin_dir=str(self.user_bin), apply=True,
+            shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            path_helper_entries_fn=self._helper_ok,
+        )
+        self.assertTrue(cleaned['ok'])
+        self.assertTrue(cleaned['changed'])
+        self.assertFalse((self.paths_d / codex_path.PATHS_D_ENTRY_NAME).exists())
+        self.assertFalse((self.shim_dir / 'codex').exists())
+        after_check = codex_path.ensure_codex_login_path(
+            user=self.user, bin_dir=str(self.user_bin), apply=False,
+            shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            path_helper_entries_fn=self._helper_ok,
+        )
+        self.assertTrue(after_check['ok'])
+
+    def test_rejects_unsafe_paths_and_non_darwin_skips(self):
+        linux = codex_path.ensure_codex_login_path(
+            user=self.user, bin_dir=str(self.user_bin), apply=True,
+            shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Linux',
+        )
+        self.assertTrue(linux['ok'])
+        self.assertEqual(linux['skipped'], 'non_darwin')
+
+        with self.assertRaisesRegex(RuntimeError, 'must stay inside'):
+            codex_path.ensure_codex_login_path(
+                user=self.user, bin_dir=str(self.root / 'outside'), apply=False,
+                shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            )
+        root_user = SimpleNamespace(pw_name='root', pw_uid=0, pw_gid=0, pw_dir='/var/root')
+        with self.assertRaisesRegex(RuntimeError, 'non-root'):
+            codex_path.ensure_codex_login_path(
+                user=root_user, apply=False,
+                shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+            )
+
+        self.shim_dir.mkdir(mode=0o755)
+        (self.shim_dir / 'codex').symlink_to(self.wrapper)
+        with self.assertRaisesRegex(RuntimeError, 'non-regular'):
+            codex_path.ensure_codex_login_path(
+                user=self.user, bin_dir=str(self.user_bin), apply=True,
+                shim_dir=self.shim_dir, paths_d_dir=self.paths_d, system_name='Darwin',
+                path_helper_entries_fn=self._helper_ok,
+            )
+
+    def test_rendered_shim_execution_paths(self):
+        self.shim_dir.mkdir(mode=0o755)
+        shim_file = self.shim_dir / 'codex'
+        vendor_dir = self.root / 'homebrew' / 'bin'
+        vendor_dir.mkdir(parents=True)
+        xdg_dir = self.user_home / 'custom-xdg'
+        xdg_dir.mkdir(parents=True)
+
+        executable(self.user_bin / 'codex', '#!/bin/sh\nprintf "USER_WRAPPER:%s:%s:%s\\n" "$HOME" "${CODEX_HOME:-}" "$*"\n')
+        executable(xdg_dir / 'codex', '#!/bin/sh\nprintf "XDG_WRAPPER:%s\\n" "$*"\n')
+        executable(vendor_dir / 'codex', '#!/bin/sh\nprintf "VENDOR_FALLBACK:%s\\n" "$*"\n')
+
+        text = codex_path.render_system_codex_shim(
+            shim_dir=self.shim_dir,
+            installed_uid=self.real_uid,
+            installed_bin_dir=self.user_bin,
+        )
+        executable(shim_file, text)
+        syntax = subprocess.run(['/bin/sh', '-n', str(shim_file)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        base_path = f'{self.shim_dir}:{vendor_dir}:/usr/bin:/bin'
+        # 1. Normal user $HOME/.local/bin/codex delegation
+        r1 = subprocess.run([str(shim_file), 'exec', 'resume', 'tid 1'], env={'HOME': str(self.user_home), 'CODEX_HOME': '/tmp/ch1', 'PATH': base_path}, capture_output=True, text=True)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r1.stdout.strip(), f'USER_WRAPPER:{self.user_home}:/tmp/ch1:exec resume tid 1')
+
+        # 2. Explicit XDG_BIN_HOME precedence
+        r2 = subprocess.run([str(shim_file), 'resume'], env={'HOME': str(self.user_home), 'XDG_BIN_HOME': str(xdg_dir), 'PATH': base_path}, capture_output=True, text=True)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(r2.stdout.strip(), 'XDG_WRAPPER:resume')
+
+        # 3. Isolated HOME without .local/bin/codex as installed UID delegates to installed_bin_dir while keeping caller HOME/CODEX_HOME
+        iso_home = self.root / 'isolated-home'
+        iso_home.mkdir()
+        r3 = subprocess.run([str(shim_file), 'resume', 'tid-2'], env={'HOME': str(iso_home), 'CODEX_HOME': str(iso_home / '.codex'), 'PATH': base_path}, capture_output=True, text=True)
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(r3.stdout.strip(), f'USER_WRAPPER:{iso_home}:{iso_home / ".codex"}:resume tid-2')
+
+        # 4. Different UID without ~/.local/bin/codex falls through to vendor on PATH
+        other_shim = self.shim_dir / 'codex'
+        executable(other_shim, codex_path.render_system_codex_shim(
+            shim_dir=self.shim_dir,
+            installed_uid=self.real_uid + 99999,
+            installed_bin_dir=self.user_bin,
+        ))
+        r4 = subprocess.run([str(other_shim), '--version'], env={'HOME': str(iso_home), 'PATH': base_path}, capture_output=True, text=True)
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        self.assertEqual(r4.stdout.strip(), 'VENDOR_FALLBACK:--version')
+
+        # 5. Root UID (e.g. sudo keeping HOME) never runs user-owned wrapper; falls through to PATH
+        fake_root_id = self.root / 'fake-id-root'
+        executable(fake_root_id, '#!/bin/sh\necho 0\n')
+        executable(shim_file, codex_path.render_system_codex_shim(
+            shim_dir=self.shim_dir,
+            installed_uid=self.real_uid,
+            installed_bin_dir=self.user_bin,
+            id_bin=str(fake_root_id),
+        ))
+        r5 = subprocess.run([str(shim_file), '--version'], env={'HOME': str(self.user_home), 'XDG_BIN_HOME': str(xdg_dir), 'PATH': base_path}, capture_output=True, text=True)
+        self.assertEqual(r5.returncode, 0, r5.stderr)
+        self.assertEqual(r5.stdout.strip(), 'VENDOR_FALLBACK:--version')
+
+        # 6. No fallback codex on PATH exits 127 without recursion even with repeated/empty PATH segments
+        r6 = subprocess.run([str(shim_file), '--version'], env={'HOME': str(iso_home), 'PATH': f'{self.shim_dir}::{self.shim_dir}:/usr/bin:/bin'}, capture_output=True, text=True)
+        self.assertEqual(r6.returncode, 127)
+        self.assertIn('codex: command not found', r6.stderr)
 
 
 if __name__ == '__main__':
