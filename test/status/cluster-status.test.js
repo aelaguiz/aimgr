@@ -810,7 +810,8 @@ test("Business seats reject a newer workspace-only reading during a rolling upgr
   }));
   const { codex: pool } = buildClusterPools(machines, { nowMs: NOW });
   assert.deepEqual(pool.accountRows.map(r => r.weekUsedPercent), [10, 20]);
-  assert.equal(pool.returns["24h"], 0.1);
+  // Business Premium counts 0.2 Pro Max weeks.
+  assert.ok(Math.abs(pool.returns["24h"] - 0.02) < 1e-10);
   assert.ok(pool.accountRows.every(r => r.memberBound));
 });
 

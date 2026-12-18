@@ -11,9 +11,11 @@ import { summarizePoolPaces } from "./pool-pace.js";
 // Codex team 2026-12-04 (M5 rollout 01a24281: 66,001 weighted tok/% across 7% week
 // vs 1,701 Dec 3-4 fleet promax sessions at 735,383 weighted tok/% -> 0.090).
 // psbrain: pods/executive/cfo/work/2026-11-25-aim-pool-capacity-view/
+// Codex Business Premium (self_serve_business_prolite) is the $100 tier, one fifth of
+// Pro Max, per Amir 2026-12-17 (#pod-leads). Not yet measured from transcripts.
 export const PLAN_WEEK_WEIGHTS = Object.freeze({
   claude: Object.freeze({ max_20x: 1, team: 0.46 }),
-  codex: Object.freeze({ promax: 1, pro: 0.46, team: 0.09 }),
+  codex: Object.freeze({ promax: 1, pro: 0.46, team: 0.09, self_serve_business_prolite: 0.2 }),
 });
 
 const HOUR_MS = 3_600_000;

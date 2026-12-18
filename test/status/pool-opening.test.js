@@ -83,7 +83,8 @@ for (const pool of ["claude", "codex"]) test(`${pool} scheduled history accepts 
   const after = (await report())[pool];
   assert.equal(after.pace4h.joinedAccounts, 1);
   assert.equal(after.pace4h.partial, false);
-  assert.ok(Math.abs(after.pace4h.perDay - .3) < 1e-10);
+  // A Codex Business Premium seat counts 0.2 Pro Max weeks; a Claude Max 20x seat counts 1.
+  assert.ok(Math.abs(after.pace4h.perDay - (pool === "codex" ? .06 : .3)) < 1e-10);
   assert.equal(after.pace.joinedAccounts, 0);
   assert.deepEqual(JSON.parse(await client.get(key)), restored);
   const same = (await report("--record-pace"))[pool];

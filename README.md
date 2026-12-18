@@ -243,8 +243,9 @@ resets over seven days, assuming work can move between eligible accounts.
 A null date with `forecastComputed: true` means no projected depletion during
 those seven days. No fresh rate, a zero rate or no current balance leaves
 `forecastComputed: false`. Mixed pools report `planPaces` in each plan's own
-weeks. The aggregate keeps Claude Team at 0.46 Max 20x weeks and the provisional
-Codex Business comparison at one Pro Max week, marked by `estimatedWeights`.
+weeks. The aggregate keeps Claude Team at 0.46 Max 20x weeks and Codex Business Premium
+at 0.2 Pro Max weeks (the $100 tier, one fifth of Pro Max). A plan with no listed
+weight counts as one week, marked by `estimatedWeights`.
 
 Subscription rows keep `weight` separate from `subscriptionVerified`.
 `providerAllowed` carries explicit permission when reported, otherwise null.
