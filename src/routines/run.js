@@ -36,6 +36,7 @@ import {
   runClaudeRoutineSession,
 } from "./claude.js";
 import { runClaudeCli } from "../targets/claude-runner.js";
+import { captureRoutineCaller } from "../launch-evidence.js";
 
 const PIN_PROMPT = "AIM routine binding check. Do not use tools. Reply exactly AIM_ROUTINE_PIN_OK.";
 
@@ -119,7 +120,8 @@ function configuredReceipt(routine) {
 
 function emitReceipt(context, receipt) {
   if (context.opts.json) {
-    context.stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
+    const { caller, ...publicReceipt } = receipt;
+    context.stdout.write(`${JSON.stringify(publicReceipt, null, 2)}\n`);
     return;
   }
   context.stdout.write(
@@ -601,6 +603,11 @@ export async function launchRoutineOccurrence(context) {
   }
 
   let currentReceipt = baseReceipt;
+  if (occurrence.manual && ["claude", "codex"].includes(routine.agent)) {
+    const caller = await captureRoutineCaller({ homeDir: context.homeDir, env: context.env,
+      fireKey: occurrence.fireKey, readProcesses: context.routineReadProcessesImpl });
+    if (caller) currentReceipt = { ...currentReceipt, caller };
+  }
   try {
     if (routine.agent === "codex") assertCodexMaintenanceClear();
     const listResponse = runJsonSync("herdr", [

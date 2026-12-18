@@ -7,7 +7,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import test from "node:test";
-import { captureLaunch, createLaunchObserver, observeRunningClaudeKeeper, REMOTE_LAUNCH_CONTEXT, sshLaunchContext } from "../src/launch-evidence.js";
+import { captureLaunch, captureRoutineCaller, createLaunchObserver, observeRunningClaudeKeeper, REMOTE_LAUNCH_CONTEXT, sshLaunchContext } from "../src/launch-evidence.js";
 import { readClaudeProcessSession } from "../src/session-owner.js";
 
 const exec = promisify(execFile);
@@ -194,6 +194,66 @@ test("one SSH command can bind independent siblings without rebinding another co
   const stripped = await launch("first shell", {});
   assert.equal(stripped.remote_shell, true);
   assert.equal(stripped.parent_session_id, undefined);
+});
+
+test("manual routine caller requires a verified live ancestor, not inherited or detached IDs", async t => {
+  const homeDir = await temporaryHome(t);
+  const parent = randomUUID(), launchId = randomUUID(), ancestor = 70116;
+  const fireKey = `demo--2026-12-18T01-00+0000--manual-${launchId}`;
+  const dir = path.join(homeDir, ".aimgr", "session-owners", "local-process");
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  await fs.writeFile(path.join(dir, `${ancestor}.json`), JSON.stringify({
+    host: "studio", started: "native birth", runtime: "claude", session_id: parent,
+  }), { mode: 0o600 });
+  const rows = (parentPid, started = "native birth") => async () => new Map([
+    [process.pid, { pid: process.pid, parentPid, executable: "node" }],
+    [ancestor, { pid: ancestor, parentPid: 1, started, executable: "claude" }],
+  ]);
+  const env = { PD_OWNER_COMPANY: "fixture-company", CLAUDE_CODE_SESSION_ID: parent, CLAUDE_PID: String(ancestor) };
+  const options = { homeDir, fireKey, env };
+  assert.deepEqual(await captureRoutineCaller({ ...options, readProcesses: rows(ancestor) }), {
+    host: "studio", launch_id: launchId, fireKey, owner_company: "fixture-company", parent_host: "studio",
+    parent_session_id: parent, parent_runtime: "claude", parent_source: "local_process",
+  });
+  assert.equal(await captureRoutineCaller({ ...options, readProcesses: rows(1) }), null);
+  assert.equal(await captureRoutineCaller({ ...options, readProcesses: rows(ancestor, "reused pid") }), null);
+  assert.equal(await captureRoutineCaller({ ...options, fireKey: "demo--2026-12-18T01-00+0000", readProcesses: rows(ancestor) }), null);
+  assert.equal(await captureRoutineCaller({ ...options, async readProcesses() { throw new Error("unavailable"); } }), null);
+});
+
+test("manual routine SSH caller shares the native launch nonce binding and cannot be replayed in another command", async t => {
+  const homeDir = await temporaryHome(t);
+  const parent = randomUUID(), requestId = randomUUID(), launchId = randomUUID();
+  const fireKey = `demo--2026-12-18T01-00+0000--manual-${launchId}`;
+  const request = { transport: "ssh", launch_id: requestId, request_id: requestId,
+    host: "studio", parent_host: "m5", parent_runtime: "codex", parent_session_id: parent,
+    sent_at: new Date().toISOString(), owner_company: "fixture-company" };
+  const env = { SSH_CONNECTION: "192.0.2.1 10 192.0.2.2 22", [REMOTE_LAUNCH_CONTEXT]: JSON.stringify(request) };
+  const shell = 70117, sshd = 70118;
+  const rows = started => async () => new Map([
+    [process.pid, { pid: process.pid, parentPid: shell, started: "invocation", executable: "node" }],
+    [shell, { pid: shell, parentPid: sshd, started, executable: "-zsh" }],
+    [sshd, { pid: sshd, parentPid: 1, started: "connection", executable: "/usr/libexec/sshd-session: test@pts/2" }],
+  ]);
+  const options = { homeDir, fireKey, env, readProcesses: rows("first shell") };
+  assert.equal(await captureRoutineCaller({ ...options, env: { SSH_CONNECTION: env.SSH_CONNECTION } }), null);
+  assert.equal(await captureRoutineCaller({ ...options, env: { [REMOTE_LAUNCH_CONTEXT]: env[REMOTE_LAUNCH_CONTEXT] } }), null);
+  assert.equal(await captureRoutineCaller({ ...options, env: { ...env, CODEX_THREAD_ID: randomUUID() } }), null);
+  assert.equal(await captureRoutineCaller({ ...options, env: { ...env, PD_OWNER_COMPANY: "other-company" } }), null);
+  assert.equal(await captureRoutineCaller({ ...options, env: { ...env,
+    [REMOTE_LAUNCH_CONTEXT]: JSON.stringify({ ...request, transport: undefined }) } }), null);
+  const captured = await captureRoutineCaller(options);
+  assert.deepEqual(captured, { host: "studio", launch_id: launchId, fireKey, parent_session_id: parent,
+    parent_runtime: "codex", parent_host: "m5", parent_source: "remote", remote_transport: "ssh",
+    remote_launch_id: launchId, remote_request_id: requestId, parent_requested_at: request.sent_at,
+    parent_company: "fixture-company" });
+  const context = captureLaunch({ homeDir, env, runtime: "codex", mode: "headless" });
+  const sessionId = randomUUID();
+  createLaunchObserver(context, { readProcesses: options.readProcesses })({ sessionId, bindingEvidence: "codex_rollout_fd" });
+  const native = await readWhenWritten(evidenceFile(context, sessionId));
+  assert.equal(native.parent_session_id, parent);
+  assert.equal(native.remote_request_id, requestId);
+  assert.equal(await captureRoutineCaller({ ...options, readProcesses: rows("different shell") }), null);
 });
 
 test("SSH producer leaves a destination or caller unresolved without matching evidence", async t => {

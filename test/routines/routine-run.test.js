@@ -2,6 +2,7 @@ import test from "node:test";
 import { CODEX_TEST_ENVIRONMENT, readCodexTestEnvironment } from "../helpers/codex-local.js";
 import { codexAccountPaths } from "../../src/privacy/codex-account-state.js";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -150,6 +151,73 @@ test("manual routine runs use unique fire keys while overlap still creates no se
   assert.notEqual(second.fireKey, first.fireKey);
   assert.equal(calls.filter((call) => call.command === "herdr").length, 3);
   assert.equal(receiptFiles(home).length, 2);
+});
+
+test("manual Claude and Codex dispatches preserve their verified caller privately before the worker starts", async t => {
+  for (const definition of [claudeDefinition, codexDefinition]) {
+    const home = mkTempHome();
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    configure(home, definition(home));
+    fs.mkdirSync(path.join(home, ".devcluster"));
+    fs.writeFileSync(path.join(home, ".devcluster", "machine"), "studio\n");
+    const parent = randomUUID(), ancestor = 70119;
+    const registry = path.join(home, ".aimgr", "session-owners", "local-process");
+    fs.mkdirSync(registry, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(registry, `${ancestor}.json`), JSON.stringify({
+      host: "studio", started: "native birth", session_id: parent, runtime: "codex",
+    }), { mode: 0o600 });
+    const spawn = fakeParentSpawn([], home);
+    const output = JSON.parse(await runCli(["routine", "run", "demo", "--manual", "--json", "--home", home], {
+      env: { HOME: home },
+      routineAimCommand: ["fake-aim"],
+      routineWorkspaceMoveImpl: fakeWorkspaceMove,
+      routineReadProcessesImpl: async () => new Map([
+        [process.pid, { pid: process.pid, parentPid: ancestor }],
+        [ancestor, { pid: ancestor, parentPid: 1, started: "native birth" }],
+      ]),
+      spawnSyncImpl(command, args) {
+        if (command === "herdr" && args.includes("run")) {
+          const [file] = receiptFiles(home);
+          const receipt = JSON.parse(fs.readFileSync(file, "utf8"));
+          assert.deepEqual(receipt.caller, {
+            fireKey: receipt.fireKey, launch_id: receipt.fireKey.split("--manual-").at(-1), host: "studio",
+            parent_session_id: parent, parent_runtime: "codex", parent_host: "studio", parent_source: "local_process",
+          });
+          assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+          assert.equal(args.at(-1).includes(parent), false);
+        }
+        return spawn(command, args);
+      },
+    }));
+    assert.equal(output.outcome, "queued");
+    assert.equal(Object.hasOwn(output, "caller"), false);
+    assert.equal(JSON.stringify(output).includes(parent), false);
+  }
+});
+
+test("routine caller observation is optional for manual native dispatches and skipped for scheduled or Prime dispatches", async t => {
+  for (const [definition, manual, expectedReads] of [
+    [claudeDefinition, true, 1], [codexDefinition, false, 0], [routineDefinition, true, 0],
+  ]) {
+    const home = mkTempHome();
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    configure(home, definition(home));
+    let reads = 0;
+    const output = JSON.parse(await runCli([
+      "routine", "run", "demo", ...(manual ? ["--manual"] : []), "--json", "--home", home,
+    ], {
+      env: { HOME: home, CODEX_THREAD_ID: randomUUID() },
+      routineNow: new Date(2026, 7, 15, 7, 0, 0),
+      routineAimCommand: ["fake-aim"],
+      routineWorkspaceMoveImpl: fakeWorkspaceMove,
+      spawnSyncImpl: fakeParentSpawn([], home),
+      async routineReadProcessesImpl() { reads++; throw new Error("process table unavailable"); },
+    }));
+    assert.equal(output.outcome, "queued");
+    assert.equal(reads, expectedReads);
+    const disk = JSON.parse(fs.readFileSync(output.receiptPath, "utf8"));
+    assert.equal(Object.hasOwn(disk, "caller"), false);
+  }
 });
 
 test("late scheduled fire writes a missed receipt without selecting an account or creating a Space", async () => {

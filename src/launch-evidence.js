@@ -185,17 +185,63 @@ async function localProcessParent(home, processes, host, detached) {
   return null;
 }
 
-async function localCaller(context, rows, parents, host, includeExplicit) {
+async function localCaller(context, rows, parents, host, includeExplicit, allowDetached = true) {
   const { homeDir, parentEnv, remote, claudePid } = context;
   let local = await localProcessParent(homeDir, parents, host);
   const candidates = environmentParents(parentEnv, host, includeExplicit);
-  if (!local && !remote && candidates.length === 2 && parentEnv.CLAUDE_CODE_SESSION_ID && parentEnv.CODEX_THREAD_ID) {
+  if (allowDetached && !local && !remote && candidates.length === 2 && parentEnv.CLAUDE_CODE_SESSION_ID && parentEnv.CODEX_THREAD_ID) {
     const live = rows?.get(Number(claudePid));
     if (live) local = await localProcessParent(homeDir, [live], host, {
       claude: parentEnv.CLAUDE_CODE_SESSION_ID.toLowerCase(), codex: parentEnv.CODEX_THREAD_ID.toLowerCase(),
     });
   }
   return { local, candidates };
+}
+
+async function callerEvidenceForLaunch(context, hosts, rows, allowDetached = true) {
+  const { isRemoteShell, sshConnection, remote, ownerCompany } = context;
+  const parents = ancestors(rows);
+  const { local, candidates } = await localCaller(context, rows, parents, hosts.host, true, allowDetached);
+  const current = rows?.get(process.pid);
+  const sshd = parents.findIndex(info => /(?:^|\/)sshd(?:-session)?(?:: .+)?$/.test(info.executable));
+  return { ...hosts, local, candidates, remoteShell: isRemoteShell || sshd >= 0,
+    sshScope: sshCommandScope(current, parents, sshd, matching(sshConnection, /^[0-9a-f]{64}$/)),
+    remote: remoteClaim(remote, hosts.host, ownerCompany, sshConnection) };
+}
+
+// A transported shell can start independent siblings. Bind the sender's
+// nonce to the actual SSH command once, then identify each dispatch separately.
+async function claimSshCaller({ homeDir, host, launchId, sshScope, forwarded }) {
+  if (!sshScope) return null;
+  const claim = path.join(homeDir, ...HOME_STATE, "remote-caller", `${forwarded.remote_launch_id}.json`);
+  const binding = { host, ssh_scope: sshScope, ...forwarded };
+  const claimed = await atomicJson(claim, binding);
+  const previous = claimed ? null : await privateJson(claim).catch(() => null);
+  if (claimed || Object.keys(binding).every(key => previous?.[key] === binding[key])) {
+    return { ...forwarded, remote_request_id: forwarded.remote_request_id ?? forwarded.remote_launch_id,
+      remote_launch_id: launchId };
+  }
+  return null;
+}
+
+// Routine dispatch and its Herdr worker have different process ancestry.
+// Capture the proven caller while the original command is still present.
+export async function captureRoutineCaller({ homeDir, env, fireKey, readProcesses = processTable }) {
+  const launchId = typeof fireKey === "string" && fireKey.split("--manual-").at(-1);
+  if (!matching(launchId, UUID) || !fireKey.endsWith(`--manual-${launchId}`)) return null;
+  try {
+    const context = captureLaunch({ homeDir, env });
+    const hosts = await localHost(homeDir);
+    const evidence = await callerEvidenceForLaunch(context, hosts, await readProcesses(), false);
+    const { host, fleetHost, local, candidates, remote: forwarded, sshScope } = evidence;
+    let parent = local?.parent;
+    if (!parent && fleetHost && !candidates.length && forwarded?.remote_transport === "ssh") {
+      parent = await claimSshCaller({ homeDir, host, launchId, sshScope, forwarded });
+    }
+    if (!parent) return null;
+    return { host, launch_id: launchId, fireKey,
+      ...(context.ownerCompany ? { owner_company: context.ownerCompany } : {}), ...parent };
+  } catch { return null; } // Attribution cannot block dispatch.
 }
 
 export async function sshLaunchContext({ targetHost, requestId = randomUUID(), env = process.env, homeDir = os.homedir(),
@@ -454,7 +500,7 @@ export function captureLaunch({ runtime, env = process.env, parentEnv = env, hom
 
 export function createLaunchObserver(context, { readProcesses = processTable } = {}) {
   const { launchId, runtime, homeDir, launchedAtMs, terminal, mode, operation, launchKind, ownerCompany,
-    ownerDeclared, scope, approvalPrefix, isRemoteShell, sshConnection, podInteractive, remote,
+    ownerDeclared, scope, approvalPrefix, podInteractive,
     serviceName, probeAttemptId } = context;
   const pending = new Set();
   let hostEvidence, processEvidence, callerEvidence;
@@ -462,13 +508,7 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
   const getCallerEvidence = () => callerEvidence ??= (async () => {
     const hosts = await getHostEvidence();
     const rows = await (processEvidence ??= readProcesses().catch(() => null));
-    const parents = ancestors(rows);
-    const { local, candidates } = await localCaller(context, rows, parents, hosts.host);
-    const current = rows?.get(process.pid);
-    const sshd = parents.findIndex(info => /(?:^|\/)sshd(?:-session)?(?:: .+)?$/.test(info.executable));
-    return { ...hosts, local, candidates, remoteShell: isRemoteShell || sshd >= 0,
-      sshScope: sshCommandScope(current, parents, sshd, matching(sshConnection, /^[0-9a-f]{64}$/)),
-      remote: remoteClaim(remote, hosts.host, ownerCompany, sshConnection) };
+    return callerEvidenceForLaunch(context, hosts, rows);
   })();
   return function observe({ sessionId, bindingEvidence, parentThreadId, pid, fileId, rolloutStem,
     createdAtMs, operation: actualOperation = operation } = {}) {
@@ -492,21 +532,10 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
       let parent = parentConflict ? null : verifiedLocal || localClaims[0] || null;
       const nowMs = Date.now();
       if (!parent && !parentConflict && forwarded?.parent_session_id !== id && forwarded) {
-        const claim = path.join(homeDir, ...HOME_STATE, "remote-caller", `${forwarded.remote_launch_id}.json`);
-        // A transported shell can start independent siblings. Bind the
-        // sender's nonce to the actual SSH command once. Each observed native
-        // child then consumes the context under that invocation's own ID.
         if (forwarded.remote_transport === "ssh") {
-          if (sshScope) {
-            const binding = { host, ssh_scope: sshScope, ...forwarded };
-            const claimed = await atomicJson(claim, binding);
-            const previous = claimed ? null : await privateJson(claim).catch(() => null);
-            if (claimed || Object.keys(binding).every(key => previous?.[key] === binding[key])) {
-              parent = { ...forwarded, remote_request_id: forwarded.remote_request_id ?? forwarded.remote_launch_id,
-                remote_launch_id: launchId };
-            }
-          }
+          parent = await claimSshCaller({ homeDir, host, launchId, sshScope, forwarded });
         } else {
+          const claim = path.join(homeDir, ...HOME_STATE, "remote-caller", `${forwarded.remote_launch_id}.json`);
           const claimed = await atomicJson(claim, { launch_id: launchId, session_id: id, runtime, host,
             recorded_at: new Date(nowMs).toISOString(), ...forwarded });
           const previous = claimed ? null : await privateJson(claim).catch(() => null);
