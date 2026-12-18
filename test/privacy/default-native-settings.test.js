@@ -678,8 +678,9 @@ test("macOS Codex login hook routes login Bash/sh to managed wrapper while prese
   assert.equal(optOutApply.skipped, "user_opt_out");
   assert.equal(fs.readFileSync(path.join(m5Home, ".profile"), "utf8"), commented);
 
-  // 5. Managed policy teardown removes managed hook files and empty AI-Manager-created ~/.profile cleanly.
-  const tearHome = path.join(root, "teardown-home");
+  // 5. Managed policy teardown round trips:
+  //    (a) Unchanged AI-Manager-created ~/.profile with creation proof -> unlinked cleanly.
+  const tearHome = path.join(root, "teardown-created-home");
   const tearBin = path.join(tearHome, ".local", "bin");
   fs.mkdirSync(tearBin, { recursive: true });
   await ensureNativeCodexCommandWrapper({
@@ -689,7 +690,7 @@ test("macOS Codex login hook routes login Bash/sh to managed wrapper while prese
     homeDir: tearHome, binDir: tearBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
   });
   assert.equal(fs.existsSync(path.join(tearHome, ".profile")), true);
-  // Remove managed wrapper (simulating managed_policy disallowing "never").
+  assert.equal(fs.existsSync(path.join(tearHome, ".config", "aimgr", "codex-login-state.json")), true);
   fs.unlinkSync(path.join(tearBin, "codex"));
   assert.equal((await ensureNativeCodexLoginHook({
     homeDir: tearHome, binDir: tearBin, apply: false, platform: "darwin", probeLoginCodex: simProbe,
@@ -701,7 +702,114 @@ test("macOS Codex login hook routes login Bash/sh to managed wrapper while prese
   assert.equal(torn.removed, true);
   assert.equal(fs.existsSync(path.join(tearHome, ".profile")), false);
   assert.equal(fs.existsSync(path.join(tearHome, ".config", "aimgr", "codex-login.sh")), false);
+  assert.equal(fs.existsSync(path.join(tearHome, ".config", "aimgr", "codex-login-state.json")), false);
   assert.equal(fs.existsSync(path.join(tearHome, ".config", "aimgr", "codex-bin", "codex")), false);
+
+  //    (b) Pre-existing empty, whitespace-only, missing-final-newline, and trailing-newline startup files
+  //        preserve exact original bytes on teardown and are NEVER unlinked.
+  for (const [label, fileName, originalBytes] of [
+    ["preexisting-empty", ".profile", ""],
+    ["preexisting-spaces-no-nl", ".profile", "   "],
+    ["preexisting-spaces-nl", ".profile", "  \n"],
+    ["preexisting-no-final-nl", ".profile", "export FOO=1"],
+    ["preexisting-with-final-nl", ".profile", "export FOO=1\n"],
+    ["preexisting-bash-profile-no-nl", ".bash_profile", 'export BAR="keep"'],
+  ]) {
+    const h = path.join(root, `rt-${label}`);
+    const b = path.join(h, ".local", "bin");
+    fs.mkdirSync(b, { recursive: true });
+    const sf = path.join(h, fileName);
+    fs.writeFileSync(sf, originalBytes, { mode: 0o640 });
+    await ensureNativeCodexCommandWrapper({
+      homeDir: h, binDir: b, apply: true, pathEnv: fakeVendorBin, fallbackPaths: [], etcDirectory: etcDir,
+    });
+    const app = await ensureNativeCodexLoginHook({
+      homeDir: h, binDir: b, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+    });
+    assert.equal(app.ok, true, label);
+    assert.equal(app.startupFile, sf, label);
+    fs.unlinkSync(path.join(b, "codex"));
+    const rem = await ensureNativeCodexLoginHook({
+      homeDir: h, binDir: b, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+    });
+    assert.equal(rem.ok, true, label);
+    assert.equal(fs.existsSync(sf), true, `${label}: pre-existing file must never be unlinked`);
+    assert.equal(fs.readFileSync(sf, "utf8"), originalBytes, `${label}: exact original bytes must round-trip`);
+    assert.equal(fs.statSync(sf).mode & 0o777, 0o640, `${label}: mode preserved`);
+    assert.equal((await ensureNativeCodexLoginHook({
+      homeDir: h, binDir: b, apply: false, platform: "darwin", probeLoginCodex: simProbe,
+    })).ok, true, `${label}: check clean after teardown`);
+  }
+
+  //    (c) AI-Manager-created ~/.profile edited by user afterward (even adding a single newline) is NOT unlinked.
+  const editedHome = path.join(root, "teardown-edited-created");
+  const editedBin = path.join(editedHome, ".local", "bin");
+  fs.mkdirSync(editedBin, { recursive: true });
+  await ensureNativeCodexCommandWrapper({
+    homeDir: editedHome, binDir: editedBin, apply: true, pathEnv: fakeVendorBin, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  await ensureNativeCodexLoginHook({
+    homeDir: editedHome, binDir: editedBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  const editedProfile = path.join(editedHome, ".profile");
+  fs.appendFileSync(editedProfile, "\nexport AFTER_EDIT=1");
+  fs.unlinkSync(path.join(editedBin, "codex"));
+  await ensureNativeCodexLoginHook({
+    homeDir: editedHome, binDir: editedBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(fs.existsSync(editedProfile), true);
+  assert.equal(fs.readFileSync(editedProfile, "utf8"), "\nexport AFTER_EDIT=1");
+
+  //    (d) Without creation proof (missing codex-login-state.json), teardown strips the intact block and NEVER unlinks.
+  const noProofHome = path.join(root, "teardown-no-proof");
+  const noProofBin = path.join(noProofHome, ".local", "bin");
+  fs.mkdirSync(noProofBin, { recursive: true });
+  await ensureNativeCodexCommandWrapper({
+    homeDir: noProofHome, binDir: noProofBin, apply: true, pathEnv: fakeVendorBin, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  await ensureNativeCodexLoginHook({
+    homeDir: noProofHome, binDir: noProofBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  fs.unlinkSync(path.join(noProofHome, ".config", "aimgr", "codex-login-state.json"));
+  fs.unlinkSync(path.join(noProofBin, "codex"));
+  await ensureNativeCodexLoginHook({
+    homeDir: noProofHome, binDir: noProofBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(fs.existsSync(path.join(noProofHome, ".profile")), true);
+  assert.equal(fs.readFileSync(path.join(noProofHome, ".profile"), "utf8"), "");
+
+  //    (e) Partial or user-modified managed block is left byte-for-byte untouched on teardown.
+  const partialHome = path.join(root, "teardown-partial-block");
+  const partialBin = path.join(partialHome, ".local", "bin");
+  fs.mkdirSync(partialBin, { recursive: true });
+  const partialProfile = path.join(partialHome, ".profile");
+  const partialContent = '# Managed by AI Manager: codex-login-path-v1 (comment out to opt out)\n# [ ! -r "$HOME/.config/aimgr/codex-login.sh" ] || . "$HOME/.config/aimgr/codex-login.sh"\n';
+  fs.writeFileSync(partialProfile, partialContent);
+  const partialRes = await ensureNativeCodexLoginHook({
+    homeDir: partialHome, binDir: partialBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(partialRes.ok, true);
+  assert.equal(fs.readFileSync(partialProfile, "utf8"), partialContent);
+
+  //    (f) Pre-existing file with missing final newline where user later appended a line after the managed block
+  //        keeps the newline separator so user lines are never glued together on teardown.
+  const midHome = path.join(root, "teardown-middle-block");
+  const midBin = path.join(midHome, ".local", "bin");
+  fs.mkdirSync(midBin, { recursive: true });
+  const midProfile = path.join(midHome, ".profile");
+  fs.writeFileSync(midProfile, "export FIRST=1");
+  await ensureNativeCodexCommandWrapper({
+    homeDir: midHome, binDir: midBin, apply: true, pathEnv: fakeVendorBin, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  await ensureNativeCodexLoginHook({
+    homeDir: midHome, binDir: midBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  fs.appendFileSync(midProfile, "export SECOND=2\n");
+  fs.unlinkSync(path.join(midBin, "codex"));
+  await ensureNativeCodexLoginHook({
+    homeDir: midHome, binDir: midBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(fs.readFileSync(midProfile, "utf8"), "export FIRST=1\nexport SECOND=2\n");
 
   // 6. Non-Darwin skips cleanly with zero writes.
   const linuxRes = await ensureNativeCodexLoginHook({
