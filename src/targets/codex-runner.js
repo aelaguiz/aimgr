@@ -237,6 +237,7 @@ export async function runCodexInteractive({
   }
   const transport = ownedAppServer ? superviseCodexAppServerStdio({ input: stdin, output: stdout, child,
     entry: invocation.entries.at(-1), flush: invocation.flushSettings, onError,
+    defaultApprovalPolicy: invocation.defaultApprovalPolicy,
     onThread({ sessionId, operation, requestedAtMs }) {
       // One server can accept requests from several callers. Its native
       // response names the executing thread, while its shell proves no caller.

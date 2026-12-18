@@ -149,7 +149,14 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       skillsSupervisor = superviseCodexBuildSkills({ account: effectiveAccount });
     }
     const managed = inspectManagedPolicy({ artifact, credential: local.credential });
-    const defaultConfigArgs = codexManagedAllowsApprovalPolicy(managed, "never")
+    const hasExplicitProfile = parsedArgs.profile !== null
+      || parsedArgs.config.some(value => /^\s*["']?profile["']?\s*=/.test(value));
+    const callerOverridesApprovalPolicy = parsedArgs.optionSpans.some(span => span.kind === "approval")
+      || parsedArgs.config.some(value => /^\s*["']?approval_policy["']?\s*(?:=|\.)/.test(value));
+    const allowsNever = codexManagedAllowsApprovalPolicy(managed, "never");
+    const shouldDefaultApprovalPolicy = allowsNever && !callerOverridesApprovalPolicy && !hasExplicitProfile;
+    const defaultApprovalPolicy = shouldDefaultApprovalPolicy ? "never" : null;
+    const defaultConfigArgs = shouldDefaultApprovalPolicy
       ? [...baseDefaultArgs, "-c", 'approval_policy="never"']
       : baseDefaultArgs;
     const retired = effectiveEnv.POD_RETIRED_SKILLS;
@@ -228,7 +235,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       String(denied.length), ...denied, "--", ...parsedArgs.args];
     let closed = false, startedAt, endedAt;
     return { command: artifact.launcher, args: nativeArgs, artifact, prepared: effectiveAccount, entries, inputs, parsedArgs,
-      environment: environmentValues, environmentFd,
+      defaultApprovalPolicy, environment: environmentValues, environmentFd,
       // A privileged entry receives only fixed bootstrap variables. All user
       // tool environment crosses the unlinked descriptor after policy entry.
       // Keep original process cwd for native argument semantics. A requested

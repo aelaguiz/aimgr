@@ -335,10 +335,10 @@ test("default approval_policy=never applies across profiles, resume, modelOnly a
   const artifact = { command: "/synthetic/codex", launcher: "/synthetic/launcher", artifactSet: "c".repeat(64),
     version: "0.177.1", policy, readPaths: [], stateIO: fileURLToPath(new URL("../../native/codex/state_io.py", import.meta.url)) };
 
-  const runCase = async ({ args = [], modelOnly = false, managed = { files: [], documents: [{ value: {} }, { value: {} }, { value: {} }, { value: {} }] }, env = {} }) => {
+  const runCase = async ({ args = [], modelOnly = false, ownedAppServer = false, managed = { files: [], documents: [{ value: {} }, { value: {} }, { value: {} }, { value: {} }] }, env = {} }) => {
     let seenConfig = null;
     const inv = await prepareCodexNativeInvocation({
-      prepared, homeDir, cwd: homeDir, args, modelOnly, environment,
+      prepared, homeDir, cwd: homeDir, args, modelOnly, ownedAppServer, environment,
       env: { HOME: homeDir, PATH: "/usr/bin:/bin", ...env },
       admitArtifact: () => artifact,
       inspectManagedPolicy: () => managed,
@@ -348,17 +348,27 @@ test("default approval_policy=never applies across profiles, resume, modelOnly a
       },
     });
     const nativeArgs = inv.args.slice(inv.args.indexOf("--") + 1);
+    const defaultApprovalPolicy = inv.defaultApprovalPolicy;
     await inv.close();
-    return { nativeArgs, seenConfig, parsedArgs: inv.parsedArgs };
+    return { nativeArgs, seenConfig, parsedArgs: inv.parsedArgs, defaultApprovalPolicy };
   };
 
-  // Profile and resume get -c approval_policy="never" without altering sandbox.
-  for (const args of [["-p", "askprof"], ["resume", "019a0000-0000-7000-8000-000000000001"], ["exec", "hi"]]) {
-    const { nativeArgs, seenConfig, parsedArgs } = await runCase({ args });
+  // Default resume, exec, and plain launches get -c approval_policy="never" without altering sandbox.
+  for (const args of [[], ["resume", "019a0000-0000-7000-8000-000000000001"], ["exec", "hi"]]) {
+    const { nativeArgs, seenConfig, parsedArgs, defaultApprovalPolicy } = await runCase({ args });
     assert.ok(seenConfig.includes('approval_policy="never"'), JSON.stringify(args));
     assert.equal(parsedArgs.harness.sandbox, undefined);
+    assert.equal(defaultApprovalPolicy, "never");
     const idx = nativeArgs.indexOf('approval_policy="never"');
     assert.ok(idx > 0 && nativeArgs[idx - 1] === "-c");
+  }
+
+  // Explicit named profiles (-p / --profile / -c profile=...) are NOT overwritten by a CLI -c override.
+  for (const args of [["-p", "askprof"], ["--profile", "askprof", "resume", "019a0000-0000-7000-8000-000000000001"], ["-c", 'profile="askprof"']]) {
+    const { nativeArgs, seenConfig, defaultApprovalPolicy } = await runCase({ args });
+    assert.equal(seenConfig.includes('approval_policy="never"'), false, JSON.stringify(args));
+    assert.equal(nativeArgs.includes('approval_policy="never"'), false, JSON.stringify(args));
+    assert.equal(defaultApprovalPolicy, null);
   }
 
   // modelOnly keeps read-only sandbox and includes default approval_policy="never".
@@ -366,16 +376,24 @@ test("default approval_policy=never applies across profiles, resume, modelOnly a
   assert.ok(modelOnlyRun.nativeArgs.includes('approval_policy="never"'));
   assert.ok(modelOnlyRun.nativeArgs.includes("-s") && modelOnlyRun.nativeArgs.includes("read-only"));
 
-  // Explicit --approve-for-me / -c approval_policy="on-request" retain later native precedence.
+  // Explicit policy flags and config overrides (string or structured) are preserved without prepending -c approval_policy="never".
   const explicitOverride = await runCase({ args: ["-c", 'approval_policy="on-request"'] });
   assert.deepEqual(explicitOverride.seenConfig, [
     'mcp_oauth_credentials_store="file"',
-    'approval_policy="never"',
     'approval_policy="on-request"',
   ]);
+  assert.equal(explicitOverride.defaultApprovalPolicy, null);
+  const structuredOverride = await runCase({ args: ["-c", "approval_policy={granular={sandbox_approval=true}}"] });
+  assert.equal(structuredOverride.seenConfig.includes('approval_policy="never"'), false);
+  assert.equal(structuredOverride.defaultApprovalPolicy, null);
+  const flagOverride = await runCase({ args: ["-a", "on-request"] });
+  assert.equal(flagOverride.seenConfig.includes('approval_policy="never"'), false);
+  assert.equal(flagOverride.defaultApprovalPolicy, null);
   const approveForMe = await runCase({ args: ["--approve-for-me"] });
-  assert.ok(approveForMe.seenConfig.indexOf('approval_policy="never"') < approveForMe.seenConfig.indexOf('approval_policy="on-request"'));
+  assert.equal(approveForMe.seenConfig.includes('approval_policy="never"'), false);
+  assert.ok(approveForMe.seenConfig.includes('approval_policy="on-request"'));
   assert.ok(approveForMe.seenConfig.includes('approvals_reviewer="auto_review"'));
+  assert.equal(approveForMe.defaultApprovalPolicy, null);
 
   // Managed requirements excluding "never" preserve administrator restriction.
   const restricted = await runCase({
@@ -392,4 +410,26 @@ test("default approval_policy=never applies across profiles, resume, modelOnly a
   });
   assert.equal(restricted.seenConfig.includes('approval_policy="never"'), false);
   assert.equal(restricted.nativeArgs.includes('approval_policy="never"'), false);
+  assert.equal(restricted.defaultApprovalPolicy, null);
+
+  // Owned app-server carries defaultApprovalPolicy="never" unless CLI or managed policy overrides it.
+  const appServerDefault = await runCase({ args: ["app-server"], ownedAppServer: true });
+  assert.equal(appServerDefault.defaultApprovalPolicy, "never");
+  assert.ok(appServerDefault.nativeArgs.includes('approval_policy="never"'));
+  const appServerExplicit = await runCase({ args: ["-c", 'approval_policy="on-request"', "app-server"], ownedAppServer: true });
+  assert.equal(appServerExplicit.defaultApprovalPolicy, null);
+  const appServerRestricted = await runCase({
+    args: ["app-server"],
+    ownedAppServer: true,
+    managed: {
+      files: [],
+      documents: [
+        { source: "/etc/codex/managed_config.toml", value: {} },
+        { source: "/etc/codex/requirements.toml", value: { allowed_approval_policies: ["on-request"] } },
+        { source: "forced config", value: {} },
+        { source: "forced requirements", value: {} },
+      ],
+    },
+  });
+  assert.equal(appServerRestricted.defaultApprovalPolicy, null);
 });

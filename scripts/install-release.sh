@@ -115,6 +115,6 @@ fi
 /usr/bin/python3 -I "$release/scripts/follow-release.py" "$bin_dir" "$runtime_root"
 
 # 6. Default non-prompting permissions for native claude and codex.
-"$node_bin" "$release/scripts/ensure-default-settings.mjs" --apply
+"$node_bin" "$release/scripts/ensure-default-settings.mjs" --apply --bin-dir "$bin_dir"
 
 say "AI Manager ${commit:0:12} installed from $repo"

@@ -6,7 +6,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  CODEX_WRAPPER_MARKER,
   ensureNativeClaudeDefaultSettings,
+  ensureNativeCodexCommandWrapper,
   ensureNativeCodexDefaultSettings,
   ensureNativeDefaultSettings,
 } from "../../src/privacy/default-native-settings.js";
@@ -21,17 +23,18 @@ test("missing native settings fail check, are created by apply, and repeat apply
   const etcDir = path.join(homeDir, "etc");
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
 
-  const before = await ensureNativeDefaultSettings({ homeDir, apply: false, etcDirectory: etcDir });
+  const before = await ensureNativeDefaultSettings({ homeDir, apply: false, etcDirectory: etcDir, pathEnv: "", fallbackPaths: [] });
   assert.equal(before.ok, false);
   assert.equal(before.claude.ok, false);
   assert.equal(before.codex.ok, false);
 
-  const applied = await ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
+  const applied = await ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir, pathEnv: "", fallbackPaths: [] });
   assert.equal(applied.ok, true);
   assert.equal(applied.claude.changed, true);
   assert.equal(applied.claude.created, true);
   assert.equal(applied.codex.changed, true);
   assert.equal(applied.codex.created, true);
+  assert.equal(applied.codexWrapper.skipped, "codex_not_found");
 
   const claudePath = path.join(homeDir, ".claude", "settings.json");
   const codexPath = path.join(homeDir, ".codex", "config.toml");
@@ -44,14 +47,14 @@ test("missing native settings fail check, are created by apply, and repeat apply
 
   const claudeIno = fs.statSync(claudePath).ino;
   const codexIno = fs.statSync(codexPath).ino;
-  const again = await ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
+  const again = await ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir, pathEnv: "", fallbackPaths: [] });
   assert.equal(again.ok, true);
   assert.equal(again.claude.changed, false);
   assert.equal(again.codex.changed, false);
   assert.equal(fs.statSync(claudePath).ino, claudeIno);
   assert.equal(fs.statSync(codexPath).ino, codexIno);
 
-  const checked = await ensureNativeDefaultSettings({ homeDir, apply: false, etcDirectory: etcDir });
+  const checked = await ensureNativeDefaultSettings({ homeDir, apply: false, etcDirectory: etcDir, pathEnv: "", fallbackPaths: [] });
   assert.equal(checked.ok, true);
 });
 
@@ -96,7 +99,7 @@ test("existing Claude and Codex user settings preserve rules, sandbox, profiles,
   ].join("\n");
   fs.writeFileSync(codexPath, initialToml, { mode: 0o640 });
 
-  const applied = await ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
+  const applied = await ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir, pathEnv: "", fallbackPaths: [] });
   assert.equal(applied.ok, true);
   assert.equal(applied.claude.changed, true);
   assert.equal(applied.codex.changed, true);
@@ -309,4 +312,142 @@ test("CLI script --check and --apply work cleanly on an isolated home", t => {
   });
   assert.equal(checkAfter.status, 0, checkAfter.stderr);
   assert.equal(JSON.parse(checkAfter.stdout).ok, true);
+});
+
+test("bare Codex command wrapper covers Homebrew-absent, symlinked, and Linux NVM-wrapper layouts without modifying targets", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-codex-wrapper-")));
+  const etcDir = path.join(root, "etc");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const fakeBin = path.join(root, "homebrew", "bin");
+  fs.mkdirSync(fakeBin, { recursive: true });
+  const fakeCodex = path.join(fakeBin, "codex");
+  const fakeCodexBody = `#!/bin/sh\nprintf '%s\\n' "$@"\n`;
+  fs.writeFileSync(fakeCodex, fakeCodexBody, { mode: 0o755 });
+  const fakeIno = fs.statSync(fakeCodex).ino;
+
+  // 1. M5 / mini-1..5 / old-m1 layout: ~/.local/bin/codex absent, Homebrew codex on PATH.
+  const m5Home = path.join(root, "m5-home");
+  const m5Bin = path.join(m5Home, ".local", "bin");
+  fs.mkdirSync(m5Home, { recursive: true });
+  const m5Before = await ensureNativeCodexCommandWrapper({
+    homeDir: m5Home, binDir: m5Bin, apply: false, pathEnv: fakeBin, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  assert.equal(m5Before.ok, false);
+  const m5Applied = await ensureNativeCodexCommandWrapper({
+    homeDir: m5Home, binDir: m5Bin, apply: true, pathEnv: fakeBin, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  assert.equal(m5Applied.ok, true);
+  assert.equal(m5Applied.changed, true);
+  assert.equal(m5Applied.target, fakeCodex);
+  assert.equal(fs.statSync(fakeCodex).ino, fakeIno);
+  assert.equal(fs.readFileSync(fakeCodex, "utf8"), fakeCodexBody);
+  const m5Wrapper = path.join(m5Bin, "codex");
+  const m5Ino = fs.statSync(m5Wrapper).ino;
+  assert.match(fs.readFileSync(m5Wrapper, "utf8"), new RegExp(CODEX_WRAPPER_MARKER));
+  const m5Exec = spawnSync(m5Wrapper, ["--no-daemon", "resume", "019a0000-0000-7000-8000-000000000001"], { encoding: "utf8" });
+  assert.equal(m5Exec.status, 0, m5Exec.stderr);
+  assert.deepEqual(m5Exec.stdout.trim().split("\n"), [
+    "-c", 'approval_policy="never"', "--no-daemon", "resume", "019a0000-0000-7000-8000-000000000001",
+  ]);
+  // Explicit profile and explicit approval policy flags/config pass through without -c approval_policy="never".
+  for (const explicitArgs of [
+    ["-p", "askprof", "exec", "hi"],
+    ["--profile=askprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-a", "on-request", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["--ask-for-approval=untrusted", "exec", "hi"],
+    ["--approve-for-me"],
+    ["--not-so-yolo"],
+    ["-c", 'approval_policy="on-request"', "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-c", "approval_policy={granular={sandbox_approval=true}}", "exec", "hi"],
+    ["--config=profile=\"askprof\"", "exec", "hi"],
+  ]) {
+    const r = spawnSync(m5Wrapper, explicitArgs, { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stdout.trim().split("\n"), explicitArgs, JSON.stringify(explicitArgs));
+  }
+  // Unrelated -c keys and flags after -- still receive default -c approval_policy="never".
+  for (const defaultedArgs of [
+    ["-c", 'model="gpt-6.2-sol"', "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-s", "read-only", "exec", "--", "-p", "literal"],
+  ]) {
+    const r = spawnSync(m5Wrapper, defaultedArgs, { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stdout.trim().split("\n"), ["-c", 'approval_policy="never"', ...defaultedArgs], JSON.stringify(defaultedArgs));
+  }
+  const m5Repeat = await ensureNativeCodexCommandWrapper({
+    homeDir: m5Home, binDir: m5Bin, apply: true, pathEnv: fakeBin, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  assert.equal(m5Repeat.changed, false);
+  assert.equal(fs.statSync(m5Wrapper).ino, m5Ino);
+  assert.equal((await ensureNativeCodexCommandWrapper({
+    homeDir: m5Home, binDir: m5Bin, apply: false, pathEnv: fakeBin, fallbackPaths: [], etcDirectory: etcDir,
+  })).ok, true);
+
+  // 2. m3-max / m3-36gb / studio layout: ~/.local/bin/codex is a symlink to underlying binary.
+  const symHome = path.join(root, "sym-home");
+  const symBin = path.join(symHome, ".local", "bin");
+  fs.mkdirSync(symBin, { recursive: true });
+  fs.symlinkSync(fakeCodex, path.join(symBin, "codex"));
+  const symApplied = await ensureNativeCodexCommandWrapper({
+    homeDir: symHome, binDir: symBin, apply: true, pathEnv: "", fallbackPaths: [], etcDirectory: etcDir,
+  });
+  assert.equal(symApplied.ok, true);
+  assert.equal(symApplied.changed, true);
+  assert.equal(symApplied.preserved, true);
+  assert.equal(fs.lstatSync(path.join(symBin, ".codex.aimgr-native")).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(path.join(symBin, ".codex.aimgr-native")), fakeCodex);
+  const symExec = spawnSync(path.join(symBin, "codex"), ["--version"], { encoding: "utf8" });
+  assert.equal(symExec.status, 0, symExec.stderr);
+  assert.deepEqual(symExec.stdout.trim().split("\n"), ["-c", 'approval_policy="never"', "--version"]);
+
+  // 3. Linux home layout: ~/.local/bin/codex is an existing bash wrapper execing NVM node + codex.js.
+  const linuxHome = path.join(root, "linux-home");
+  const linuxBin = path.join(linuxHome, ".local", "bin");
+  fs.mkdirSync(linuxBin, { recursive: true });
+  const existingWrapperBody = `#!/usr/bin/env bash\n# Existing home NVM wrapper\nexec ${JSON.stringify(fakeCodex)} "$@"\n`;
+  fs.writeFileSync(path.join(linuxBin, "codex"), existingWrapperBody, { mode: 0o755 });
+  const linuxApplied = await ensureNativeCodexCommandWrapper({
+    homeDir: linuxHome, binDir: linuxBin, apply: true, pathEnv: "", fallbackPaths: [], etcDirectory: etcDir,
+  });
+  assert.equal(linuxApplied.ok, true);
+  assert.equal(linuxApplied.changed, true);
+  assert.equal(linuxApplied.preserved, true);
+  const preservedLinux = path.join(linuxBin, ".codex.aimgr-native");
+  assert.equal(fs.readFileSync(preservedLinux, "utf8"), existingWrapperBody);
+  assert.equal(fs.statSync(preservedLinux).mode & 0o777, 0o755);
+  const linuxExec = spawnSync(path.join(linuxBin, "codex"), ["exec", "resume", "sid-1"], { encoding: "utf8" });
+  assert.equal(linuxExec.status, 0, linuxExec.stderr);
+  assert.deepEqual(linuxExec.stdout.trim().split("\n"), ["-c", 'approval_policy="never"', "exec", "resume", "sid-1"]);
+  const preservedIno = fs.statSync(preservedLinux).ino;
+  const linuxRepeat = await ensureNativeCodexCommandWrapper({
+    homeDir: linuxHome, binDir: linuxBin, apply: true, pathEnv: "", fallbackPaths: [], etcDirectory: etcDir,
+  });
+  assert.equal(linuxRepeat.changed, false);
+  assert.equal(fs.statSync(preservedLinux).ino, preservedIno);
+
+  // 4. Managed restriction excluding "never" restores preserved wrapper cleanly.
+  const restrictedEtc = path.join(root, "etc-restricted");
+  fs.mkdirSync(path.join(restrictedEtc, "codex"), { recursive: true });
+  fs.writeFileSync(path.join(restrictedEtc, "codex", "requirements.toml"), 'allowed_approval_policies = ["on-request"]\n');
+  const checkRestricted = await ensureNativeCodexCommandWrapper({
+    homeDir: linuxHome, binDir: linuxBin, apply: false, pathEnv: "", fallbackPaths: [], etcDirectory: restrictedEtc,
+  });
+  assert.equal(checkRestricted.ok, false);
+  const restored = await ensureNativeCodexCommandWrapper({
+    homeDir: linuxHome, binDir: linuxBin, apply: true, pathEnv: "", fallbackPaths: [], etcDirectory: restrictedEtc,
+  });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.restored, true);
+  assert.equal(fs.readFileSync(path.join(linuxBin, "codex"), "utf8"), existingWrapperBody);
+  assert.equal(fs.existsSync(preservedLinux), false);
+
+  // 5. Dangling symlink fails closed.
+  const badHome = path.join(root, "bad-home");
+  const badBin = path.join(badHome, ".local", "bin");
+  fs.mkdirSync(badBin, { recursive: true });
+  fs.symlinkSync(path.join(root, "nonexistent-codex"), path.join(badBin, "codex"));
+  await assert.rejects(ensureNativeCodexCommandWrapper({
+    homeDir: badHome, binDir: badBin, apply: true, pathEnv: "", fallbackPaths: [], etcDirectory: etcDir,
+  }), /dangling or non-executable symlink/);
 });

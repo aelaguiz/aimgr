@@ -362,12 +362,17 @@ import json, os, pathlib, sys
 home = pathlib.Path(os.environ['HOME'])
 if sys.argv[1].endswith('ensure-default-settings.mjs'):
     marker = home / 'default-settings-ok'
-    if '--apply' in sys.argv[2:]:
+    expected_bin = os.environ.get('XDG_BIN_HOME') or str(home / '.local' / 'bin')
+    args = sys.argv[2:]
+    if '--bin-dir' not in args or args[args.index('--bin-dir') + 1] != expected_bin:
+        sys.stderr.write('missing expected --bin-dir argument\\n')
+        sys.exit(2)
+    if '--apply' in args:
         with (home / 'events').open('a') as f:
             f.write('settings\\n')
         marker.write_text('ok')
         sys.exit(0)
-    if '--check' in sys.argv[2:]:
+    if '--check' in args:
         sys.exit(0 if marker.exists() else 1)
 status = home / ('status-' + sys.argv[2] + '.json')
 print(status.read_text() if status.exists() else '{}')

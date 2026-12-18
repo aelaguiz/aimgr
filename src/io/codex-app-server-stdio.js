@@ -3,6 +3,32 @@ import { prepareCodexSettingsRequest, settleCodexSettingsRequest } from "./codex
 
 const idKey = id => JSON.stringify([typeof id, id]);
 const threadOperations = new Map([["thread/start", "start"], ["thread/resume", "resume"], ["thread/fork", "fork"]]);
+const defaultApprovalPolicyMethods = new Set(["thread/resume", "thread/fork"]);
+const isPlainObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function hasExplicitPolicyOrProfileConfig(config) {
+  if (!isPlainObject(config)) return false;
+  return Object.keys(config).some(key => {
+    const normalized = key.trim().replace(/^["']|["']$/g, "");
+    return normalized === "approval_policy"
+      || normalized.startsWith("approval_policy.")
+      || normalized === "profile";
+  });
+}
+
+function applyDefaultApprovalPolicy(request, defaultApprovalPolicy) {
+  if (!defaultApprovalPolicy || !isPlainObject(request)) return request;
+  if (!defaultApprovalPolicyMethods.has(request.method)) return request;
+  const params = request.params;
+  if (params !== undefined && !isPlainObject(params)) return request;
+  if (params?.approvalPolicy !== undefined && params?.approvalPolicy !== null) return request;
+  if (typeof params?.profile === "string" && params.profile.trim().length > 0) return request;
+  if (hasExplicitPolicyOrProfileConfig(params?.config)) return request;
+  return {
+    ...request,
+    params: { ...(params ?? {}), approvalPolicy: defaultApprovalPolicy },
+  };
+}
 function send(stream, line, signal) {
   return new Promise((resolve, reject) => {
     const closed = () => finish(Object.assign(new Error("Codex stdio destination closed."), { code: "ERR_STREAM_PREMATURE_CLOSE" }));
@@ -21,7 +47,7 @@ function decode(line) { try { return JSON.parse(line); } catch { return null; } 
 
 /** Invocation-owned JSONL forwarding. No listener, synthetic responses,
  * additional RPCs or replay. Unrelated protocol messages pass unchanged. */
-export function superviseCodexAppServerStdio({ input, output, child, entry, flush, onError = () => {}, onThread }) {
+export function superviseCodexAppServerStdio({ input, output, child, entry, flush, onError = () => {}, onThread, defaultApprovalPolicy = null }) {
   const pending = new Map();
   const threads = new Map();
   const unresolved = [];
@@ -44,7 +70,8 @@ export function superviseCodexAppServerStdio({ input, output, child, entry, flus
           const key = idKey(original.id), queue = pending.get(key) ?? [];
           queue.push(prepared.intent); pending.set(key, queue);
         }
-        await send(child.stdin, prepared.request !== original ? JSON.stringify(prepared.request) : line, shutdown.signal);
+        const outgoing = applyDefaultApprovalPolicy(prepared.request, defaultApprovalPolicy);
+        await send(child.stdin, outgoing !== original ? JSON.stringify(outgoing) : line, shutdown.signal);
       }
     } finally { child.stdin.end(); }
   })();

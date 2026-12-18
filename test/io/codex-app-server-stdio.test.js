@@ -7,7 +7,7 @@ import { PassThrough, Writable } from "node:stream";
 import { superviseCodexAppServerStdio } from "../../src/io/codex-app-server-stdio.js";
 import { codexSettingsView, reconcileCodexSettings } from "../../src/io/codex-settings.js";
 
-async function fixture(t, output = new PassThrough(), nativeStdin, onThread) {
+async function fixture(t, output = new PassThrough(), nativeStdin, onThread, defaultApprovalPolicy = null) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-stdio-"));
   const source = path.join(root, "config.toml"); fs.writeFileSync(source, "");
   const entry = codexSettingsView({ base: path.join(root, "aim"), source, home: root });
@@ -16,7 +16,7 @@ async function fixture(t, output = new PassThrough(), nativeStdin, onThread) {
   const child = { stdin: nativeStdin ?? new Writable({ write(chunk, _encoding, callback) { nativeInput.push(chunk.toString()); callback(); } }), stdout: new PassThrough() };
   if (output instanceof PassThrough) output.on("data", chunk => received.push(chunk.toString()));
   const owner = superviseCodexAppServerStdio({ input, output, child, entry, flush: () => reconcileCodexSettings(entry),
-    onError: error => errors.push(error), onThread });
+    onError: error => errors.push(error), onThread, defaultApprovalPolicy });
   t.after(async () => {
     if (fs.existsSync(path.join(entry.directory, "intents"))) fs.chmodSync(path.join(entry.directory, "intents"), 0o700);
     await owner.close(); input.destroy(); output.destroy(); child.stdin.destroy(); child.stdout.destroy();
@@ -141,4 +141,35 @@ test("explicit owner shutdown releases an outstanding output write", async t => 
   f.child.stdout.write('{"method":"notification"}\n');
   await writing;
   await bounded(f.owner.close());
+});
+
+test("owned stdio defaults approvalPolicy on thread/resume and thread/fork without overriding explicit choices", async t => {
+  const f = await fixture(t, undefined, undefined, undefined, "never");
+  const structuredPolicy = { granular: { sandbox_approval: true, rules: true, mcp_elicitations: true, request_permissions: true, skill_approval: true } };
+  const requests = [
+    { id: 1, method: "thread/resume", params: { threadId: "t1", sandbox: "read-only" } },
+    { id: 2, method: "thread/fork", params: { threadId: "t1" } },
+    { id: 3, method: "thread/resume", params: { threadId: "t1", approvalPolicy: null } },
+    { id: 4, method: "thread/resume", params: { threadId: "t1", approvalPolicy: "on-request" } },
+    { id: 5, method: "thread/resume", params: { threadId: "t1", approvalPolicy: structuredPolicy } },
+    { id: 6, method: "thread/fork", params: { threadId: "t1", config: { approval_policy: "on-request" } } },
+    { id: 7, method: "thread/fork", params: { threadId: "t1", config: { approval_policy: structuredPolicy } } },
+    { id: 8, method: "thread/resume", params: { threadId: "t1", config: { "approval_policy.granular.sandbox_approval": false } } },
+    { id: 9, method: "thread/resume", params: { threadId: "t1", profile: "askprof" } },
+    { id: 10, method: "thread/fork", params: { threadId: "t1", config: { profile: "askprof" } } },
+    { id: 11, method: "thread/start", params: {} },
+    { id: 12, method: "turn/start", params: { threadId: "t1" } },
+  ];
+  for (const request of requests) f.input.write(JSON.stringify(request) + "\n");
+  await observed(() => f.nativeInput.length === requests.length);
+  const forwarded = f.nativeInput.map(line => JSON.parse(line));
+  assert.deepEqual(forwarded[0], { id: 1, method: "thread/resume", params: { threadId: "t1", sandbox: "read-only", approvalPolicy: "never" } });
+  assert.deepEqual(forwarded[1], { id: 2, method: "thread/fork", params: { threadId: "t1", approvalPolicy: "never" } });
+  assert.deepEqual(forwarded[2], { id: 3, method: "thread/resume", params: { threadId: "t1", approvalPolicy: "never" } });
+  for (let i = 3; i < requests.length; i += 1) {
+    assert.deepEqual(forwarded[i], requests[i], `request ${i + 1} should pass through unchanged`);
+  }
+  f.input.end(); f.child.stdout.end();
+  await bounded(f.owner.finished);
+  assert.equal(f.errors.length, 0);
 });

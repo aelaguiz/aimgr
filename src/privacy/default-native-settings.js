@@ -10,6 +10,151 @@ import { parseCodexSettings, updateCodexSettings } from "../io/codex-settings-to
 const isPlainObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const digest = text => createHash("sha256").update(text).digest("hex");
 const MAX_CONCURRENT_ATTEMPTS = 5;
+export const CODEX_WRAPPER_MARKER = "# Managed by AI Manager: default-codex-approval-policy-v1";
+const CODEX_PRESERVED_NAME = ".codex.aimgr-native";
+const DEFAULT_CODEX_FALLBACK_PATHS = ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"];
+
+function shellSingleQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
+function unquoteShellSingle(quoted) {
+  return quoted.slice(1, -1).replaceAll("'\\''", "'");
+}
+
+function renderCodexWrapper(targetPath) {
+  const quotedTarget = shellSingleQuote(targetPath);
+  return [
+    "#!/bin/sh",
+    CODEX_WRAPPER_MARKER,
+    "# Wraps the machine's existing Codex command without modifying any vendor binary.",
+    "# Preserves explicit named profiles and explicit approval policy flags/config.",
+    "set -eu",
+    "aimgr_codex_config_explicit() {",
+    "  val=$1",
+    "  while :; do",
+    "    case \"$val\" in",
+    "      ' '*|'\t'*|'\"'*|\"'\"*) val=${val#?} ;;",
+    "      *) break ;;",
+    "    esac",
+    "  done",
+    "  case \"$val\" in",
+    "    approval_policy=*|approval_policy.*|approval_policy' '*|approval_policy'\t'*|approval_policy'\"'*|approval_policy\"'\"*) return 0 ;;",
+    "    profile=*|profile' '*|profile'\t'*|profile'\"'*|profile\"'\"*) return 0 ;;",
+    "  esac",
+    "  return 1",
+    "}",
+    "aimgr_explicit=0",
+    "aimgr_expect_config=0",
+    "aimgr_skip_next=0",
+    "for arg in \"$@\"; do",
+    "  if [ \"$aimgr_skip_next\" -eq 1 ]; then",
+    "    aimgr_skip_next=0",
+    "    continue",
+    "  fi",
+    "  if [ \"$aimgr_expect_config\" -eq 1 ]; then",
+    "    aimgr_expect_config=0",
+    "    if aimgr_codex_config_explicit \"$arg\"; then",
+    "      aimgr_explicit=1",
+    "      break",
+    "    fi",
+    "    continue",
+    "  fi",
+    "  case \"$arg\" in",
+    "    --) break ;;",
+    "    -p|--profile|--profile=*|-p?*) aimgr_explicit=1; break ;;",
+    "    -a|--ask-for-approval|--ask-for-approval=*|-a?*) aimgr_explicit=1; break ;;",
+    "    --approve-for-me|--not-so-yolo|--full-auto) aimgr_explicit=1; break ;;",
+    "    -c|--config) aimgr_expect_config=1 ;;",
+    "    --config=*)",
+    "      if aimgr_codex_config_explicit \"${arg#--config=}\"; then",
+    "        aimgr_explicit=1",
+    "        break",
+    "      fi",
+    "      ;;",
+    "    -c?*)",
+    "      if aimgr_codex_config_explicit \"${arg#-c}\"; then",
+    "        aimgr_explicit=1",
+    "        break",
+    "      fi",
+    "      ;;",
+    "    -m|--model|-s|--sandbox|-C|--cd|-i|--image|--add-dir|--output-schema|-o|--output-last-message|--local-provider|--color|--listen|--enable|--disable)",
+    "      aimgr_skip_next=1",
+    "      ;;",
+    "  esac",
+    "done",
+    "if [ \"$aimgr_explicit\" -eq 1 ]; then",
+    `  exec ${quotedTarget} "$@"`,
+    "fi",
+    `exec ${quotedTarget} -c 'approval_policy="never"' "$@"`,
+    "",
+  ].join("\n");
+}
+
+function parseAimgrCodexWrapper(text) {
+  if (typeof text !== "string" || !text.includes(CODEX_WRAPPER_MARKER)) return null;
+  const match = text.match(/^exec ('(?:[^']|'\\'')*') -c 'approval_policy="never"' "\$@"$/m);
+  if (!match) return null;
+  return { target: unquoteShellSingle(match[1]) };
+}
+
+function isExecutableRegularFile(filePath, fsImpl) {
+  try {
+    const stat = fsImpl.statSync(filePath);
+    if (!stat.isFile()) return false;
+    fsImpl.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readSmallTargetText(filePath, fsImpl, maxBytes = 16 * 1024) {
+  try {
+    const st = fsImpl.statSync(filePath);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return fsImpl.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function sameRealPath(left, right, fsImpl) {
+  try {
+    return fsImpl.realpathSync(left) === fsImpl.realpathSync(right);
+  } catch {
+    return path.resolve(left) === path.resolve(right);
+  }
+}
+
+function isValidWrapperTarget(candidate, wrapperPath, fsImpl) {
+  if (!isExecutableRegularFile(candidate, fsImpl)) return false;
+  if (sameRealPath(candidate, wrapperPath, fsImpl)) return false;
+  const text = readSmallTargetText(candidate, fsImpl);
+  if (text && text.includes(CODEX_WRAPPER_MARKER)) return false;
+  return true;
+}
+
+function findUnderlyingCodexOnPath({ binDir, pathEnv, fallbackPaths = DEFAULT_CODEX_FALLBACK_PATHS, fsImpl = fs }) {
+  let canonicalBinDir = path.resolve(binDir);
+  try { canonicalBinDir = fsImpl.realpathSync(binDir); } catch {}
+  const dirs = String(pathEnv ?? "").split(path.delimiter).filter(Boolean);
+  const candidates = [...dirs.map(dir => path.join(dir, "codex")), ...fallbackPaths];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    let candidateDir = path.dirname(resolved);
+    try { candidateDir = fsImpl.realpathSync(candidateDir); } catch {}
+    if (candidateDir === canonicalBinDir) continue;
+    if (!isExecutableRegularFile(resolved, fsImpl)) continue;
+    const text = readSmallTargetText(resolved, fsImpl);
+    if (text && text.includes(CODEX_WRAPPER_MARKER)) continue;
+    return resolved;
+  }
+  return null;
+}
 
 function resolveTargetFile(filePath, fsImpl) {
   const linkStat = fsImpl.lstatSync(filePath, { throwIfNoEntry: false });
@@ -50,7 +195,7 @@ function writeStagedFile(targetPath, content, { mode, fsImpl = fs }) {
   let fd;
   try {
     fd = fsImpl.openSync(staged, "wx", mode);
-    fsImpl.writeFileSync(fd, content, "utf8");
+    fsImpl.writeFileSync(fd, content);
     fsImpl.fchmodSync(fd, mode);
     fsImpl.fsyncSync(fd);
     fsImpl.closeSync(fd);
@@ -60,6 +205,50 @@ function writeStagedFile(targetPath, content, { mode, fsImpl = fs }) {
     if (fd !== undefined) {
       try { fsImpl.closeSync(fd); } catch {}
     }
+    try { fsImpl.rmSync(staged, { force: true }); } catch {}
+    throw error;
+  }
+}
+
+function writeFileAtomically(targetPath, content, { mode, fsImpl = fs }) {
+  const staged = writeStagedFile(targetPath, content, { mode, fsImpl });
+  try {
+    fsImpl.renameSync(staged, targetPath);
+    flushParentDir(targetPath, fsImpl);
+  } catch (error) {
+    try { fsImpl.rmSync(staged, { force: true }); } catch {}
+    throw error;
+  }
+}
+
+function copyFileAtomically(sourcePath, targetPath, { mode, fsImpl = fs }) {
+  const staged = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.aimgr-${process.pid}-${randomUUID()}`);
+  let fd;
+  try {
+    fsImpl.copyFileSync(sourcePath, staged, fs.constants.COPYFILE_EXCL);
+    fd = fsImpl.openSync(staged, "r");
+    fsImpl.fchmodSync(fd, mode);
+    fsImpl.fsyncSync(fd);
+    fsImpl.closeSync(fd);
+    fd = undefined;
+    fsImpl.renameSync(staged, targetPath);
+    flushParentDir(targetPath, fsImpl);
+  } catch (error) {
+    if (fd !== undefined) {
+      try { fsImpl.closeSync(fd); } catch {}
+    }
+    try { fsImpl.rmSync(staged, { force: true }); } catch {}
+    throw error;
+  }
+}
+
+function writeSymlinkAtomically(linkPath, linkTarget, { fsImpl = fs }) {
+  const staged = path.join(path.dirname(linkPath), `.${path.basename(linkPath)}.aimgr-${process.pid}-${randomUUID()}`);
+  try {
+    fsImpl.symlinkSync(linkTarget, staged);
+    fsImpl.renameSync(staged, linkPath);
+    flushParentDir(linkPath, fsImpl);
+  } catch (error) {
     try { fsImpl.rmSync(staged, { force: true }); } catch {}
     throw error;
   }
@@ -401,8 +590,179 @@ export async function ensureNativeCodexDefaultSettings({
   });
 }
 
+/** Ensure bare `codex` on PATH passes default `-c approval_policy="never"`
+ * before user args so resuming pre-existing `on-request` threads also takes
+ * `approval_policy="never"` without replacing vendor binaries or editing
+ * thread history. Preserves any existing symlink target or local wrapper
+ * script verbatim at `.codex.aimgr-native`. */
+export async function ensureNativeCodexCommandWrapper({
+  homeDir,
+  binDir,
+  apply = true,
+  pathEnv = process.env.PATH ?? "",
+  fallbackPaths = DEFAULT_CODEX_FALLBACK_PATHS,
+  etcDirectory,
+  managedAllowsNever,
+  platform = process.platform,
+  codexRuntimeRoot = "/opt/aimgr-codex-runtime",
+  fsImpl = fs,
+  execFileSyncImpl = execFileSync,
+} = {}) {
+  if (!homeDir || !path.isAbsolute(homeDir)) {
+    throw new Error("ensureNativeCodexCommandWrapper requires an absolute homeDir.");
+  }
+  const resolvedBinDir = path.resolve(binDir || path.join(homeDir, ".local", "bin"));
+  const wrapperPath = path.join(resolvedBinDir, "codex");
+  const preservedPath = path.join(resolvedBinDir, CODEX_PRESERVED_NAME);
+
+  const allowsNever = typeof managedAllowsNever === "boolean"
+    ? managedAllowsNever
+    : readOptionalManagedCodexRequirements({ etcDirectory, platform, codexRuntimeRoot, fsImpl, execFileSyncImpl });
+
+  const existingStat = fsImpl.lstatSync(wrapperPath, { throwIfNoEntry: false });
+  const existingText = existingStat?.isFile() ? readSmallTargetText(wrapperPath, fsImpl) : null;
+  const parsedExisting = existingText ? parseAimgrCodexWrapper(existingText) : null;
+
+  const lockPathForBin = () => {
+    let canonicalDir = resolvedBinDir;
+    try { canonicalDir = fsImpl.realpathSync(resolvedBinDir); } catch {}
+    const stateDir = resolveAimgrStateDir({ homeDir });
+    return path.join(stateDir, "settings-locks", `codex-bin-${digest(path.join(canonicalDir, "codex"))}`);
+  };
+
+  if (!allowsNever) {
+    if (!parsedExisting) {
+      return { ok: true, changed: false, skipped: "managed_policy", path: wrapperPath };
+    }
+    if (!apply) {
+      return {
+        ok: false,
+        changed: false,
+        path: wrapperPath,
+        reason: `${wrapperPath} still injects approval_policy="never" despite managed policy restriction`,
+      };
+    }
+    return await withTargetLock(lockPathForBin(), async () => {
+      const currentStat = fsImpl.lstatSync(wrapperPath, { throwIfNoEntry: false });
+      const currentText = currentStat?.isFile() ? readSmallTargetText(wrapperPath, fsImpl) : null;
+      if (!currentText || !parseAimgrCodexWrapper(currentText)) {
+        return { ok: true, changed: false, skipped: "managed_policy", path: wrapperPath };
+      }
+      const preservedStat = fsImpl.lstatSync(preservedPath, { throwIfNoEntry: false });
+      if (preservedStat) {
+        fsImpl.renameSync(preservedPath, wrapperPath);
+      } else {
+        fsImpl.rmSync(wrapperPath, { force: true });
+      }
+      flushParentDir(wrapperPath, fsImpl);
+      return { ok: true, changed: true, restored: Boolean(preservedStat), skipped: "managed_policy", path: wrapperPath };
+    }, fsImpl);
+  }
+
+  // Fast-path: our wrapper is already installed and delegates to a valid non-self executable.
+  if (parsedExisting && isValidWrapperTarget(parsedExisting.target, wrapperPath, fsImpl)) {
+    const expected = renderCodexWrapper(parsedExisting.target);
+    if (existingText === expected) {
+      return { ok: true, changed: false, path: wrapperPath, target: parsedExisting.target };
+    }
+  }
+
+  if (!apply) {
+    if (!existingStat) {
+      const found = findUnderlyingCodexOnPath({ binDir: resolvedBinDir, pathEnv, fallbackPaths, fsImpl });
+      if (!found) {
+        return { ok: true, changed: false, skipped: "codex_not_found", path: wrapperPath };
+      }
+      return {
+        ok: false,
+        changed: false,
+        path: wrapperPath,
+        reason: `missing managed ${wrapperPath} wrapper for ${found}`,
+      };
+    }
+    return {
+      ok: false,
+      changed: false,
+      path: wrapperPath,
+      reason: `${wrapperPath} is not configured to default approval_policy="never"`,
+    };
+  }
+
+  fsImpl.mkdirSync(resolvedBinDir, { recursive: true, mode: 0o755 });
+  return await withTargetLock(lockPathForBin(), async () => {
+    const stat = fsImpl.lstatSync(wrapperPath, { throwIfNoEntry: false });
+    if (stat && !stat.isFile() && !stat.isSymbolicLink()) {
+      throw new Error(`Refusing to modify non-file ${wrapperPath}.`);
+    }
+
+    let targetPath = null;
+    let preserved = false;
+
+    if (!stat) {
+      targetPath = findUnderlyingCodexOnPath({ binDir: resolvedBinDir, pathEnv, fallbackPaths, fsImpl });
+      if (!targetPath) {
+        return { ok: true, changed: false, skipped: "codex_not_found", path: wrapperPath };
+      }
+    } else if (stat.isSymbolicLink()) {
+      const rawLink = fsImpl.readlinkSync(wrapperPath);
+      const resolvedLink = path.resolve(resolvedBinDir, rawLink);
+      if (resolvedLink === path.resolve(wrapperPath)) {
+        throw new Error(`Refusing to wrap self-referential symlink ${wrapperPath}.`);
+      }
+      if (!isExecutableRegularFile(resolvedLink, fsImpl)) {
+        throw new Error(`Refusing to wrap dangling or non-executable symlink ${wrapperPath} -> ${rawLink}.`);
+      }
+      const linkText = readSmallTargetText(resolvedLink, fsImpl);
+      if (linkText && linkText.includes(CODEX_WRAPPER_MARKER)) {
+        throw new Error(`Refusing to wrap recursive AI Manager wrapper ${wrapperPath}.`);
+      }
+      // Preserve the original symlink verbatim for inspection and clean rollback.
+      if (resolvedLink !== path.resolve(preservedPath)) {
+        writeSymlinkAtomically(preservedPath, rawLink, { fsImpl });
+      }
+      targetPath = resolvedLink;
+      preserved = true;
+    } else {
+      const text = readSmallTargetText(wrapperPath, fsImpl);
+      const current = text ? parseAimgrCodexWrapper(text) : null;
+      if (current) {
+        if (isValidWrapperTarget(current.target, wrapperPath, fsImpl)) {
+          targetPath = current.target;
+        } else if (isValidWrapperTarget(preservedPath, wrapperPath, fsImpl)) {
+          targetPath = preservedPath;
+        } else {
+          targetPath = findUnderlyingCodexOnPath({ binDir: resolvedBinDir, pathEnv, fallbackPaths, fsImpl });
+        }
+        if (!targetPath) {
+          throw new Error(`Existing ${wrapperPath} target is missing and no underlying codex was found.`);
+        }
+      } else {
+        // Regular non-AIM file (for example Linux home's NVM bash wrapper):
+        // preserve exact bytes and mode verbatim at .codex.aimgr-native before
+        // installing the AIM shim that execs it with -c approval_policy="never".
+        if (!isExecutableRegularFile(wrapperPath, fsImpl)) {
+          throw new Error(`Refusing to wrap non-executable file ${wrapperPath}.`);
+        }
+        const originalMode = stat.mode & 0o777;
+        copyFileAtomically(wrapperPath, preservedPath, { mode: originalMode, fsImpl });
+        targetPath = preservedPath;
+        preserved = true;
+      }
+    }
+
+    const desired = renderCodexWrapper(targetPath);
+    const existingAfter = stat?.isFile() ? readSmallTargetText(wrapperPath, fsImpl) : null;
+    if (existingAfter === desired) {
+      return { ok: true, changed: false, path: wrapperPath, target: targetPath, preserved };
+    }
+    writeFileAtomically(wrapperPath, desired, { mode: 0o755, fsImpl });
+    return { ok: true, changed: true, path: wrapperPath, target: targetPath, preserved };
+  }, fsImpl);
+}
+
 export async function ensureNativeDefaultSettings(options = {}) {
   const claude = await ensureNativeClaudeDefaultSettings(options);
   const codex = await ensureNativeCodexDefaultSettings(options);
-  return { ok: claude.ok && codex.ok, claude, codex };
+  const codexWrapper = await ensureNativeCodexCommandWrapper(options);
+  return { ok: claude.ok && codex.ok && codexWrapper.ok, claude, codex, codexWrapper };
 }

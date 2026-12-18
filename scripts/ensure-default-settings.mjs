@@ -6,6 +6,7 @@ import { ensureNativeDefaultSettings } from "../src/privacy/default-native-setti
 function parseArgs(argv) {
   let mode = null;
   let homeDir = process.env.HOME || os.homedir();
+  let binDir = process.env.XDG_BIN_HOME || null;
   let json = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -19,23 +20,34 @@ function parseArgs(argv) {
       if (!homeDir) throw new Error("--home requires a directory.");
     } else if (arg.startsWith("--home=")) {
       homeDir = arg.slice("--home=".length);
+    } else if (arg === "--bin-dir") {
+      binDir = argv[++i];
+      if (!binDir) throw new Error("--bin-dir requires a directory.");
+    } else if (arg.startsWith("--bin-dir=")) {
+      binDir = arg.slice("--bin-dir=".length);
     } else {
-      throw new Error(`Unknown option: ${arg}. Usage: ensure-default-settings.mjs (--apply | --check) [--home DIR] [--json]`);
+      throw new Error(`Unknown option: ${arg}. Usage: ensure-default-settings.mjs (--apply | --check) [--home DIR] [--bin-dir DIR] [--json]`);
     }
   }
   if (!mode) {
-    throw new Error("Usage: ensure-default-settings.mjs (--apply | --check) [--home DIR] [--json]");
+    throw new Error("Usage: ensure-default-settings.mjs (--apply | --check) [--home DIR] [--bin-dir DIR] [--json]");
   }
-  return { apply: mode === "--apply", homeDir: path.resolve(homeDir), json };
+  const resolvedHome = path.resolve(homeDir);
+  return {
+    apply: mode === "--apply",
+    homeDir: resolvedHome,
+    binDir: binDir ? path.resolve(binDir) : path.join(resolvedHome, ".local", "bin"),
+    json,
+  };
 }
 
 try {
-  const { apply, homeDir, json } = parseArgs(process.argv.slice(2));
-  const result = await ensureNativeDefaultSettings({ homeDir, apply });
+  const { apply, homeDir, binDir, json } = parseArgs(process.argv.slice(2));
+  const result = await ensureNativeDefaultSettings({ homeDir, binDir, apply });
   if (json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else if (!result.ok) {
-    for (const part of [result.claude, result.codex]) {
+    for (const part of [result.claude, result.codex, result.codexWrapper]) {
       if (!part.ok && part.reason) process.stderr.write(`${part.reason}\n`);
     }
   }
