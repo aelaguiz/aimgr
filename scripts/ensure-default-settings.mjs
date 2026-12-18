@@ -31,7 +31,7 @@ function parseArgs(argv) {
 
 try {
   const { apply, homeDir, json } = parseArgs(process.argv.slice(2));
-  const result = ensureNativeDefaultSettings({ homeDir, apply });
+  const result = await ensureNativeDefaultSettings({ homeDir, apply });
   if (json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else if (!result.ok) {

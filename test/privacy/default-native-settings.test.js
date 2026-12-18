@@ -10,21 +10,23 @@ import {
   ensureNativeCodexDefaultSettings,
   ensureNativeDefaultSettings,
 } from "../../src/privacy/default-native-settings.js";
+import { codexSettingsView, reconcileCodexSettings } from "../../src/io/codex-settings.js";
 import { parseCodexSettings } from "../../src/io/codex-settings-toml.js";
+import { resolveAimgrStateDir } from "../../src/io/paths.js";
 
 const SCRIPT = fileURLToPath(new URL("../../scripts/ensure-default-settings.mjs", import.meta.url));
 
-test("missing native settings fail check, are created by apply, and repeat apply is an exact no-op", t => {
+test("missing native settings fail check, are created by apply, and repeat apply is an exact no-op", async t => {
   const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-native-defaults-")));
   const etcDir = path.join(homeDir, "etc");
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
 
-  const before = ensureNativeDefaultSettings({ homeDir, apply: false, etcDirectory: etcDir });
+  const before = await ensureNativeDefaultSettings({ homeDir, apply: false, etcDirectory: etcDir });
   assert.equal(before.ok, false);
   assert.equal(before.claude.ok, false);
   assert.equal(before.codex.ok, false);
 
-  const applied = ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
+  const applied = await ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
   assert.equal(applied.ok, true);
   assert.equal(applied.claude.changed, true);
   assert.equal(applied.claude.created, true);
@@ -42,18 +44,18 @@ test("missing native settings fail check, are created by apply, and repeat apply
 
   const claudeIno = fs.statSync(claudePath).ino;
   const codexIno = fs.statSync(codexPath).ino;
-  const again = ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
+  const again = await ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
   assert.equal(again.ok, true);
   assert.equal(again.claude.changed, false);
   assert.equal(again.codex.changed, false);
   assert.equal(fs.statSync(claudePath).ino, claudeIno);
   assert.equal(fs.statSync(codexPath).ino, codexIno);
 
-  const checked = ensureNativeDefaultSettings({ homeDir, apply: false, etcDirectory: etcDir });
+  const checked = await ensureNativeDefaultSettings({ homeDir, apply: false, etcDirectory: etcDir });
   assert.equal(checked.ok, true);
 });
 
-test("existing Claude and Codex user settings preserve rules, sandbox, profiles, providers and comments", t => {
+test("existing Claude and Codex user settings preserve rules, sandbox, profiles, providers and comments", async t => {
   const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-native-preserve-")));
   const etcDir = path.join(homeDir, "etc");
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
@@ -94,7 +96,7 @@ test("existing Claude and Codex user settings preserve rules, sandbox, profiles,
   ].join("\n");
   fs.writeFileSync(codexPath, initialToml, { mode: 0o640 });
 
-  const applied = ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
+  const applied = await ensureNativeDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
   assert.equal(applied.ok, true);
   assert.equal(applied.claude.changed, true);
   assert.equal(applied.codex.changed, true);
@@ -125,7 +127,7 @@ test("existing Claude and Codex user settings preserve rules, sandbox, profiles,
   assert.equal(fs.statSync(codexPath).mode & 0o777, 0o640);
 });
 
-test("Codex config without approval_policy inserts top-level key before tables without disturbing comments", t => {
+test("Codex config without approval_policy inserts top-level key before tables without disturbing comments", async t => {
   const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-native-insert-")));
   const etcDir = path.join(homeDir, "etc");
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
@@ -134,7 +136,7 @@ test("Codex config without approval_policy inserts top-level key before tables w
   fs.mkdirSync(path.dirname(codexPath), { recursive: true });
   fs.writeFileSync(codexPath, '# Header above table\n[profiles.custom]\nsandbox_mode = "read-only"\n', { mode: 0o600 });
 
-  const applied = ensureNativeCodexDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
+  const applied = await ensureNativeCodexDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
   assert.equal(applied.ok, true);
   assert.equal(applied.changed, true);
 
@@ -145,7 +147,87 @@ test("Codex config without approval_policy inserts top-level key before tables w
   assert.match(text, /# Header above table\n\[profiles\.custom\]/);
 });
 
-test("managed Codex allowed_approval_policies excluding never skips edits and passes check", t => {
+test("concurrent edits and concurrent creation are merged instead of overwritten, and reconcileCodexSettings stays consistent", async t => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-native-race-")));
+  const etcDir = path.join(homeDir, "etc");
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  // 1. Concurrent edit to existing ~/.claude/settings.json between read and exchange.
+  const claudePath = path.join(homeDir, ".claude", "settings.json");
+  fs.mkdirSync(path.dirname(claudePath), { recursive: true });
+  fs.writeFileSync(claudePath, JSON.stringify({ model: "sonnet", permissions: { allow: ["Read"] } }, null, 2) + "\n", { mode: 0o600 });
+  let claudeInjected = false;
+  const claudeRes = await ensureNativeClaudeDefaultSettings({
+    homeDir,
+    apply: true,
+    beforePublish(phase, target) {
+      if (phase === "exchange" && !claudeInjected) {
+        claudeInjected = true;
+        fs.writeFileSync(target, JSON.stringify({
+          model: "opus",
+          theme: "light",
+          permissions: { allow: ["Read", "Grep"] },
+        }, null, 2) + "\n", { mode: 0o600 });
+      }
+    },
+  });
+  assert.equal(claudeRes.ok, true);
+  assert.equal(claudeRes.changed, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(claudePath, "utf8")), {
+    model: "opus",
+    theme: "light",
+    permissions: { allow: ["Read", "Grep"], denyInsteadOfPrompting: true },
+  });
+
+  // 2. Concurrent creation of ~/.codex/config.toml between missing check and linkSync.
+  const codexPath = path.join(homeDir, ".codex", "config.toml");
+  let codexCreated = false;
+  const codexCreateRes = await ensureNativeCodexDefaultSettings({
+    homeDir,
+    apply: true,
+    etcDirectory: etcDir,
+    beforePublish(phase, target) {
+      if (phase === "create" && !codexCreated) {
+        codexCreated = true;
+        fs.writeFileSync(target, 'sandbox_mode = "read-only"\nmodel = "gpt-5.4"\n', { mode: 0o600 });
+      }
+    },
+  });
+  assert.equal(codexCreateRes.ok, true);
+  const afterCreate = parseCodexSettings(fs.readFileSync(codexPath, "utf8")).value;
+  assert.equal(afterCreate.approval_policy, "never");
+  assert.equal(afterCreate.sandbox_mode, "read-only");
+  assert.equal(afterCreate.model, "gpt-5.4");
+
+  // 3. Concurrent edit to existing ~/.codex/config.toml while codex-settings reconciliation is active.
+  fs.writeFileSync(codexPath, 'approval_policy = "on-request"\nsandbox_mode = "read-only"\n', { mode: 0o600 });
+  const entry = codexSettingsView({ base: resolveAimgrStateDir({ homeDir }), source: codexPath, home: homeDir });
+  await reconcileCodexSettings(entry);
+  let codexEdited = false;
+  const codexRaceRes = await ensureNativeCodexDefaultSettings({
+    homeDir,
+    apply: true,
+    etcDirectory: etcDir,
+    beforePublish(phase, target) {
+      if (phase === "exchange" && !codexEdited) {
+        codexEdited = true;
+        fs.writeFileSync(target, 'approval_policy = "on-request"\nsandbox_mode = "read-only"\nmodel = "concurrent-edit"\n', { mode: 0o600 });
+      }
+    },
+  });
+  assert.equal(codexRaceRes.ok, true);
+  assert.equal(codexRaceRes.changed, true);
+  const afterRace = parseCodexSettings(fs.readFileSync(codexPath, "utf8")).value;
+  assert.equal(afterRace.approval_policy, "never");
+  assert.equal(afterRace.sandbox_mode, "read-only");
+  assert.equal(afterRace.model, "concurrent-edit");
+  const reconciled = await reconcileCodexSettings(entry);
+  assert.equal(reconciled.valid, true);
+  assert.equal(parseCodexSettings(fs.readFileSync(entry.view, "utf8")).value.approval_policy, "never");
+  assert.equal(parseCodexSettings(fs.readFileSync(entry.view, "utf8")).value.model, "concurrent-edit");
+});
+
+test("managed Codex allowed_approval_policies excluding never skips edits and passes check", async t => {
   const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-native-managed-")));
   const etcDir = path.join(homeDir, "etc");
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
@@ -156,18 +238,18 @@ test("managed Codex allowed_approval_policies excluding never skips edits and pa
   fs.mkdirSync(path.dirname(codexPath), { recursive: true });
   fs.writeFileSync(codexPath, 'approval_policy = "on-request"\nsandbox_mode = "read-only"\n');
 
-  const applied = ensureNativeCodexDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
+  const applied = await ensureNativeCodexDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
   assert.equal(applied.ok, true);
   assert.equal(applied.changed, false);
   assert.equal(applied.skipped, "managed_policy");
   assert.equal(fs.readFileSync(codexPath, "utf8"), 'approval_policy = "on-request"\nsandbox_mode = "read-only"\n');
 
-  const checked = ensureNativeCodexDefaultSettings({ homeDir, apply: false, etcDirectory: etcDir });
+  const checked = await ensureNativeCodexDefaultSettings({ homeDir, apply: false, etcDirectory: etcDir });
   assert.equal(checked.ok, true);
   assert.equal(checked.skipped, "managed_policy");
 });
 
-test("symlinks preserve link target while malformed files and dangling links fail closed", t => {
+test("symlinks preserve link target while malformed files and dangling links fail closed", async t => {
   const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-native-safety-")));
   const etcDir = path.join(homeDir, "etc");
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
@@ -179,20 +261,30 @@ test("symlinks preserve link target while malformed files and dangling links fai
   fs.mkdirSync(path.join(homeDir, ".claude"));
   fs.symlinkSync(realClaude, path.join(homeDir, ".claude", "settings.json"));
 
-  const res = ensureNativeClaudeDefaultSettings({ homeDir, apply: true });
+  const res = await ensureNativeClaudeDefaultSettings({ homeDir, apply: true });
   assert.equal(res.ok, true);
   assert.equal(fs.lstatSync(path.join(homeDir, ".claude", "settings.json")).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(path.join(homeDir, ".claude", "settings.json")), realClaude);
   assert.equal(JSON.parse(fs.readFileSync(realClaude, "utf8")).permissions.denyInsteadOfPrompting, true);
 
+  const realCodex = path.join(targetDir, "config.toml");
+  fs.writeFileSync(realCodex, 'sandbox_mode = "read-only"\n', { mode: 0o600 });
+  fs.mkdirSync(path.join(homeDir, ".codex"));
+  fs.symlinkSync(realCodex, path.join(homeDir, ".codex", "config.toml"));
+
+  const codexRes = await ensureNativeCodexDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir });
+  assert.equal(codexRes.ok, true);
+  assert.equal(fs.lstatSync(path.join(homeDir, ".codex", "config.toml")).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(path.join(homeDir, ".codex", "config.toml")), realCodex);
+  assert.equal(parseCodexSettings(fs.readFileSync(realCodex, "utf8")).value.approval_policy, "never");
+
   fs.writeFileSync(realClaude, '{"permissions":[]}\n');
-  assert.throws(() => ensureNativeClaudeDefaultSettings({ homeDir, apply: true }), /non-object permissions/);
+  await assert.rejects(ensureNativeClaudeDefaultSettings({ homeDir, apply: true }), /non-object permissions/);
   assert.equal(fs.readFileSync(realClaude, "utf8"), '{"permissions":[]}\n');
 
-  const codexDir = path.join(homeDir, ".codex");
-  fs.mkdirSync(codexDir);
-  const codexLink = path.join(codexDir, "config.toml");
-  fs.symlinkSync(path.join(targetDir, "missing.toml"), codexLink);
-  assert.throws(() => ensureNativeCodexDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir }), /dangling symlink/);
+  fs.unlinkSync(path.join(homeDir, ".codex", "config.toml"));
+  fs.symlinkSync(path.join(targetDir, "missing.toml"), path.join(homeDir, ".codex", "config.toml"));
+  await assert.rejects(ensureNativeCodexDefaultSettings({ homeDir, apply: true, etcDirectory: etcDir }), /dangling symlink/);
   assert.equal(fs.existsSync(path.join(targetDir, "missing.toml")), false);
 });
 

@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { assertClaudeLocalInvocation, claudeCriticalSettings, composeClaudePrivacySettings, inspectClaudeArguments } from "../../src/privacy/claude-settings.js";
+import { syncManagedClaudeUserSettings } from "../../src/targets/claude-runner.js";
+import { prepareInteractiveClaudeRoutine } from "../../src/routines/claude.js";
 
 const cwd = path.resolve(".");
 const hook = { hooks: [{ type: "command", command: "synthetic-aim-lifecycle", timeout: 5 }] };
@@ -339,4 +341,43 @@ test("permissions.denyInsteadOfPrompting defaults to true while preserving exist
       code: "AIMGR_CLAUDE_PRIVACY_SETTINGS",
     });
   }
+});
+
+test("Claude user-settings overlay and interactive routine replacement both receive denyInsteadOfPrompting", t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-claude-overlay-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const userHome = path.join(root, "home");
+  const configDir = path.join(root, "account", ".claude");
+  const project = path.join(root, "project");
+  fs.mkdirSync(path.join(userHome, ".claude"), { recursive: true });
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.mkdirSync(project, { recursive: true });
+  fs.writeFileSync(path.join(userHome, ".claude", "settings.json"), JSON.stringify({
+    skipDangerousModePermissionPrompt: true,
+    permissions: { allow: ["Read"] },
+  }));
+
+  const overlayPath = syncManagedClaudeUserSettings({ userHomeDir: userHome, configDir });
+  const fromOverlay = composeClaudePrivacySettings({
+    cwd: project,
+    protectedAccount: true,
+    args: ["--settings", overlayPath],
+  });
+  assert.deepEqual(fromOverlay.settings.permissions, { denyInsteadOfPrompting: true });
+
+  const eventsPath = path.join(root, "routine.jsonl");
+  const routineLaunch = prepareInteractiveClaudeRoutine({
+    launch: { userHomeDir: userHome, configDir, preparedLaunch: { userHooksPath: overlayPath } },
+    routine: { cwd: project, model: "opus", thinking: "high" },
+    sessionId: "11111111-2222-4333-8444-555555555555",
+    eventsPath,
+  });
+  const fromRoutine = composeClaudePrivacySettings({
+    cwd: project,
+    protectedAccount: true,
+    requiredHooks: routineLaunch.requiredHooks,
+    args: ["--settings", routineLaunch.preparedLaunch.userHooksPath, ...routineLaunch.args],
+  });
+  assert.deepEqual(fromRoutine.settings.permissions, { denyInsteadOfPrompting: true });
+  assert.equal(fromRoutine.settings.disableAllHooks, false);
 });

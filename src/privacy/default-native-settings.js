@@ -1,10 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import lockfile from "proper-lockfile";
+import { resolveAimgrStateDir } from "../io/paths.js";
+import { codexStateIO } from "../io/codex-state-io.js";
 import { parseCodexSettings, updateCodexSettings } from "../io/codex-settings-toml.js";
 
 const isPlainObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const digest = text => createHash("sha256").update(text).digest("hex");
+const MAX_CONCURRENT_ATTEMPTS = 5;
 
 function resolveTargetFile(filePath, fsImpl) {
   const linkStat = fsImpl.lstatSync(filePath, { throwIfNoEntry: false });
@@ -24,7 +29,22 @@ function resolveTargetFile(filePath, fsImpl) {
   return { exists: true, target, mode: stat.mode & 0o777 };
 }
 
-function writeFileAtomically(targetPath, content, { mode, fsImpl = fs }) {
+function flushParentDir(targetPath, fsImpl) {
+  const dir = path.dirname(targetPath);
+  let fd;
+  try {
+    fd = fsImpl.openSync(dir, "r");
+    fsImpl.fsyncSync(fd);
+  } catch (error) {
+    if (!["EACCES", "EINVAL", "EROFS"].includes(error?.code)) throw error;
+  } finally {
+    if (fd !== undefined) {
+      try { fsImpl.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function writeStagedFile(targetPath, content, { mode, fsImpl = fs }) {
   const dir = path.dirname(targetPath);
   const staged = path.join(dir, `.${path.basename(targetPath)}.aimgr-${process.pid}-${randomUUID()}`);
   let fd;
@@ -35,7 +55,7 @@ function writeFileAtomically(targetPath, content, { mode, fsImpl = fs }) {
     fsImpl.fsyncSync(fd);
     fsImpl.closeSync(fd);
     fd = undefined;
-    fsImpl.renameSync(staged, targetPath);
+    return staged;
   } catch (error) {
     if (fd !== undefined) {
       try { fsImpl.closeSync(fd); } catch {}
@@ -43,6 +63,126 @@ function writeFileAtomically(targetPath, content, { mode, fsImpl = fs }) {
     try { fsImpl.rmSync(staged, { force: true }); } catch {}
     throw error;
   }
+}
+
+async function withTargetLock(lockPath, fn, fsImpl = fs) {
+  fsImpl.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+  const release = await lockfile.lock(lockPath, {
+    realpath: false,
+    retries: { retries: 150, factor: 1.2, minTimeout: 20, maxTimeout: 250, randomize: true },
+    stale: 30_000,
+  });
+  try {
+    return await fn();
+  } finally {
+    await release();
+  }
+}
+
+async function publishWithConcurrentMerge({
+  filePath,
+  createMode,
+  lockPathForTarget,
+  compute,
+  fsImpl = fs,
+  stateIO = codexStateIO,
+  beforePublish,
+}) {
+  const initial = resolveTargetFile(filePath, fsImpl);
+  let lockTarget;
+  if (initial.exists) {
+    lockTarget = initial.target;
+  } else {
+    fsImpl.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    lockTarget = path.join(fsImpl.realpathSync(path.dirname(filePath)), path.basename(filePath));
+  }
+  return await withTargetLock(lockPathForTarget(lockTarget), async () => {
+    for (let attempt = 0; attempt < MAX_CONCURRENT_ATTEMPTS; attempt += 1) {
+      const resolved = resolveTargetFile(filePath, fsImpl);
+      if (!resolved.exists) {
+        const next = compute(null, filePath);
+        fsImpl.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+        const staged = writeStagedFile(filePath, next.content, { mode: createMode, fsImpl });
+        try {
+          beforePublish?.("create", filePath, attempt);
+          fsImpl.linkSync(staged, filePath);
+          fsImpl.unlinkSync(staged);
+          flushParentDir(filePath, fsImpl);
+          return { ok: true, changed: true, created: true, path: filePath };
+        } catch (error) {
+          try { fsImpl.rmSync(staged, { force: true }); } catch {}
+          if (error?.code === "EEXIST") continue;
+          throw error;
+        }
+      }
+
+      const raw = fsImpl.readFileSync(resolved.target, "utf8");
+      const next = compute(raw, resolved.target);
+      if (!next.changed) {
+        return { ok: true, changed: false, created: false, path: resolved.target };
+      }
+
+      let staged = writeStagedFile(resolved.target, next.content, { mode: resolved.mode, fsImpl });
+      let published = next.content;
+      try {
+        beforePublish?.("exchange", resolved.target, attempt);
+        stateIO({ operation: "exchange", target: resolved.target, staged });
+      } catch (error) {
+        try { fsImpl.rmSync(staged, { force: true }); } catch {}
+        throw error;
+      }
+
+      let expectedDisplaced = raw;
+      for (let mergeAttempt = 0; mergeAttempt < MAX_CONCURRENT_ATTEMPTS; mergeAttempt += 1) {
+        const displaced = fsImpl.readFileSync(staged, "utf8");
+        if (displaced === expectedDisplaced) {
+          fsImpl.rmSync(staged, { force: true });
+          return { ok: true, changed: true, created: false, path: resolved.target };
+        }
+        // Another writer updated resolved.target between our read and atomic swap.
+        // Re-merge our single default key onto their displaced bytes, or restore
+        // their exact file if the default is already satisfied or cannot merge safely.
+        let remerged;
+        try {
+          remerged = compute(displaced, resolved.target);
+        } catch (error) {
+          try { stateIO({ operation: "exchange", target: resolved.target, staged }); } finally {
+            fsImpl.rmSync(staged, { force: true });
+          }
+          throw error;
+        }
+        if (!remerged.changed) {
+          try { stateIO({ operation: "exchange", target: resolved.target, staged }); } finally {
+            fsImpl.rmSync(staged, { force: true });
+          }
+          return { ok: true, changed: false, created: false, path: resolved.target };
+        }
+        if (mergeAttempt + 1 >= MAX_CONCURRENT_ATTEMPTS) {
+          try { stateIO({ operation: "exchange", target: resolved.target, staged }); } finally {
+            fsImpl.rmSync(staged, { force: true });
+          }
+          throw new Error(`Concurrent edits prevented updating ${resolved.target}.`);
+        }
+        const modeNow = fsImpl.statSync(staged).mode & 0o777;
+        const nextStaged = writeStagedFile(resolved.target, remerged.content, { mode: modeNow, fsImpl });
+        try {
+          beforePublish?.("remerge", resolved.target, mergeAttempt);
+          stateIO({ operation: "exchange", target: resolved.target, staged: nextStaged });
+        } catch (error) {
+          fsImpl.rmSync(nextStaged, { force: true });
+          try { stateIO({ operation: "exchange", target: resolved.target, staged }); } finally {
+            fsImpl.rmSync(staged, { force: true });
+          }
+          throw error;
+        }
+        fsImpl.rmSync(staged, { force: true });
+        expectedDisplaced = published;
+        published = remerged.content;
+        staged = nextStaged;
+      }
+    }
+    throw new Error(`Concurrent edits prevented updating ${filePath}.`);
+  }, fsImpl);
 }
 
 function readOptionalManagedCodexRequirements({
@@ -106,10 +246,67 @@ function insertTopLevelCodexKey(text, key, valueLiteral) {
   return hasBom ? `\uFEFF${assignment}${body}` : `${assignment}${body}`;
 }
 
-export function ensureNativeClaudeDefaultSettings({
+function computeClaudeSettings(raw, targetPath) {
+  if (raw === null) {
+    return {
+      changed: true,
+      content: `${JSON.stringify({ permissions: { denyInsteadOfPrompting: true } }, null, 2)}\n`,
+    };
+  }
+  const stripped = raw.replace(/^\uFEFF/, "");
+  let parsed;
+  try {
+    parsed = stripped.trim() ? JSON.parse(stripped) : {};
+  } catch {
+    throw new Error(`Refusing to modify malformed JSON in ${targetPath}.`);
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Refusing to modify non-object JSON in ${targetPath}.`);
+  }
+  if (parsed.permissions !== undefined && !isPlainObject(parsed.permissions)) {
+    throw new Error(`Refusing to modify non-object permissions field in ${targetPath}.`);
+  }
+  if (parsed.permissions?.denyInsteadOfPrompting === true) {
+    return { changed: false, content: raw };
+  }
+  const next = {
+    ...parsed,
+    permissions: {
+      ...(parsed.permissions ?? {}),
+      denyInsteadOfPrompting: true,
+    },
+  };
+  return { changed: true, content: `${JSON.stringify(next, null, 2)}\n` };
+}
+
+function computeCodexSettings(raw, targetPath) {
+  if (raw === null) {
+    return { changed: true, content: 'approval_policy = "never"\n' };
+  }
+  let parsed;
+  try {
+    parsed = parseCodexSettings(raw);
+  } catch {
+    throw new Error(`Refusing to modify malformed TOML in ${targetPath}.`);
+  }
+  if (parsed.value.approval_policy === "never") {
+    return { changed: false, content: raw };
+  }
+  const updated = Object.hasOwn(parsed.value, "approval_policy")
+    ? updateCodexSettings(raw, [{ keys: ["approval_policy"], value: "never" }])
+    : insertTopLevelCodexKey(raw, "approval_policy", '"never"');
+  if (parseCodexSettings(updated).value.approval_policy !== "never") {
+    throw new Error(`Failed to verify updated approval_policy in ${targetPath}.`);
+  }
+  return { changed: true, content: updated };
+}
+
+export async function ensureNativeClaudeDefaultSettings({
   homeDir,
   apply = true,
   fsImpl = fs,
+  stateIO = codexStateIO,
+  beforePublish,
 } = {}) {
   if (!homeDir || !path.isAbsolute(homeDir)) {
     throw new Error("ensureNativeClaudeDefaultSettings requires an absolute homeDir.");
@@ -120,49 +317,34 @@ export function ensureNativeClaudeDefaultSettings({
     if (!apply) {
       return { ok: false, changed: false, path: filePath, reason: "missing ~/.claude/settings.json" };
     }
-    fsImpl.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    const content = `${JSON.stringify({ permissions: { denyInsteadOfPrompting: true } }, null, 2)}\n`;
-    writeFileAtomically(filePath, content, { mode: 0o644, fsImpl });
-    return { ok: true, changed: true, created: true, path: filePath };
+  } else {
+    const raw = fsImpl.readFileSync(resolved.target, "utf8");
+    const check = computeClaudeSettings(raw, resolved.target);
+    if (!check.changed) {
+      return { ok: true, changed: false, created: false, path: resolved.target };
+    }
+    if (!apply) {
+      return {
+        ok: false,
+        changed: false,
+        path: resolved.target,
+        reason: `permissions.denyInsteadOfPrompting is not true in ${resolved.target}`,
+      };
+    }
   }
-
-  const raw = fsImpl.readFileSync(resolved.target, "utf8");
-  const stripped = raw.replace(/^\uFEFF/, "");
-  let parsed;
-  try {
-    parsed = stripped.trim() ? JSON.parse(stripped) : {};
-  } catch {
-    throw new Error(`Refusing to modify malformed JSON in ${resolved.target}.`);
-  }
-  if (!isPlainObject(parsed)) {
-    throw new Error(`Refusing to modify non-object JSON in ${resolved.target}.`);
-  }
-  if (parsed.permissions !== undefined && !isPlainObject(parsed.permissions)) {
-    throw new Error(`Refusing to modify non-object permissions field in ${resolved.target}.`);
-  }
-  if (parsed.permissions?.denyInsteadOfPrompting === true) {
-    return { ok: true, changed: false, created: false, path: resolved.target };
-  }
-  if (!apply) {
-    return {
-      ok: false,
-      changed: false,
-      path: resolved.target,
-      reason: `permissions.denyInsteadOfPrompting is not true in ${resolved.target}`,
-    };
-  }
-  const next = {
-    ...parsed,
-    permissions: {
-      ...(parsed.permissions ?? {}),
-      denyInsteadOfPrompting: true,
-    },
-  };
-  writeFileAtomically(resolved.target, `${JSON.stringify(next, null, 2)}\n`, { mode: resolved.mode, fsImpl });
-  return { ok: true, changed: true, created: false, path: resolved.target };
+  const stateDir = resolveAimgrStateDir({ homeDir });
+  return await publishWithConcurrentMerge({
+    filePath,
+    createMode: 0o644,
+    lockPathForTarget: target => path.join(stateDir, "settings-locks", `claude-${digest(target)}`),
+    compute: computeClaudeSettings,
+    fsImpl,
+    stateIO,
+    beforePublish,
+  });
 }
 
-export function ensureNativeCodexDefaultSettings({
+export async function ensureNativeCodexDefaultSettings({
   homeDir,
   apply = true,
   etcDirectory,
@@ -171,6 +353,8 @@ export function ensureNativeCodexDefaultSettings({
   codexRuntimeRoot = "/opt/aimgr-codex-runtime",
   fsImpl = fs,
   execFileSyncImpl = execFileSync,
+  stateIO = codexStateIO,
+  beforePublish,
 } = {}) {
   if (!homeDir || !path.isAbsolute(homeDir)) {
     throw new Error("ensureNativeCodexDefaultSettings requires an absolute homeDir.");
@@ -188,41 +372,37 @@ export function ensureNativeCodexDefaultSettings({
     if (!apply) {
       return { ok: false, changed: false, path: filePath, reason: "missing ~/.codex/config.toml" };
     }
-    fsImpl.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    writeFileAtomically(filePath, 'approval_policy = "never"\n', { mode: 0o600, fsImpl });
-    return { ok: true, changed: true, created: true, path: filePath };
+  } else {
+    const raw = fsImpl.readFileSync(resolved.target, "utf8");
+    const check = computeCodexSettings(raw, resolved.target);
+    if (!check.changed) {
+      return { ok: true, changed: false, created: false, path: resolved.target };
+    }
+    if (!apply) {
+      return {
+        ok: false,
+        changed: false,
+        path: resolved.target,
+        reason: `approval_policy is not "never" in ${resolved.target}`,
+      };
+    }
   }
-
-  const raw = fsImpl.readFileSync(resolved.target, "utf8");
-  let parsed;
-  try {
-    parsed = parseCodexSettings(raw);
-  } catch {
-    throw new Error(`Refusing to modify malformed TOML in ${resolved.target}.`);
-  }
-  if (parsed.value.approval_policy === "never") {
-    return { ok: true, changed: false, created: false, path: resolved.target };
-  }
-  if (!apply) {
-    return {
-      ok: false,
-      changed: false,
-      path: resolved.target,
-      reason: `approval_policy is not "never" in ${resolved.target}`,
-    };
-  }
-  const updated = Object.hasOwn(parsed.value, "approval_policy")
-    ? updateCodexSettings(raw, [{ keys: ["approval_policy"], value: "never" }])
-    : insertTopLevelCodexKey(raw, "approval_policy", '"never"');
-  if (parseCodexSettings(updated).value.approval_policy !== "never") {
-    throw new Error(`Failed to verify updated approval_policy in ${resolved.target}.`);
-  }
-  writeFileAtomically(resolved.target, updated, { mode: resolved.mode, fsImpl });
-  return { ok: true, changed: true, created: false, path: resolved.target };
+  // Share the exact source lock path used by src/io/codex-settings.js so
+  // live Codex settings reconciliation never races this update.
+  const stateDir = resolveAimgrStateDir({ homeDir });
+  return await publishWithConcurrentMerge({
+    filePath,
+    createMode: 0o600,
+    lockPathForTarget: target => path.join(stateDir, "codex-settings", `source-${digest(target)}`),
+    compute: computeCodexSettings,
+    fsImpl,
+    stateIO,
+    beforePublish,
+  });
 }
 
-export function ensureNativeDefaultSettings(options = {}) {
-  const claude = ensureNativeClaudeDefaultSettings(options);
-  const codex = ensureNativeCodexDefaultSettings(options);
+export async function ensureNativeDefaultSettings(options = {}) {
+  const claude = await ensureNativeClaudeDefaultSettings(options);
+  const codex = await ensureNativeCodexDefaultSettings(options);
   return { ok: claude.ok && codex.ok, claude, codex };
 }
