@@ -47,8 +47,8 @@ try {
   if (json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else if (!result.ok) {
-    for (const part of [result.claude, result.codex, result.codexWrapper]) {
-      if (!part.ok && part.reason) process.stderr.write(`${part.reason}\n`);
+    for (const part of [result.claude, result.codex, result.codexWrapper, result.codexLoginHook]) {
+      if (part && !part.ok && part.reason) process.stderr.write(`${part.reason}\n`);
     }
   }
   if (!result.ok) process.exit(1);

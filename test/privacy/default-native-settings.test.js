@@ -6,11 +6,12 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  CODEX_SYSTEM_SHIM_MARKER,
+  CODEX_LOGIN_HOOK_MARKER,
   CODEX_WRAPPER_MARKER,
   ensureNativeClaudeDefaultSettings,
   ensureNativeCodexCommandWrapper,
   ensureNativeCodexDefaultSettings,
+  ensureNativeCodexLoginHook,
   ensureNativeDefaultSettings,
 } from "../../src/privacy/default-native-settings.js";
 import { codexSettingsView, reconcileCodexSettings } from "../../src/io/codex-settings.js";
@@ -526,29 +527,213 @@ test("bare Codex command wrapper covers Homebrew-absent, symlinked, and Linux NV
   await assert.rejects(ensureNativeCodexCommandWrapper({
     homeDir: badHome, binDir: badBin, apply: true, pathEnv: "", fallbackPaths: [], etcDirectory: etcDir,
   }), /dangling or non-executable symlink/);
+});
 
-  // 8. System login-shell path shim ahead on PATH is skipped so ~/.local/bin/codex never wraps it recursively.
-  const sysShimDir = path.join(root, "opt-aimgr-codex-bin");
-  fs.mkdirSync(sysShimDir, { recursive: true });
-  const sysShim = path.join(sysShimDir, "codex");
-  fs.writeFileSync(sysShim, `#!/bin/sh\n${CODEX_SYSTEM_SHIM_MARKER}\nexit 0\n`, { mode: 0o755 });
-  const sysHome = path.join(root, "sys-shim-home");
-  const sysBin = path.join(sysHome, ".local", "bin");
-  const sysApplied = await ensureNativeCodexCommandWrapper({
-    homeDir: sysHome,
-    binDir: sysBin,
-    apply: true,
-    pathEnv: `${sysShimDir}${path.delimiter}${fakeBin}`,
-    fallbackPaths: [],
-    etcDirectory: etcDir,
+test("macOS Codex login hook routes login Bash/sh to managed wrapper while preserving startup selection, opt-outs and unrelated commands", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-codex-login-hook-")));
+  const etcDir = path.join(root, "etc");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const fakeVendorBin = path.join(root, "homebrew", "bin");
+  fs.mkdirSync(fakeVendorBin, { recursive: true });
+  const fakeVendorCodex = path.join(fakeVendorBin, "codex");
+  const fakeVendorOther = path.join(fakeVendorBin, "unrelated-tool");
+  fs.writeFileSync(fakeVendorCodex, "#!/bin/sh\nprintf 'VENDOR:%s\\n' \"$*\"\n", { mode: 0o755 });
+  fs.writeFileSync(fakeVendorOther, "#!/bin/sh\nprintf 'VENDOR_OTHER\\n'\n", { mode: 0o755 });
+
+  // Helper that simulates macOS `/etc/profile` path_helper ordering (vendor ahead of ~/.local/bin)
+  // and sources the user's Bash-selected login startup file (.bash_profile -> .bash_login -> .profile).
+  const runSimLoginBash = (homeDir, cmd, extraEnv = {}) => {
+    const script = [
+      `PATH=${JSON.stringify(`${fakeVendorBin}:/usr/bin:/bin:${path.join(homeDir, ".local", "bin")}`)}`,
+      "export PATH",
+      'if [ -r "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile";',
+      'elif [ -r "$HOME/.bash_login" ]; then . "$HOME/.bash_login";',
+      'elif [ -r "$HOME/.profile" ]; then . "$HOME/.profile"; fi',
+      cmd,
+    ].join("\n");
+    return spawnSync("/bin/bash", ["-c", script], {
+      encoding: "utf8",
+      env: { HOME: homeDir, ...extraEnv },
+    });
+  };
+  const simProbe = ({ homeDir }) => {
+    const r = runSimLoginBash(homeDir, 'command -v codex 2>/dev/null || true');
+    return (r.stdout || "").trim().split(/\r?\n/).filter(Boolean).at(-1) || "";
+  };
+
+  // 1. Affected Mac with no startup files (M5 / mini-1..5 / old-m1 shape):
+  //    creates ~/.profile (NOT ~/.bash_profile), Codex-only codex-bin/codex, and codex-login.sh.
+  const m5Home = path.join(root, "m5-home");
+  const m5Bin = path.join(m5Home, ".local", "bin");
+  fs.mkdirSync(m5Bin, { recursive: true });
+  fs.writeFileSync(path.join(m5Bin, "unrelated-tool"), "#!/bin/sh\nprintf 'LOCAL_OTHER\\n'\n", { mode: 0o755 });
+  await ensureNativeCodexCommandWrapper({
+    homeDir: m5Home, binDir: m5Bin, apply: true, pathEnv: fakeVendorBin, fallbackPaths: [], etcDirectory: etcDir,
   });
-  assert.equal(sysApplied.ok, true);
-  assert.equal(sysApplied.target, fakeCodex);
-  const recHome = path.join(root, "sys-shim-link-home");
-  const recBin = path.join(recHome, ".local", "bin");
-  fs.mkdirSync(recBin, { recursive: true });
-  fs.symlinkSync(sysShim, path.join(recBin, "codex"));
-  await assert.rejects(ensureNativeCodexCommandWrapper({
-    homeDir: recHome, binDir: recBin, apply: true, pathEnv: "", fallbackPaths: [], etcDirectory: etcDir,
-  }), /recursive AI Manager wrapper/);
+
+  const beforeM5 = await ensureNativeCodexLoginHook({
+    homeDir: m5Home, binDir: m5Bin, apply: false, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(beforeM5.ok, false);
+  assert.match(beforeM5.reason, /login Bash resolves/);
+
+  const appliedM5 = await ensureNativeCodexLoginHook({
+    homeDir: m5Home, binDir: m5Bin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(appliedM5.ok, true);
+  assert.equal(appliedM5.changed, true);
+  assert.equal(fs.existsSync(path.join(m5Home, ".bash_profile")), false);
+  assert.equal(fs.existsSync(path.join(m5Home, ".bash_login")), false);
+  assert.equal(fs.existsSync(path.join(m5Home, ".profile")), true);
+  const hookScript = path.join(m5Home, ".config", "aimgr", "codex-login.sh");
+  const codexBinDir = path.join(m5Home, ".config", "aimgr", "codex-bin");
+  assert.deepEqual(fs.readdirSync(codexBinDir), ["codex"]);
+  assert.equal(spawnSync("/bin/sh", ["-n", hookScript], { encoding: "utf8" }).status, 0);
+
+  // Bare `codex` resolves to managed wrapper; unrelated commands keep vendor resolution; runtime opt-out works.
+  const m5CodexRun = runSimLoginBash(m5Home, "codex exec resume sid-1");
+  assert.equal(m5CodexRun.status, 0, m5CodexRun.stderr);
+  assert.equal(m5CodexRun.stdout.trim(), 'VENDOR:-c approval_policy="never" exec resume sid-1');
+  const m5ExplicitRun = runSimLoginBash(m5Home, "codex -a on-request exec resume sid-1");
+  assert.equal(m5ExplicitRun.stdout.trim(), "VENDOR:-a on-request exec resume sid-1");
+  const m5OtherRun = runSimLoginBash(m5Home, "unrelated-tool");
+  assert.equal(m5OtherRun.stdout.trim(), "VENDOR_OTHER");
+  const m5OptOutEnv = runSimLoginBash(m5Home, "command -v codex", { AIMGR_NO_CODEX_LOGIN_HOOK: "1" });
+  assert.equal(m5OptOutEnv.stdout.trim(), fakeVendorCodex);
+
+  // Repeat apply is exact no-op (inodes preserved) and check passes; ensureNativeCodexCommandWrapper never wraps codex-bin recursively.
+  const profileIno = fs.statSync(path.join(m5Home, ".profile")).ino;
+  const hookIno = fs.statSync(hookScript).ino;
+  const repeatM5 = await ensureNativeCodexLoginHook({
+    homeDir: m5Home, binDir: m5Bin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(repeatM5.ok, true);
+  assert.equal(repeatM5.changed, false);
+  assert.equal(fs.statSync(path.join(m5Home, ".profile")).ino, profileIno);
+  assert.equal(fs.statSync(hookScript).ino, hookIno);
+  assert.equal((await ensureNativeCodexLoginHook({
+    homeDir: m5Home, binDir: m5Bin, apply: false, platform: "darwin", probeLoginCodex: simProbe,
+  })).ok, true);
+  const reWrap = await ensureNativeCodexCommandWrapper({
+    homeDir: m5Home, binDir: m5Bin, apply: true, pathEnv: `${codexBinDir}:${fakeVendorBin}`, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  assert.equal(reWrap.ok, true);
+  assert.equal(reWrap.target, fakeVendorCodex);
+
+  // 2. Host where login Bash already resolves ~/.local/bin/codex (m3-max / studio shape): zero files touched.
+  const resolvedHome = path.join(root, "already-resolved-home");
+  const resolvedBin = path.join(resolvedHome, ".local", "bin");
+  fs.mkdirSync(resolvedBin, { recursive: true });
+  const existingBp = 'export PATH="$HOME/.local/bin:$PATH"\n';
+  fs.writeFileSync(path.join(resolvedHome, ".bash_profile"), existingBp, { mode: 0o600 });
+  const bpIno = fs.statSync(path.join(resolvedHome, ".bash_profile")).ino;
+  await ensureNativeCodexCommandWrapper({
+    homeDir: resolvedHome, binDir: resolvedBin, apply: true, pathEnv: fakeVendorBin, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  const alreadyRes = await ensureNativeCodexLoginHook({
+    homeDir: resolvedHome, binDir: resolvedBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(alreadyRes.ok, true);
+  assert.equal(alreadyRes.skipped, "already_resolved");
+  assert.equal(fs.statSync(path.join(resolvedHome, ".bash_profile")).ino, bpIno);
+  assert.equal(fs.readFileSync(path.join(resolvedHome, ".bash_profile"), "utf8"), existingBp);
+  assert.equal(fs.existsSync(path.join(resolvedHome, ".profile")), false);
+  assert.equal(fs.existsSync(path.join(resolvedHome, ".config", "aimgr", "codex-login.sh")), false);
+
+  // 3. Existing ~/.bash_login is preserved and never shadowed by creating ~/.bash_profile.
+  const loginHome = path.join(root, "bash-login-home");
+  const loginBin = path.join(loginHome, ".local", "bin");
+  fs.mkdirSync(loginBin, { recursive: true });
+  fs.writeFileSync(path.join(loginHome, ".bash_login"), 'export EXISTING_VAR="kept"\n', { mode: 0o640 });
+  await ensureNativeCodexCommandWrapper({
+    homeDir: loginHome, binDir: loginBin, apply: true, pathEnv: fakeVendorBin, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  const appliedLogin = await ensureNativeCodexLoginHook({
+    homeDir: loginHome, binDir: loginBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(appliedLogin.ok, true);
+  assert.equal(appliedLogin.startupFile, path.join(loginHome, ".bash_login"));
+  assert.equal(fs.existsSync(path.join(loginHome, ".bash_profile")), false);
+  assert.equal(fs.existsSync(path.join(loginHome, ".profile")), false);
+  assert.equal(fs.statSync(path.join(loginHome, ".bash_login")).mode & 0o777, 0o640);
+  const loginCheck = runSimLoginBash(loginHome, 'printf "%s|%s\\n" "$EXISTING_VAR" "$(command -v codex)"');
+  assert.equal(loginCheck.stdout.trim(), `kept|${path.join(loginHome, ".config", "aimgr", "codex-bin", "codex")}`);
+
+  // 4. Commenting out the startup line (or setting AIMGR_NO_CODEX_LOGIN_HOOK=1) is honored as a persistent user opt-out.
+  const commented = fs.readFileSync(path.join(m5Home, ".profile"), "utf8")
+    .split("\n")
+    .map(l => (l.includes("codex-login.sh") && !l.startsWith("#") ? `# ${l}` : l))
+    .join("\n");
+  fs.writeFileSync(path.join(m5Home, ".profile"), commented);
+  const optOutCheck = await ensureNativeCodexLoginHook({
+    homeDir: m5Home, binDir: m5Bin, apply: false, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(optOutCheck.ok, true);
+  assert.equal(optOutCheck.skipped, "user_opt_out");
+  const optOutApply = await ensureNativeCodexLoginHook({
+    homeDir: m5Home, binDir: m5Bin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(optOutApply.ok, true);
+  assert.equal(optOutApply.skipped, "user_opt_out");
+  assert.equal(fs.readFileSync(path.join(m5Home, ".profile"), "utf8"), commented);
+
+  // 5. Managed policy teardown removes managed hook files and empty AI-Manager-created ~/.profile cleanly.
+  const tearHome = path.join(root, "teardown-home");
+  const tearBin = path.join(tearHome, ".local", "bin");
+  fs.mkdirSync(tearBin, { recursive: true });
+  await ensureNativeCodexCommandWrapper({
+    homeDir: tearHome, binDir: tearBin, apply: true, pathEnv: fakeVendorBin, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  await ensureNativeCodexLoginHook({
+    homeDir: tearHome, binDir: tearBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(fs.existsSync(path.join(tearHome, ".profile")), true);
+  // Remove managed wrapper (simulating managed_policy disallowing "never").
+  fs.unlinkSync(path.join(tearBin, "codex"));
+  assert.equal((await ensureNativeCodexLoginHook({
+    homeDir: tearHome, binDir: tearBin, apply: false, platform: "darwin", probeLoginCodex: simProbe,
+  })).ok, false);
+  const torn = await ensureNativeCodexLoginHook({
+    homeDir: tearHome, binDir: tearBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  assert.equal(torn.ok, true);
+  assert.equal(torn.removed, true);
+  assert.equal(fs.existsSync(path.join(tearHome, ".profile")), false);
+  assert.equal(fs.existsSync(path.join(tearHome, ".config", "aimgr", "codex-login.sh")), false);
+  assert.equal(fs.existsSync(path.join(tearHome, ".config", "aimgr", "codex-bin", "codex")), false);
+
+  // 6. Non-Darwin skips cleanly with zero writes.
+  const linuxRes = await ensureNativeCodexLoginHook({
+    homeDir: tearHome, binDir: tearBin, apply: true, platform: "linux",
+  });
+  assert.equal(linuxRes.ok, true);
+  assert.equal(linuxRes.skipped, "non_darwin");
+
+  // 7. Real macOS /bin/bash -lc + /bin/sh -lc end-to-end check on isolated HOME when Homebrew codex exists.
+  if (process.platform === "darwin" && fs.existsSync("/opt/homebrew/bin/codex")) {
+    const realIsoHome = path.join(root, "real-darwin-bash-lc");
+    fs.mkdirSync(realIsoHome, { recursive: true });
+    const res = await ensureNativeDefaultSettings({
+      homeDir: realIsoHome, apply: true, etcDirectory: etcDir,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.codexLoginHook.ok, true);
+    assert.equal(fs.existsSync(path.join(realIsoHome, ".bash_profile")), false);
+    assert.equal(fs.existsSync(path.join(realIsoHome, ".profile")), true);
+    assert.match(fs.readFileSync(path.join(realIsoHome, ".config", "aimgr", "codex-login.sh"), "utf8"), new RegExp(CODEX_LOGIN_HOOK_MARKER));
+    for (const shBin of ["/bin/bash", "/bin/sh"]) {
+      const r = spawnSync(shBin, ["-lc", "command -v codex"], {
+        encoding: "utf8",
+        env: { HOME: realIsoHome, USER: process.env.USER ?? "", LOGNAME: process.env.LOGNAME ?? "" },
+      });
+      assert.equal(r.status, 0, `${shBin}: ${r.stderr}`);
+      assert.equal(fs.realpathSync(r.stdout.trim()), fs.realpathSync(path.join(realIsoHome, ".local", "bin", "codex")));
+    }
+    const rOptOut = spawnSync("/bin/bash", ["-lc", "command -v codex"], {
+      encoding: "utf8",
+      env: { HOME: realIsoHome, USER: process.env.USER ?? "", LOGNAME: process.env.LOGNAME ?? "", AIMGR_NO_CODEX_LOGIN_HOOK: "1" },
+    });
+    assert.equal(rOptOut.stdout.trim(), "/opt/homebrew/bin/codex");
+  }
 });

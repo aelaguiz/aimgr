@@ -12,15 +12,12 @@ const isPlainObject = value => value !== null && typeof value === "object" && !A
 const digest = text => createHash("sha256").update(text).digest("hex");
 const MAX_CONCURRENT_ATTEMPTS = 5;
 export const CODEX_WRAPPER_MARKER = "# Managed by AI Manager: default-codex-approval-policy-v1";
-export const CODEX_SYSTEM_SHIM_MARKER = "# Managed by AI Manager: system-codex-path-shim-v1";
+export const CODEX_LOGIN_HOOK_MARKER = "# Managed by AI Manager: codex-login-path-v1";
+const CODEX_LOGIN_HOOK_COMMENT = `${CODEX_LOGIN_HOOK_MARKER} (comment out to opt out)`;
+const CODEX_LOGIN_SOURCE_LINE = '[ ! -r "$HOME/.config/aimgr/codex-login.sh" ] || . "$HOME/.config/aimgr/codex-login.sh"';
 const CODEX_PRESERVED_NAME = ".codex.aimgr-native";
 const DEFAULT_CODEX_FALLBACK_PATHS = ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"];
 const DEFAULT_CODEX_PROFILE_HELPER = fileURLToPath(new URL("../../scripts/codex-profile-policy.mjs", import.meta.url));
-
-function isAimgrManagedCodexShimText(text) {
-  return typeof text === "string"
-    && (text.includes(CODEX_WRAPPER_MARKER) || text.includes(CODEX_SYSTEM_SHIM_MARKER));
-}
 
 function shellSingleQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -188,13 +185,14 @@ function isValidWrapperTarget(candidate, wrapperPath, fsImpl) {
   if (!isExecutableRegularFile(candidate, fsImpl)) return false;
   if (sameRealPath(candidate, wrapperPath, fsImpl)) return false;
   const text = readSmallTargetText(candidate, fsImpl);
-  if (isAimgrManagedCodexShimText(text)) return false;
+  if (text && text.includes(CODEX_WRAPPER_MARKER)) return false;
   return true;
 }
 
 function findUnderlyingCodexOnPath({ binDir, pathEnv, fallbackPaths = DEFAULT_CODEX_FALLBACK_PATHS, fsImpl = fs }) {
   let canonicalBinDir = path.resolve(binDir);
   try { canonicalBinDir = fsImpl.realpathSync(binDir); } catch {}
+  const wrapperPath = path.join(canonicalBinDir, "codex");
   const dirs = String(pathEnv ?? "").split(path.delimiter).filter(Boolean);
   const candidates = [...dirs.map(dir => path.join(dir, "codex")), ...fallbackPaths];
   const seen = new Set();
@@ -205,9 +203,10 @@ function findUnderlyingCodexOnPath({ binDir, pathEnv, fallbackPaths = DEFAULT_CO
     let candidateDir = path.dirname(resolved);
     try { candidateDir = fsImpl.realpathSync(candidateDir); } catch {}
     if (candidateDir === canonicalBinDir) continue;
+    if (sameRealPath(resolved, wrapperPath, fsImpl)) continue;
     if (!isExecutableRegularFile(resolved, fsImpl)) continue;
     const text = readSmallTargetText(resolved, fsImpl);
-    if (isAimgrManagedCodexShimText(text)) continue;
+    if (text && text.includes(CODEX_WRAPPER_MARKER)) continue;
     return resolved;
   }
   return null;
@@ -777,7 +776,7 @@ export async function ensureNativeCodexCommandWrapper({
         throw new Error(`Refusing to wrap dangling or non-executable symlink ${wrapperPath} -> ${rawLink}.`);
       }
       const linkText = readSmallTargetText(resolvedLink, fsImpl);
-      if (isAimgrManagedCodexShimText(linkText)) {
+      if (linkText && linkText.includes(CODEX_WRAPPER_MARKER)) {
         throw new Error(`Refusing to wrap recursive AI Manager wrapper ${wrapperPath}.`);
       }
       // Preserve the original symlink verbatim for inspection and clean rollback.
@@ -827,9 +826,374 @@ export async function ensureNativeCodexCommandWrapper({
   }, fsImpl);
 }
 
+function renderCodexLoginHook({ codexBinDir, targetPath }) {
+  const quotedCodexBinDir = shellSingleQuote(codexBinDir);
+  const quotedTarget = shellSingleQuote(targetPath);
+  return [
+    CODEX_LOGIN_HOOK_MARKER,
+    "# Prepends AI Manager's Codex-only shim directory in login shells only when bare",
+    "# `codex` would otherwise resolve to the unwrapped underlying binary instead of",
+    "# the user's managed Codex wrapper. Preserves all unrelated command resolution.",
+    "# Set AIMGR_NO_CODEX_LOGIN_HOOK=1 or comment out the startup source line to opt out.",
+    'if [ "${AIMGR_NO_CODEX_LOGIN_HOOK:-0}" != "1" ]; then',
+    `  aimgr_codex_bin_dir=${quotedCodexBinDir}`,
+    `  aimgr_codex_target=${quotedTarget}`,
+    '  if [ -x "$aimgr_codex_bin_dir/codex" ]; then',
+    '    case ":${PATH:-}:" in',
+    '      *":$aimgr_codex_bin_dir:"*) ;;',
+    '      *)',
+    '        aimgr_codex_resolved="$(command -v codex 2>/dev/null || true)"',
+    '        if [ -n "$aimgr_codex_resolved" ] && [ ! "$aimgr_codex_resolved" -ef "$aimgr_codex_bin_dir/codex" ] && [ "$aimgr_codex_resolved" -ef "$aimgr_codex_target" ]; then',
+    '          PATH="$aimgr_codex_bin_dir${PATH:+:$PATH}"',
+    '          export PATH',
+    '        fi',
+    '        ;;',
+    '    esac',
+    '  fi',
+    '  unset aimgr_codex_bin_dir aimgr_codex_target aimgr_codex_resolved',
+    'fi',
+    "",
+  ].join("\n");
+}
+
+function selectBashLoginStartupFile(homeDir, fsImpl) {
+  for (const name of [".bash_profile", ".bash_login", ".profile"]) {
+    const candidate = path.join(homeDir, name);
+    if (fsImpl.lstatSync(candidate, { throwIfNoEntry: false })) {
+      return { path: candidate, existed: true, name };
+    }
+  }
+  return { path: path.join(homeDir, ".profile"), existed: false, name: ".profile" };
+}
+
+function inspectCodexLoginStartupText(raw) {
+  if (typeof raw !== "string") {
+    return { hasActiveSource: false, hasManagedLines: false, hasUserOptOut: false };
+  }
+  const lines = raw.split(/\r?\n/);
+  let hasActiveSource = false;
+  let hasManagedLines = false;
+  let hasCommentedRef = false;
+  let hasEnvOptOut = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed === CODEX_LOGIN_SOURCE_LINE) {
+      hasActiveSource = true;
+      hasManagedLines = true;
+      continue;
+    }
+    if (trimmed === CODEX_LOGIN_HOOK_COMMENT || trimmed === CODEX_LOGIN_HOOK_MARKER) {
+      hasManagedLines = true;
+      continue;
+    }
+    if (trimmed.startsWith("#")) {
+      if (trimmed.includes(".config/aimgr/codex-login.sh") || /no-codex-login-hook/i.test(trimmed)) {
+        hasCommentedRef = true;
+      }
+      continue;
+    }
+    if (/(?:^|\s|;)(?:export\s+)?AIMGR_NO_CODEX_LOGIN_HOOK=(?:1|"1"|'1')(?:\s|;|$)/.test(trimmed)) {
+      hasEnvOptOut = true;
+    }
+    if (trimmed.includes(".config/aimgr/codex-login.sh")) {
+      hasActiveSource = true;
+    }
+  }
+  return {
+    hasActiveSource,
+    hasManagedLines,
+    hasUserOptOut: hasEnvOptOut || (!hasActiveSource && hasCommentedRef),
+  };
+}
+
+function computeStartupWithCodexLoginHook(raw) {
+  if (raw === null) {
+    return {
+      changed: true,
+      content: `${CODEX_LOGIN_HOOK_COMMENT}\n${CODEX_LOGIN_SOURCE_LINE}\n`,
+    };
+  }
+  const state = inspectCodexLoginStartupText(raw);
+  if (state.hasActiveSource || state.hasUserOptOut) {
+    return { changed: false, content: raw };
+  }
+  const prefix = raw.length === 0 ? "" : raw.endsWith("\n") ? raw : `${raw}\n`;
+  return {
+    changed: true,
+    content: `${prefix}${CODEX_LOGIN_HOOK_COMMENT}\n${CODEX_LOGIN_SOURCE_LINE}\n`,
+  };
+}
+
+function computeStartupWithoutCodexLoginHook(raw) {
+  if (raw === null) return { changed: false, content: "", empty: true };
+  const hadTrailingNewline = raw.endsWith("\n");
+  const lines = raw.split("\n");
+  if (hadTrailingNewline) lines.pop();
+  const kept = lines.filter(line => {
+    const trimmed = line.trim();
+    return trimmed !== CODEX_LOGIN_HOOK_COMMENT
+      && trimmed !== CODEX_LOGIN_HOOK_MARKER
+      && trimmed !== CODEX_LOGIN_SOURCE_LINE;
+  });
+  if (kept.length === lines.length) {
+    return { changed: false, content: raw, empty: false };
+  }
+  const joined = kept.join("\n");
+  if (!joined.trim()) {
+    return { changed: true, content: "", empty: true };
+  }
+  return { changed: true, content: `${joined}\n`, empty: false };
+}
+
+function probeBashLoginCodex({ homeDir, pathEnv, execFileSyncImpl = execFileSync }) {
+  const runProbe = env => {
+    try {
+      const out = execFileSyncImpl(
+        "/bin/bash",
+        ["-lc", 'printf "\\n__AIMGR_CODEX__=%s\\n" "$(command -v codex 2>/dev/null || true)"'],
+        {
+          encoding: "utf8",
+          env,
+          timeout: 5000,
+          maxBuffer: 64 * 1024,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      const lines = String(out ?? "").split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        if (lines[i].startsWith("__AIMGR_CODEX__=")) {
+          return lines[i].slice("__AIMGR_CODEX__=".length).trim();
+        }
+      }
+      return "";
+    } catch {
+      return "";
+    }
+  };
+  const baseEnv = {
+    HOME: homeDir,
+    USER: process.env.USER ?? "",
+    LOGNAME: process.env.LOGNAME ?? "",
+  };
+  const clean = runProbe(baseEnv);
+  if (clean) return clean;
+  if (pathEnv) return runProbe({ ...baseEnv, PATH: pathEnv });
+  return "";
+}
+
+/** Ensure bare `codex` in macOS login Bash/sh resolves the user's managed Codex
+ * wrapper on affected Macs without altering other users, vendor binaries,
+ * startup-file selection order, opt-outs, or unrelated command resolution. */
+export async function ensureNativeCodexLoginHook({
+  homeDir,
+  binDir,
+  apply = true,
+  pathEnv = process.env.PATH ?? "",
+  platform = process.platform,
+  fsImpl = fs,
+  execFileSyncImpl = execFileSync,
+  stateIO = codexStateIO,
+  probeLoginCodex,
+} = {}) {
+  if (!homeDir || !path.isAbsolute(homeDir)) {
+    throw new Error("ensureNativeCodexLoginHook requires an absolute homeDir.");
+  }
+  if (platform !== "darwin") {
+    return { ok: true, changed: false, skipped: "non_darwin" };
+  }
+
+  const resolvedBinDir = path.resolve(binDir || path.join(homeDir, ".local", "bin"));
+  const wrapperPath = path.join(resolvedBinDir, "codex");
+  const configDir = path.join(homeDir, ".config", "aimgr");
+  const codexBinDir = path.join(configDir, "codex-bin");
+  const codexBinLink = path.join(codexBinDir, "codex");
+  const hookScriptPath = path.join(configDir, "codex-login.sh");
+  const startup = selectBashLoginStartupFile(homeDir, fsImpl);
+
+  const wrapperStat = fsImpl.lstatSync(wrapperPath, { throwIfNoEntry: false });
+  const wrapperText = wrapperStat?.isFile() ? readSmallTargetText(wrapperPath, fsImpl) : null;
+  const parsedWrapper = wrapperText ? parseAimgrCodexWrapper(wrapperText) : null;
+  const wrapperActive = Boolean(parsedWrapper && isValidWrapperTarget(parsedWrapper.target, wrapperPath, fsImpl));
+
+  const stateDir = resolveAimgrStateDir({ homeDir });
+  const lockPath = path.join(stateDir, "settings-locks", `codex-login-${digest(path.resolve(homeDir))}`);
+  const probe = () => (probeLoginCodex
+    ? probeLoginCodex({ homeDir, pathEnv })
+    : probeBashLoginCodex({ homeDir, pathEnv, execFileSyncImpl }));
+
+  if (!wrapperActive) {
+    const linkStat = fsImpl.lstatSync(codexBinLink, { throwIfNoEntry: false });
+    const linkManaged = Boolean(linkStat?.isSymbolicLink()
+      && path.resolve(codexBinDir, fsImpl.readlinkSync(codexBinLink)) === path.resolve(wrapperPath));
+    const hookStat = fsImpl.lstatSync(hookScriptPath, { throwIfNoEntry: false });
+    const hookText = hookStat?.isFile() ? readSmallTargetText(hookScriptPath, fsImpl) : null;
+    const hookManaged = Boolean(hookText && hookText.includes(CODEX_LOGIN_HOOK_MARKER));
+    const startupResolved = startup.existed ? resolveTargetFile(startup.path, fsImpl) : { exists: false };
+    const startupState = startupResolved.exists
+      ? inspectCodexLoginStartupText(fsImpl.readFileSync(startupResolved.target, "utf8"))
+      : { hasManagedLines: false };
+
+    if (!linkManaged && !hookManaged && !startupState.hasManagedLines) {
+      return { ok: true, changed: false, skipped: "wrapper_not_active" };
+    }
+    if (!apply) {
+      return {
+        ok: false,
+        changed: false,
+        reason: `managed Codex login hook is still installed while ${wrapperPath} is inactive`,
+      };
+    }
+    return await withTargetLock(lockPath, async () => {
+      let changed = false;
+      const curLink = fsImpl.lstatSync(codexBinLink, { throwIfNoEntry: false });
+      if (curLink?.isSymbolicLink() && path.resolve(codexBinDir, fsImpl.readlinkSync(codexBinLink)) === path.resolve(wrapperPath)) {
+        fsImpl.unlinkSync(codexBinLink);
+        flushParentDir(codexBinLink, fsImpl);
+        try { fsImpl.rmdirSync(codexBinDir); } catch {}
+        changed = true;
+      }
+      const curHook = fsImpl.lstatSync(hookScriptPath, { throwIfNoEntry: false });
+      const curHookText = curHook?.isFile() ? readSmallTargetText(hookScriptPath, fsImpl) : null;
+      if (curHookText && curHookText.includes(CODEX_LOGIN_HOOK_MARKER)) {
+        fsImpl.unlinkSync(hookScriptPath);
+        flushParentDir(hookScriptPath, fsImpl);
+        changed = true;
+      }
+      if (startup.existed) {
+        const resStartup = resolveTargetFile(startup.path, fsImpl);
+        const currentRaw = fsImpl.readFileSync(resStartup.target, "utf8");
+        const stripped = computeStartupWithoutCodexLoginHook(currentRaw);
+        if (stripped.changed) {
+          if (stripped.empty && startup.name === ".profile" && !fsImpl.lstatSync(startup.path).isSymbolicLink()) {
+            fsImpl.unlinkSync(startup.path);
+            flushParentDir(startup.path, fsImpl);
+          } else {
+            writeFileAtomically(resStartup.target, stripped.content, { mode: resStartup.mode, fsImpl });
+          }
+          changed = true;
+        }
+      }
+      return { ok: true, changed, removed: changed, skipped: "wrapper_not_active" };
+    }, fsImpl);
+  }
+
+  const startupResolved = startup.existed ? resolveTargetFile(startup.path, fsImpl) : { exists: false };
+  const startupRaw = startupResolved.exists ? fsImpl.readFileSync(startupResolved.target, "utf8") : null;
+  const startupState = inspectCodexLoginStartupText(startupRaw);
+  if (startupState.hasUserOptOut) {
+    return { ok: true, changed: false, skipped: "user_opt_out", startupFile: startup.path };
+  }
+
+  const desiredHook = renderCodexLoginHook({ codexBinDir, targetPath: parsedWrapper.target });
+  const hookStat = fsImpl.lstatSync(hookScriptPath, { throwIfNoEntry: false });
+  const hookText = hookStat?.isFile() ? readSmallTargetText(hookScriptPath, fsImpl) : null;
+  const hookInstalled = Boolean(hookText && hookText.includes(CODEX_LOGIN_HOOK_MARKER));
+  const linkStat = fsImpl.lstatSync(codexBinLink, { throwIfNoEntry: false });
+  const linkMatches = Boolean(linkStat?.isSymbolicLink() && fsImpl.readlinkSync(codexBinLink) === wrapperPath);
+  const probedBefore = probe();
+
+  const resolvedToWrapper = Boolean(probedBefore && sameRealPath(probedBefore, wrapperPath, fsImpl));
+  const resolvedToTarget = Boolean(probedBefore && sameRealPath(probedBefore, parsedWrapper.target, fsImpl));
+
+  // If login Bash already resolves the wrapper without our hook, leave the user's
+  // existing startup setup (for example m3-max dotfiles or studio .bash_profile) untouched.
+  if (resolvedToWrapper && !hookInstalled && !startupState.hasActiveSource) {
+    return { ok: true, changed: false, skipped: "already_resolved", resolved: probedBefore };
+  }
+  // If login Bash finds no unwrapped underlying Codex binary at all (for example m3-36gb
+  // with no Homebrew codex) and our hook was never installed, leave startup files untouched.
+  if (!resolvedToWrapper && !resolvedToTarget && !hookInstalled && !startupState.hasActiveSource) {
+    return { ok: true, changed: false, skipped: "not_affected", resolved: probedBefore || null };
+  }
+
+  const hookUpToDate = hookText === desiredHook;
+  if (resolvedToWrapper && hookUpToDate && linkMatches && startupState.hasActiveSource) {
+    return {
+      ok: true,
+      changed: false,
+      startupFile: startup.path,
+      hookScript: hookScriptPath,
+      codexBinDir,
+      resolved: probedBefore,
+    };
+  }
+
+  if (!apply) {
+    const reasons = [];
+    if (!resolvedToWrapper) {
+      reasons.push(`login Bash resolves ${probedBefore || "nothing"} instead of managed ${wrapperPath}`);
+    }
+    if (!linkMatches) reasons.push(`missing or outdated ${codexBinLink}`);
+    if (!hookUpToDate) reasons.push(`missing or outdated ${hookScriptPath}`);
+    if (!startupState.hasActiveSource) reasons.push(`missing Codex login hook in ${startup.path}`);
+    return {
+      ok: false,
+      changed: false,
+      startupFile: startup.path,
+      resolved: probedBefore || null,
+      reason: reasons.join("; "),
+    };
+  }
+
+  let changed = false;
+  await withTargetLock(lockPath, async () => {
+    fsImpl.mkdirSync(codexBinDir, { recursive: true, mode: 0o755 });
+    const curLink = fsImpl.lstatSync(codexBinLink, { throwIfNoEntry: false });
+    if (!curLink?.isSymbolicLink() || fsImpl.readlinkSync(codexBinLink) !== wrapperPath) {
+      if (curLink && !curLink.isSymbolicLink() && !curLink.isFile()) {
+        throw new Error(`Refusing to modify non-file ${codexBinLink}.`);
+      }
+      writeSymlinkAtomically(codexBinLink, wrapperPath, { fsImpl });
+      changed = true;
+    }
+    const curHookStat = fsImpl.lstatSync(hookScriptPath, { throwIfNoEntry: false });
+    const curHookText = curHookStat?.isFile() ? readSmallTargetText(hookScriptPath, fsImpl) : null;
+    if (curHookStat && !curHookStat.isFile()) {
+      throw new Error(`Refusing to modify non-regular file ${hookScriptPath}.`);
+    }
+    if (curHookText !== desiredHook) {
+      writeFileAtomically(hookScriptPath, desiredHook, { mode: 0o644, fsImpl });
+      changed = true;
+    }
+  }, fsImpl);
+
+  const startupUpdate = await publishWithConcurrentMerge({
+    filePath: startup.path,
+    createMode: 0o644,
+    lockPathForTarget: target => path.join(stateDir, "settings-locks", `shell-startup-${digest(target)}`),
+    compute: computeStartupWithCodexLoginHook,
+    fsImpl,
+    stateIO,
+  });
+  if (startupUpdate.changed) changed = true;
+
+  const probedAfter = probe();
+  if (!probedAfter || !sameRealPath(probedAfter, wrapperPath, fsImpl)) {
+    throw new Error(
+      `Codex login hook installed in ${startup.path}, but login Bash still resolves ${probedAfter || "nothing"} instead of ${wrapperPath}.`,
+    );
+  }
+  return {
+    ok: true,
+    changed,
+    startupFile: startup.path,
+    hookScript: hookScriptPath,
+    codexBinDir,
+    resolved: probedAfter,
+  };
+}
+
 export async function ensureNativeDefaultSettings(options = {}) {
   const claude = await ensureNativeClaudeDefaultSettings(options);
   const codex = await ensureNativeCodexDefaultSettings(options);
   const codexWrapper = await ensureNativeCodexCommandWrapper(options);
-  return { ok: claude.ok && codex.ok && codexWrapper.ok, claude, codex, codexWrapper };
+  const codexLoginHook = await ensureNativeCodexLoginHook(options);
+  return {
+    ok: claude.ok && codex.ok && codexWrapper.ok && codexLoginHook.ok,
+    claude,
+    codex,
+    codexWrapper,
+    codexLoginHook,
+  };
 }
