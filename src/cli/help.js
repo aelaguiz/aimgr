@@ -62,6 +62,7 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "  aim hermes watch [--once] [--interval-seconds <sec>] [--rotate-below-weekly-remaining-pct <pct>]",
     "  aim claude list [count] [--json]  # show recent local managed Claude sessions (default: 50)",
     "  aim claude resume [<row-or-thread-id-or-name>] [--account <label>] [--switch-account fable|opus|sonnet] [--member <pod>/<member>]  # omit selector for a recent-session picker",
+    "  aim claude run -- -p --model opus|fable|sonnet [<claude args...>]  # choose a subscription for a new print helper without preset flags",
     "  aim claude run (opus|fable|sonnet) [--resume]  # launch on the account with the most usage left per session; sessions on one machine share accounts",
     "  aim claude run <label> (opus|fable|sonnet) [--resume]  # common one-line managed Claude launch presets",
     "  aim claude run <label> [-- <claude args...>]  # launch Claude using this machine’s independently authorized login",

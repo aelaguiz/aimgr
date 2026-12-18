@@ -322,6 +322,7 @@ aim claude status [account...] [--fresh] [--verbose] [--json]
 aim claude usage [account...] [--fresh] [--verbose] [--json]
 aim claude list [count] [--json]
 aim claude resume [<row-or-thread-id-or-name>] [--account <label>] [--switch-account fable|opus|sonnet]
+aim claude run -- -p --model opus --effort medium
 aim claude run (opus|fable|sonnet) [--resume]
 aim claude run <label> (opus|fable|sonnet) [--resume]
 aim claude run <label> [-- <claude args...>]
@@ -372,6 +373,13 @@ credentials. The enrolled machine retains the matching tier with the local
 observation so `aim agy status LABEL --subscription-only --json` can report
 the same plan, weight and subscription evidence independently of Redis.
 [Using Antigravity with AI Manager](docs/ANTIGRAVITY.md).
+
+For a new one-shot helper, use `aim claude run -- -p --model opus --effort medium`
+with a prompt argument or piped input. The model alias (`opus`, `fable` or
+`sonnet`) selects an eligible subscription. AI Manager uses its normal managed
+settings, tools and launch recording. It leaves the caller's permission and
+effort flags alone and writes account notes to stderr. Use the explicit
+account form for temporary sessions or a bound API key.
 
 Run `aim claude resume` in a terminal to choose a local managed Claude session.
 The picker lists the most recently used sessions first, with their saved title

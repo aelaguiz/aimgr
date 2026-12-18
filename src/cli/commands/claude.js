@@ -18,7 +18,7 @@ import { inspectClaudePrivacyStatus, formatClaudePrivacyStatus } from "../../pri
 import { readAimgrConfig } from "../../config/aimgr-config.js";
 import { normalizeEgressPolicy, resolveClaudeEgressProfile } from "../../network/claude-egress-policy.js";
 import { normalizeLabel } from "../../core/normalize.js";
-import { AIMGR_REDIS_PRIMARY_HOST, AIMGR_REDIS_PRIMARY_URL, ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER } from "../../core/constants.js";
+import { AIMGR_REDIS_PRIMARY_HOST, AIMGR_REDIS_PRIMARY_URL, ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER, isClaudeModelPreset } from "../../core/constants.js";
 import { readAnthropicBudgetSpend } from "../../pool/budget-spend.js";
 import { resolveAimgrClaudeLabelHomeDir, resolveAimgrStateDir, resolveManagedClaudeDir } from "../../io/paths.js";
 import { rankClaudeSwitchAccounts } from "../../pool/claude-switch.js";
@@ -373,9 +373,27 @@ function podClaudeArgs(args, { homeDir, cwd, modelOnly }) {
   return [...(optionValues["--setting-sources"] ? projected.slice(2) : projected), ...args];
 }
 
+// A print helper needs the preset's account selection, never its additional
+// permissions. Use the native parser so prompt text cannot change routing.
+function printHelperModel(opts) {
+  const { options, optionValues, selectedCommand } = inspectClaudeArguments(opts.afterDoubleDash ?? []);
+  const models = optionValues["--model"] ?? [];
+  if (opts.claudeMember || opts.modelOnly || selectedCommand ||
+      !options.some(flag => flag === "-p" || flag === "--print") ||
+      models.length !== 1 || !isClaudeModelPreset(models[0]) ||
+      options.some(flag => [
+        "--bare", "--no-session-persistence", "-c", "--continue", "-r", "--resume",
+        "--fork-session", "--session-id", "--from-pr", "--help", "-h", "--version", "-v",
+        "--init-only", "--maintenance",
+      ].includes(flag))) {
+    throw new Error("Usage: aim claude run -- -p --model opus|fable|sonnet [<claude args...>]");
+  }
+  return models[0];
+}
+
 // herdrName: "keep" notes the Herdr name of this pane's agent while Claude runs; "give back"
 // also puts the name the pane last carried on a resumed session (targets/herdr-pane-name.js).
-async function handleRedisClaudeRun(context, { launchCwd = context.cwd ?? process.cwd(), sessionFork = null, allowOffline = true, herdrName = null } = {}) {
+async function handleRedisClaudeRun(context, { launchCwd = context.cwd ?? process.cwd(), sessionFork = null, allowOffline = true, printHelper = false, herdrName = null } = {}) {
   const { homeDir, opts, env, positional, setExitCode, resolveExecutableOnPathImpl } = context;
   const label = normalizeLabel(positional[2]);
   const args = podClaudeArgs(opts.afterDoubleDash ?? [], { homeDir, cwd: launchCwd, modelOnly: opts.modelOnly });
@@ -384,7 +402,7 @@ async function handleRedisClaudeRun(context, { launchCwd = context.cwd ?? proces
   let assignmentLock, stagedSessionFork, leaveSessions, paneName, materializeOptions;
   try {
     let metadata = runtime.snapshot.credentials.find(item => item.label === label);
-    if (!metadata && runtime.store) {
+    if (!metadata && runtime.store && !printHelper) {
       const budgetAccount = await readApiCredentialRecord(runtime.store, { provider: ANTHROPIC_API_PROVIDER, label });
       if (budgetAccount) return await runBoundClaudeBudgetAccount(context, runtime, budgetAccount, { launchCwd, args, sessionFork, herdrName });
     }
@@ -431,7 +449,7 @@ async function handleRedisClaudeRun(context, { launchCwd = context.cwd ?? proces
     await closeRedisRuntime(runtime); runtime.store=null;
     leaveSessions = await joinLocalClaudeSessions({homeDir,label});
     const accountNote = accountNoteFor(runtime.accountNotes, ANTHROPIC_PROVIDER, label);
-    const noteOutput = (opts.afterDoubleDash ?? []).some(arg => arg === "--output-format" || arg.startsWith("--output-format="))
+    const noteOutput = printHelper || (opts.afterDoubleDash ?? []).some(arg => arg === "--output-format" || arg.startsWith("--output-format="))
       ? context.stderr : context.stdout;
     if (accountNote) noteOutput?.write?.(`[aim] ${formatAccountNote({ provider: ANTHROPIC_PROVIDER, label, note: accountNote })}\n`);
     else if (runtime.accountNotes === null) noteOutput?.write?.("[aim] Account notes unavailable.\n");
@@ -706,13 +724,13 @@ export async function handleClaude(context) {
         `Unknown Claude run preset: ${positional[3]}. Use opus, fable, sonnet, or -- <claude args...>.`,
       );
     }
+    const printHelper = positional.length === 2 && !opts.claudeAutoSelect;
+    const preset = printHelper ? printHelperModel(opts) : opts.claudeAutoSelectPreset;
     if (!isRedisConfigured({ homeDir })) {
       throw new Error(`\`aim claude run\` requires Redis. Run \`aim redis configure --url '${AIMGR_REDIS_PRIMARY_URL}' --primary-host ${AIMGR_REDIS_PRIMARY_HOST}\`.`);
     }
-    if (opts.claudeAutoSelect === true) {
-      const selected = await selectAutomaticClaudeAccount(context, {
-        preset: opts.claudeAutoSelectPreset,
-      });
+    if (opts.claudeAutoSelect || printHelper) {
+      const selected = await selectAutomaticClaudeAccount(context, { preset });
       if (!selected) {
         throw new Error(
           "No unlocked Claude account with usage left is available.",
@@ -721,7 +739,7 @@ export async function handleClaude(context) {
       await handleRedisClaudeRun({
         ...context,
         positional: ["claude", "run", selected.label],
-      }, { allowOffline: false, herdrName: "keep" });
+      }, { allowOffline: false, printHelper, herdrName: printHelper ? null : "keep" });
       return;
     }
     await handleRedisClaudeRun(context, { herdrName: "keep" });

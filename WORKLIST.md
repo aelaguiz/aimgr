@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Record one-shot Claude helpers in Token Usage](https://pods.fun.country/#/thing/ST-21323).** `aim claude run -- -p --model opus --effort medium` picks a subscription and records the native launch through the ordinary supervisor. The caller keeps control of permission flags. [CLI checks](test/cli/claude-route-selection.test.js) cover the three model aliases and an exhausted pool.
+
 - **[Give Pod Base's message to a Codex seat in the turn it arrives](test/privacy/codex-prompt-hook.test.js).** A seat started with `POD_CODEX_PROMPT_HOOK` and no hook-carrying plugin on (managed Work today) runs that one prompt hook and no other, so the agent reads the original words, files and reply route without a lookup command. Without the variable, on an older AIM or Codex version, or when anything else on the machine or project defines hooks, the seat keeps every hook off.
 
 - **[Reuse unchanged release dependencies](test/scripts/release-install.test.py).** The installer uses a private APFS clone on macOS and hard links to verified read-only files on Linux ([fleet disk work](https://pods.fun.country/#/thing/I-1574)). It falls back to a clean npm install when they change or cloning is unavailable.

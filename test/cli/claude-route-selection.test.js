@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeAimgrConfig } from '../../src/config/aimgr-config.js';
-import { connectRedisStore, importCredentialsSnapshot } from '../../src/coordination/redis-store.js';
+import { connectRedisStore, createApiCredential, importCredentialsSnapshot, writeAccountNote } from '../../src/coordination/redis-store.js';
 import { acquireRedisCredentialLease } from '../../src/coordination/redis-credential-lease.js';
 import { resolveClaudeAuthFilePath } from '../../src/io/paths.js';
 import { runAutomaticClaudeSession } from '../../src/cli/commands/claude.js';
+import { ANTHROPIC_API_PROVIDER } from '../../src/core/constants.js';
 import { FakeRedisClient } from '../helpers/fake-redis.js';
 import { buildAnthropicClaudeCredential } from '../helpers/claude.js';
 import { mkTempHome } from '../helpers/files.js';
@@ -46,6 +47,110 @@ async function ordinaryUsage(_url, options) {
     seven_day: { utilization: 20, resets_at: new Date(Date.now() + 86_400_000).toISOString() },
   }) };
 }
+
+test('native persisted Claude print selects the same subscription as automatic opus and preserves native arguments', async t => {
+  const lane = await fixture(t, [record('preferred'), record('other'), record('disabled', { pool: { enabled: false } })]);
+  const note = 'Fixture subscription note';
+  assert.equal((await writeAccountNote(lane.store, { provider: 'anthropic', label: 'preferred', note, expectedVersion: null })).ok, true);
+  const resolve = () => process.execPath;
+  resolve.prepareClaudeCliLaunchImpl = async input => input;
+  const launches = [];
+  const stderr = [];
+  const deps = {
+    cwd: lane.homeDir,
+    env: { HOME: lane.homeDir },
+    connectRedisStoreImpl: lane.connect,
+    readClaudeEnvironmentImpl: readClaudeTestEnvironment,
+    resolveExecutableOnPathImpl: resolve,
+    keepHerdrPaneNameImpl: () => ({ stop() {} }),
+    stderr: { write: value => stderr.push(value) },
+    fetchImpl: () => assert.fail('Unexpected network request'),
+    fetchJsonWithTimeoutImpl: async (_url, options) => {
+      const token = options.headers.Authorization;
+      const utilization = { 'Bearer ACCESS_preferred': 10, 'Bearer ACCESS_other': 75, 'Bearer ACCESS_disabled': 0 }[token];
+      assert.notEqual(utilization, undefined);
+      return { ok: true, status: 200, json: async () => ({
+        five_hour: { utilization, resets_at: new Date(Date.now() + 3_600_000).toISOString() },
+        seven_day: { utilization, resets_at: new Date(Date.now() + 86_400_000).toISOString() },
+      }) };
+    },
+    runClaudeCliImpl: ({ configDir, args, modelOnly, noMcp, budgetApiKey }) => {
+      launches.push({ label: path.basename(path.dirname(configDir)), args, modelOnly, noMcp, budgetApiKey });
+      return { status: 0 };
+    },
+  };
+  await runCli(['claude', 'run', 'opus'], deps);
+  assert.equal(launches[0].label, 'preferred');
+
+  const nativeRuns = [
+    ['-p', '--model', 'opus', '--effort', 'medium', '--tools', 'Read,Glob', '--strict-mcp-config',
+      '--mcp-config', '{"mcpServers":{}}', '--output-format', 'json', '--', '--model=sonnet'],
+    ['--print', '--model=sonnet', '--effort', 'low', 'fixture'],
+    ['-p', '--model', 'fable', 'fixture'],
+  ];
+  for (const args of nativeRuns) {
+    stderr.length = 0;
+    assert.equal(await runCli(['claude', 'run', '--', ...args], deps), '');
+    assert.match(stderr.join(''), /Fixture subscription note/);
+    assert.deepEqual(launches.at(-1), { label: launches[0].label, args, modelOnly: false, noMcp: false, budgetApiKey: undefined });
+  }
+  assert.equal(launches.length, nativeRuns.length + 1);
+});
+
+test('native Claude print with an exhausted subscription pool does not fall back to an API key', async t => {
+  const lane = await fixture(t, [record('capped')]);
+  assert.equal((await createApiCredential(lane.store, {
+    provider: ANTHROPIC_API_PROVIDER, label: 'atlas', apiKey: 'sk-ant-api03-synthetic-workspace-key',
+    budget: { dollars: null, scopeType: 'workspace', scopeId: 'wrkspc_atlas' },
+  })).ok, true);
+  await assert.rejects(runCli(['claude', 'run', '--', '-p', '--model', 'opus'], {
+    cwd: lane.homeDir,
+    env: { HOME: lane.homeDir },
+    connectRedisStoreImpl: lane.connect,
+    readClaudeEnvironmentImpl: readClaudeTestEnvironment,
+    fetchImpl: () => assert.fail('API spend or generation must not be called'),
+    fetchJsonWithTimeoutImpl: async (_url, options) => {
+      assert.equal(options.headers.Authorization, 'Bearer ACCESS_capped');
+      return { ok: true, status: 200, json: async () => ({
+        five_hour: { utilization: 100, resets_at: new Date(Date.now() + 3_600_000).toISOString() },
+        seven_day: { utilization: 100, resets_at: new Date(Date.now() + 86_400_000).toISOString() },
+      }) };
+    },
+    runClaudeCliImpl: () => assert.fail('No subscription is eligible to launch'),
+  }), /No unlocked Claude account with usage left/);
+});
+
+test('unlabelled Claude run accepts only a persisted native print with exactly one model alias', async t => {
+  const lane = await fixture(t, [record('ordinary')]);
+  const print = ['-p', '--model', 'opus'];
+  const ineligible = [
+    [],
+    ['--', '-p'],
+    ['--', '--model', 'opus'],
+    ['--', '-p', '--model', 'claude-opus-5-5'],
+    ['--', ...print, '--model', 'opus'],
+    ['--', ...print, '--model=sonnet'],
+    ['--model-only', '--', ...print],
+    ['--member', 'architect/builder', '--', ...print],
+    ['--', ...print, '--bare'],
+    ['--', ...print, '--resume', '33333333-3333-4333-8333-333333333333'],
+    ['--', ...print, '--continue'],
+    ['--', ...print, '-c'],
+    ['--', ...print, '--fork-session'],
+    ['--', ...print, '--session-id', '33333333-3333-4333-8333-333333333333'],
+    ['--', ...print, '--no-session-persistence'],
+    ['--', '-p', '--', '--model=opus'],
+  ];
+  for (const args of ineligible) {
+    await assert.rejects(runCli(['claude', 'run', ...args], {
+      cwd: lane.homeDir,
+      env: { HOME: lane.homeDir },
+      connectRedisStoreImpl: () => assert.fail('Ineligible print must be refused before Redis'),
+      fetchImpl: () => assert.fail('Ineligible print must be refused before network access'),
+      runClaudeCliImpl: () => assert.fail('Ineligible print must not launch'),
+    }), /Usage: aim claude run -- -p --model opus\|fable\|sonnet/, JSON.stringify(args));
+  }
+});
 
 function recordSession(homeDir) {
   const thread = '33333333-3333-4333-8333-333333333333';
