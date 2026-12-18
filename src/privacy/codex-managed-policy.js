@@ -60,3 +60,13 @@ export function inspectCodexManagedPolicy({ artifact, platform = process.platfor
   // policy checks above; do not reject account tiers or patch native loading.
   return { files, documents, forced };
 }
+
+export function codexManagedAllowsApprovalPolicy(managed, policy = "never") {
+  const documents = Array.isArray(managed?.documents) ? managed.documents : [];
+  const requirementDocs = documents.length >= 4 ? [documents[1], documents[3]] : documents;
+  const [lower, higher] = requirementDocs;
+  const allowed = higher?.value?.allowed_approval_policies !== undefined
+    ? higher.value.allowed_approval_policies
+    : lower?.value?.allowed_approval_policies;
+  return !Array.isArray(allowed) || allowed.includes(policy);
+}

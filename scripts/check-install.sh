@@ -36,6 +36,17 @@ skill="$HOME/.agents/skills/aimgr"
 diff -rq "$release/skills/aimgr" "$skill" >/dev/null 2>&1 || fail "$skill differs from the release"
 [[ -e $HOME/.claude/skills/aimgr ]] || fail "$HOME/.claude/skills/aimgr is missing"
 
+node_bin="${AIMGR_NODE_BIN:-}"
+if [[ -z $node_bin && -f $bin_dir/aim ]]; then
+  node_bin="$(sed -n 's/^exec "\([^"]*\)" .*/\1/p' "$bin_dir/aim" | head -1)"
+fi
+[[ -n $node_bin && -x $node_bin ]] || node_bin="$(command -v node || true)"
+[[ -n $node_bin && -x $node_bin ]] || for candidate in /opt/homebrew/bin/node /usr/local/bin/node; do
+  [[ -x $candidate ]] && { node_bin=$candidate; break; }
+done
+[[ -n $node_bin && -x $node_bin ]] || fail "no node found for AI Manager; set AIMGR_NODE_BIN"
+AIMGR_NODE_BIN="$node_bin" "$node_bin" "$release/scripts/ensure-default-settings.mjs" --check --bin-dir "$bin_dir" || fail "native default permission settings are not configured"
+
 # Every long-running AI Manager service runs through aim and is up.
 if [[ $(uname) == Darwin ]]; then
   /usr/bin/python3 -I - "$bin_dir/aim" <<'PY'

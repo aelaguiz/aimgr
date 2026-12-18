@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { codexManagedPolicyText, inspectCodexManagedPolicy } from "../../src/privacy/codex-managed-policy.js";
+import { codexManagedAllowsApprovalPolicy, codexManagedPolicyText, inspectCodexManagedPolicy } from "../../src/privacy/codex-managed-policy.js";
 import { parseCodexSettings } from "../../src/io/codex-settings-toml.js";
 
 function options({ forced = {}, plan = "plus", config, requirements } = {}) {
@@ -72,4 +72,22 @@ test("hostname-based administrator requirements refuse before discovery, even wh
       forced: { requirements_toml_base64: 'allowed_sandbox_modes=["danger-full-access"]' } })), /sets remote_sandbox_config/);
     assert.doesNotThrow(() => inspectCodexManagedPolicy(options({ config: value })), "an ordinary config key is not this requirements feature");
   }
+});
+
+test("allowed_approval_policies restriction honors requirements and MDM precedence", () => {
+  assert.equal(codexManagedAllowsApprovalPolicy(inspectCodexManagedPolicy(options())), true);
+  assert.equal(codexManagedAllowsApprovalPolicy(inspectCodexManagedPolicy(options({
+    requirements: 'allowed_approval_policies = ["on-request"]\n',
+  }))), false);
+  assert.equal(codexManagedAllowsApprovalPolicy(inspectCodexManagedPolicy(options({
+    requirements: 'allowed_approval_policies = ["never", "on-request"]\n',
+  }))), true);
+  assert.equal(codexManagedAllowsApprovalPolicy(inspectCodexManagedPolicy(options({
+    requirements: 'allowed_approval_policies = ["never", "on-request"]\n',
+    forced: { requirements_toml_base64: 'allowed_approval_policies = ["on-request"]\n' },
+  }))), false);
+  assert.equal(codexManagedAllowsApprovalPolicy(inspectCodexManagedPolicy(options({
+    requirements: 'allowed_approval_policies = ["on-request"]\n',
+    forced: { requirements_toml_base64: 'allowed_approval_policies = ["never", "on-request"]\n' },
+  }))), true);
 });

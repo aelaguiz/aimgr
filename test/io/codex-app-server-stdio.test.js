@@ -7,7 +7,7 @@ import { PassThrough, Writable } from "node:stream";
 import { superviseCodexAppServerStdio } from "../../src/io/codex-app-server-stdio.js";
 import { codexSettingsView, reconcileCodexSettings } from "../../src/io/codex-settings.js";
 
-async function fixture(t, output = new PassThrough(), nativeStdin, onThread) {
+async function fixture(t, output = new PassThrough(), nativeStdin, onThread, defaultApprovalPolicy = null) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-stdio-"));
   const source = path.join(root, "config.toml"); fs.writeFileSync(source, "");
   const entry = codexSettingsView({ base: path.join(root, "aim"), source, home: root });
@@ -16,7 +16,7 @@ async function fixture(t, output = new PassThrough(), nativeStdin, onThread) {
   const child = { stdin: nativeStdin ?? new Writable({ write(chunk, _encoding, callback) { nativeInput.push(chunk.toString()); callback(); } }), stdout: new PassThrough() };
   if (output instanceof PassThrough) output.on("data", chunk => received.push(chunk.toString()));
   const owner = superviseCodexAppServerStdio({ input, output, child, entry, flush: () => reconcileCodexSettings(entry),
-    onError: error => errors.push(error), onThread });
+    onError: error => errors.push(error), onThread, defaultApprovalPolicy });
   t.after(async () => {
     if (fs.existsSync(path.join(entry.directory, "intents"))) fs.chmodSync(path.join(entry.directory, "intents"), 0o700);
     await owner.close(); input.destroy(); output.destroy(); child.stdin.destroy(); child.stdout.destroy();
@@ -141,4 +141,76 @@ test("explicit owner shutdown releases an outstanding output write", async t => 
   f.child.stdout.write('{"method":"notification"}\n');
   await writing;
   await bounded(f.owner.close());
+});
+
+test("owned stdio defaults approvalPolicy on thread/resume and thread/fork without overriding explicit choices", async t => {
+  const f = await fixture(t, undefined, undefined, undefined, "never");
+  const settingsDir = path.dirname(f.entry.origin);
+  fs.writeFileSync(path.join(settingsDir, "askprof.config.toml"), 'sandbox_mode = "workspace-write"\napproval_policy = "on-request"\n');
+  fs.writeFileSync(path.join(settingsDir, "granprof.config.toml"), "[approval_policy.granular]\nsandbox_approval = true\nrules = true\nmcp_elicitations = true\n");
+  fs.writeFileSync(path.join(settingsDir, "plainprof.config.toml"), 'sandbox_mode = "workspace-write"\n');
+  fs.writeFileSync(path.join(settingsDir, "broken.config.toml"), "approval_policy = [\n");
+  const structuredPolicy = { granular: { sandbox_approval: true, rules: true, mcp_elicitations: true, request_permissions: true, skill_approval: true } };
+  const defaulted = [
+    { id: 1, method: "thread/resume", params: { threadId: "t1", sandbox: "read-only" } },
+    { id: 2, method: "thread/fork", params: { threadId: "t1" } },
+    { id: 3, method: "thread/resume", params: { threadId: "t1", approvalPolicy: null } },
+    { id: 4, method: "thread/resume", params: { threadId: "t1", profile: "plainprof" } },
+    { id: 5, method: "thread/fork", params: { threadId: "t1", profile: "plainprof", sandbox: "workspace-write" } },
+    { id: 6, method: "thread/resume", params: { threadId: "t1", config: { profile: "plainprof" } } },
+    { id: 7, method: "thread/fork", params: { threadId: "t1", config: { profile: "plainprof" } } },
+  ];
+  const preserved = [
+    { id: 8, method: "thread/resume", params: { threadId: "t1", approvalPolicy: "on-request" } },
+    { id: 9, method: "thread/resume", params: { threadId: "t1", approvalPolicy: structuredPolicy } },
+    { id: 10, method: "thread/fork", params: { threadId: "t1", config: { approval_policy: "on-request" } } },
+    { id: 11, method: "thread/fork", params: { threadId: "t1", config: { approval_policy: structuredPolicy } } },
+    { id: 12, method: "thread/resume", params: { threadId: "t1", config: { "approval_policy.granular.sandbox_approval": false } } },
+    { id: 13, method: "thread/resume", params: { threadId: "t1", profile: "askprof" } },
+    { id: 14, method: "thread/fork", params: { threadId: "t1", profile: "askprof" } },
+    { id: 15, method: "thread/fork", params: { threadId: "t1", config: { profile: "askprof" } } },
+    { id: 16, method: "thread/resume", params: { threadId: "t1", profile: "granprof" } },
+    { id: 17, method: "thread/resume", params: { threadId: "t1", profile: "broken" } },
+    { id: 18, method: "thread/resume", params: { threadId: "t1", profile: "plainprof", approvalPolicy: "on-request" } },
+    { id: 19, method: "thread/fork", params: { threadId: "t1", profile: "plainprof", approvalPolicy: structuredPolicy } },
+    { id: 20, method: "thread/resume", params: { threadId: "t1", profile: "plainprof", config: { approval_policy: "on-request" } } },
+    { id: 21, method: "thread/start", params: {} },
+    { id: 22, method: "turn/start", params: { threadId: "t1" } },
+  ];
+  const requests = [...defaulted, ...preserved];
+  for (const request of requests) f.input.write(JSON.stringify(request) + "\n");
+  await observed(() => f.nativeInput.length === requests.length);
+  const forwarded = f.nativeInput.map(line => JSON.parse(line));
+  for (let i = 0; i < defaulted.length; i += 1) {
+    assert.deepEqual(forwarded[i], {
+      ...defaulted[i],
+      params: { ...defaulted[i].params, approvalPolicy: "never" },
+    }, `request ${defaulted[i].id} should receive approvalPolicy="never"`);
+  }
+  for (let i = 0; i < preserved.length; i += 1) {
+    assert.deepEqual(forwarded[defaulted.length + i], preserved[i], `request ${preserved[i].id} should pass through unchanged`);
+  }
+  f.input.end(); f.child.stdout.end();
+  await bounded(f.owner.finished);
+  assert.equal(f.errors.length, 0);
+});
+
+test("owned stdio fails closed on named profile when settingsDir is unavailable", async t => {
+  const input = new PassThrough(), output = new PassThrough(), nativeInput = [], errors = [];
+  const child = {
+    stdin: new Writable({ write(chunk, _encoding, callback) { nativeInput.push(chunk.toString()); callback(); } }),
+    stdout: new PassThrough(),
+  };
+  const owner = superviseCodexAppServerStdio({
+    input, output, child, entry: undefined, flush: async () => {},
+    onError: error => errors.push(error), defaultApprovalPolicy: "never",
+  });
+  t.after(async () => { await owner.close(); input.destroy(); output.destroy(); child.stdin.destroy(); child.stdout.destroy(); });
+  const req = { id: 1, method: "thread/resume", params: { threadId: "t1", profile: "plainprof" } };
+  input.write(JSON.stringify(req) + "\n");
+  await observed(() => nativeInput.length === 1);
+  assert.deepEqual(JSON.parse(nativeInput[0]), req);
+  input.end(); child.stdout.end();
+  await bounded(owner.finished);
+  assert.equal(errors.length, 0);
 });

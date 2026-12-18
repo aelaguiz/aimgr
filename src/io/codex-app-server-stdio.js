@@ -1,8 +1,58 @@
+import path from "node:path";
 import { createInterface } from "node:readline";
 import { prepareCodexSettingsRequest, settleCodexSettingsRequest } from "./codex-settings-intents.js";
+import {
+  codexProfileDefinesApprovalPolicy,
+  isExplicitCodexApprovalPolicyConfigKey,
+} from "../privacy/codex-profile-policy.js";
 
 const idKey = id => JSON.stringify([typeof id, id]);
 const threadOperations = new Map([["thread/start", "start"], ["thread/resume", "resume"], ["thread/fork", "fork"]]);
+const defaultApprovalPolicyMethods = new Set(["thread/resume", "thread/fork"]);
+const isPlainObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function hasExplicitPolicyOrProfilePolicyConfig(config, settingsDir) {
+  if (!isPlainObject(config)) return false;
+  for (const [key, value] of Object.entries(config)) {
+    const normalized = key.trim().replace(/^["']|["']$/g, "");
+    if (isExplicitCodexApprovalPolicyConfigKey(key)) return true;
+    if (normalized === "profiles" && isPlainObject(value)) {
+      if (Object.values(value).some(profileConfig =>
+        isPlainObject(profileConfig) && Object.hasOwn(profileConfig, "approval_policy"))) {
+        return true;
+      }
+    }
+    if (normalized === "profile") {
+      if (value === null || value === undefined) continue;
+      if (typeof value !== "string") return true;
+      const profileName = value.trim();
+      if (profileName.length > 0 && codexProfileDefinesApprovalPolicy({ settingsDir, profile: profileName })) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function applyDefaultApprovalPolicy(request, { defaultApprovalPolicy, settingsDir }) {
+  if (!defaultApprovalPolicy || !isPlainObject(request)) return request;
+  if (!defaultApprovalPolicyMethods.has(request.method)) return request;
+  const params = request.params;
+  if (params !== undefined && !isPlainObject(params)) return request;
+  if (params?.approvalPolicy !== undefined && params?.approvalPolicy !== null) return request;
+  if (params?.profile !== undefined && params?.profile !== null) {
+    if (typeof params.profile !== "string") return request;
+    const profileName = params.profile.trim();
+    if (profileName.length > 0 && codexProfileDefinesApprovalPolicy({ settingsDir, profile: profileName })) {
+      return request;
+    }
+  }
+  if (hasExplicitPolicyOrProfilePolicyConfig(params?.config, settingsDir)) return request;
+  return {
+    ...request,
+    params: { ...(params ?? {}), approvalPolicy: defaultApprovalPolicy },
+  };
+}
 function send(stream, line, signal) {
   return new Promise((resolve, reject) => {
     const closed = () => finish(Object.assign(new Error("Codex stdio destination closed."), { code: "ERR_STREAM_PREMATURE_CLOSE" }));
@@ -21,7 +71,11 @@ function decode(line) { try { return JSON.parse(line); } catch { return null; } 
 
 /** Invocation-owned JSONL forwarding. No listener, synthetic responses,
  * additional RPCs or replay. Unrelated protocol messages pass unchanged. */
-export function superviseCodexAppServerStdio({ input, output, child, entry, flush, onError = () => {}, onThread }) {
+export function superviseCodexAppServerStdio({
+  input, output, child, entry, flush, onError = () => {}, onThread,
+  defaultApprovalPolicy = null,
+  settingsDir = entry?.origin ? path.dirname(entry.origin) : null,
+}) {
   const pending = new Map();
   const threads = new Map();
   const unresolved = [];
@@ -44,7 +98,8 @@ export function superviseCodexAppServerStdio({ input, output, child, entry, flus
           const key = idKey(original.id), queue = pending.get(key) ?? [];
           queue.push(prepared.intent); pending.set(key, queue);
         }
-        await send(child.stdin, prepared.request !== original ? JSON.stringify(prepared.request) : line, shutdown.signal);
+        const outgoing = applyDefaultApprovalPolicy(prepared.request, { defaultApprovalPolicy, settingsDir });
+        await send(child.stdin, outgoing !== original ? JSON.stringify(outgoing) : line, shutdown.signal);
       }
     } finally { child.stdin.end(); }
   })();

@@ -17,6 +17,8 @@
 #   4. Install the aimgr skill into ~/.agents/skills, linked from ~/.claude/skills.
 #   5. Run AI Manager's launchd services through `aim` and restart the long-running ones, and
 #      point the plain `claude` command at the active reviewed Claude.
+#   6. Ensure native default non-prompting permissions in ~/.claude/settings.json and
+#      ~/.codex/config.toml (preserving existing permissions, sandbox and managed restrictions).
 #
 # scripts/check-install.sh checks the result. Old releases are kept: running sessions use them.
 set -euo pipefail
@@ -111,5 +113,8 @@ fi
 
 # 5. Services and the plain claude command.
 /usr/bin/python3 -I "$release/scripts/follow-release.py" "$bin_dir" "$runtime_root"
+
+# 6. Default non-prompting permissions for native claude and codex.
+AIMGR_NODE_BIN="$node_bin" "$node_bin" "$release/scripts/ensure-default-settings.mjs" --apply --bin-dir "$bin_dir"
 
 say "AI Manager ${commit:0:12} installed from $repo"
