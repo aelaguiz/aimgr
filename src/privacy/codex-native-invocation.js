@@ -13,6 +13,11 @@ import { CODEX_PROMPT_HOOK_ENV, CODEX_PROMPT_HOOK_MARKER, codexPromptHookArgs } 
 import { codexSettingsView, superviseCodexSettings } from "../io/codex-settings.js";
 import { codexCanonicalPath, resolveCodexLaunchInputs, codexPrivacyEnvironment } from "./codex-launch-inputs.js";
 import { codexManagedAllowsApprovalPolicy, inspectCodexManagedPolicy } from "./codex-managed-policy.js";
+import {
+  codexProfileDefinesApprovalPolicy,
+  isExplicitCodexApprovalPolicyConfig,
+  parseCodexProfileConfigOverride,
+} from "./codex-profile-policy.js";
 import { prepareCodexNativeInputs } from "./codex-native-inputs.js";
 import { stageLaunchEnvironment } from "./launch-environment.js";
 import { codexStateIO } from "../io/codex-state-io.js";
@@ -149,12 +154,19 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       skillsSupervisor = superviseCodexBuildSkills({ account: effectiveAccount });
     }
     const managed = inspectManagedPolicy({ artifact, credential: local.credential });
-    const hasExplicitProfile = parsedArgs.profile !== null
-      || parsedArgs.config.some(value => /^\s*["']?profile["']?\s*=/.test(value));
+    const settingsDir = modelOnly ? effectiveAccount.codexHome : (budget ? account.codexHome : account.sharedHome);
+    const requestedProfiles = [];
+    if (parsedArgs.profile !== null) requestedProfiles.push(parsedArgs.profile);
+    for (const value of parsedArgs.config) {
+      const override = parseCodexProfileConfigOverride(value);
+      if (override.matched) requestedProfiles.push(override.profile);
+    }
+    const hasExplicitProfilePolicy = requestedProfiles.some(profile =>
+      codexProfileDefinesApprovalPolicy({ settingsDir, profile }));
     const callerOverridesApprovalPolicy = parsedArgs.optionSpans.some(span => span.kind === "approval")
-      || parsedArgs.config.some(value => /^\s*["']?approval_policy["']?\s*(?:=|\.)/.test(value));
+      || parsedArgs.config.some(value => isExplicitCodexApprovalPolicyConfig(value));
     const allowsNever = codexManagedAllowsApprovalPolicy(managed, "never");
-    const shouldDefaultApprovalPolicy = allowsNever && !callerOverridesApprovalPolicy && !hasExplicitProfile;
+    const shouldDefaultApprovalPolicy = allowsNever && !callerOverridesApprovalPolicy && !hasExplicitProfilePolicy;
     const defaultApprovalPolicy = shouldDefaultApprovalPolicy ? "never" : null;
     const defaultConfigArgs = shouldDefaultApprovalPolicy
       ? [...baseDefaultArgs, "-c", 'approval_policy="never"']

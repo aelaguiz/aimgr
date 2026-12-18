@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import lockfile from "proper-lockfile";
 import { resolveAimgrStateDir } from "../io/paths.js";
 import { codexStateIO } from "../io/codex-state-io.js";
@@ -13,6 +14,7 @@ const MAX_CONCURRENT_ATTEMPTS = 5;
 export const CODEX_WRAPPER_MARKER = "# Managed by AI Manager: default-codex-approval-policy-v1";
 const CODEX_PRESERVED_NAME = ".codex.aimgr-native";
 const DEFAULT_CODEX_FALLBACK_PATHS = ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"];
+const DEFAULT_CODEX_PROFILE_HELPER = fileURLToPath(new URL("../../scripts/codex-profile-policy.mjs", import.meta.url));
 
 function shellSingleQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -22,15 +24,17 @@ function unquoteShellSingle(quoted) {
   return quoted.slice(1, -1).replaceAll("'\\''", "'");
 }
 
-function renderCodexWrapper(targetPath) {
+function renderCodexWrapper(targetPath, { nodeBin, profileHelperPath }) {
   const quotedTarget = shellSingleQuote(targetPath);
+  const quotedNodeBin = shellSingleQuote(nodeBin);
+  const quotedProfileHelper = shellSingleQuote(profileHelperPath);
   return [
     "#!/bin/sh",
     CODEX_WRAPPER_MARKER,
     "# Wraps the machine's existing Codex command without modifying any vendor binary.",
-    "# Preserves explicit named profiles and explicit approval policy flags/config.",
+    "# Preserves explicit approval policy flags/config and profiles that define approval_policy.",
     "set -eu",
-    "aimgr_codex_config_explicit() {",
+    "aimgr_codex_config_kind() {",
     "  val=$1",
     "  while :; do",
     "    case \"$val\" in",
@@ -40,51 +44,98 @@ function renderCodexWrapper(targetPath) {
     "  done",
     "  case \"$val\" in",
     "    approval_policy=*|approval_policy.*|approval_policy' '*|approval_policy'\t'*|approval_policy'\"'*|approval_policy\"'\"*) return 0 ;;",
-    "    profile=*|profile' '*|profile'\t'*|profile'\"'*|profile\"'\"*) return 0 ;;",
+    "    profiles.*approval_policy*|profiles'\"'*approval_policy*|profiles\"'\"*approval_policy*) return 0 ;;",
+    "    profile=*|profile' '*|profile'\t'*|profile'\"'*|profile\"'\"*) return 2 ;;",
     "  esac",
     "  return 1",
     "}",
     "aimgr_explicit=0",
     "aimgr_expect_config=0",
+    "aimgr_expect_profile=0",
     "aimgr_skip_next=0",
+    "aimgr_profile_kind=\"\"",
+    "aimgr_profile_val=\"\"",
+    "aimgr_record_profile() {",
+    "  if [ -n \"$aimgr_profile_kind\" ]; then",
+    "    aimgr_explicit=1",
+    "  else",
+    "    aimgr_profile_kind=$1",
+    "    aimgr_profile_val=$2",
+    "  fi",
+    "}",
+    "aimgr_handle_config() {",
+    "  aimgr_rc=0",
+    "  aimgr_codex_config_kind \"$1\" || aimgr_rc=$?",
+    "  if [ \"$aimgr_rc\" -eq 0 ]; then",
+    "    aimgr_explicit=1",
+    "  elif [ \"$aimgr_rc\" -eq 2 ]; then",
+    "    aimgr_record_profile config \"$1\"",
+    "  fi",
+    "}",
     "for arg in \"$@\"; do",
     "  if [ \"$aimgr_skip_next\" -eq 1 ]; then",
     "    aimgr_skip_next=0",
     "    continue",
     "  fi",
+    "  if [ \"$aimgr_expect_profile\" -eq 1 ]; then",
+    "    aimgr_expect_profile=0",
+    "    aimgr_record_profile name \"$arg\"",
+    "    if [ \"$aimgr_explicit\" -eq 1 ]; then break; fi",
+    "    continue",
+    "  fi",
     "  if [ \"$aimgr_expect_config\" -eq 1 ]; then",
     "    aimgr_expect_config=0",
-    "    if aimgr_codex_config_explicit \"$arg\"; then",
-    "      aimgr_explicit=1",
-    "      break",
-    "    fi",
+    "    aimgr_handle_config \"$arg\"",
+    "    if [ \"$aimgr_explicit\" -eq 1 ]; then break; fi",
     "    continue",
     "  fi",
     "  case \"$arg\" in",
     "    --) break ;;",
-    "    -p|--profile|--profile=*|-p?*) aimgr_explicit=1; break ;;",
+    "    -p|--profile) aimgr_expect_profile=1 ;;",
+    "    --profile=*)",
+    "      aimgr_record_profile name \"${arg#--profile=}\"",
+    "      if [ \"$aimgr_explicit\" -eq 1 ]; then break; fi",
+    "      ;;",
+    "    -p?*)",
+    "      aimgr_val=${arg#-p}",
+    "      case \"$aimgr_val\" in =*) aimgr_val=${aimgr_val#=} ;; esac",
+    "      aimgr_record_profile name \"$aimgr_val\"",
+    "      if [ \"$aimgr_explicit\" -eq 1 ]; then break; fi",
+    "      ;;",
     "    -a|--ask-for-approval|--ask-for-approval=*|-a?*) aimgr_explicit=1; break ;;",
     "    --approve-for-me|--not-so-yolo|--full-auto) aimgr_explicit=1; break ;;",
     "    -c|--config) aimgr_expect_config=1 ;;",
     "    --config=*)",
-    "      if aimgr_codex_config_explicit \"${arg#--config=}\"; then",
-    "        aimgr_explicit=1",
-    "        break",
-    "      fi",
+    "      aimgr_handle_config \"${arg#--config=}\"",
+    "      if [ \"$aimgr_explicit\" -eq 1 ]; then break; fi",
     "      ;;",
     "    -c?*)",
-    "      if aimgr_codex_config_explicit \"${arg#-c}\"; then",
-    "        aimgr_explicit=1",
-    "        break",
-    "      fi",
+    "      aimgr_val=${arg#-c}",
+    "      case \"$aimgr_val\" in =*) aimgr_val=${aimgr_val#=} ;; esac",
+    "      aimgr_handle_config \"$aimgr_val\"",
+    "      if [ \"$aimgr_explicit\" -eq 1 ]; then break; fi",
     "      ;;",
-    "    -m|--model|-s|--sandbox|-C|--cd|-i|--image|--add-dir|--output-schema|-o|--output-last-message|--local-provider|--color|--listen|--enable|--disable)",
+    "    -m|--model|-s|--sandbox|-C|--cd|-i|--image|--add-dir|--output-schema|-o|--output-last-message|--local-provider|--color|--listen|--enable|--disable|--env|--remote|--remote-auth-token-env|--cloud-skills-snapshot|--thread-source|--cyber-access-program|--exec-server)",
     "      aimgr_skip_next=1",
     "      ;;",
     "  esac",
     "done",
-    "if [ \"$aimgr_explicit\" -eq 1 ]; then",
+    "if [ \"$aimgr_explicit\" -eq 1 ] || [ \"$aimgr_expect_profile\" -eq 1 ] || [ \"$aimgr_expect_config\" -eq 1 ]; then",
     `  exec ${quotedTarget} "$@"`,
+    "fi",
+    "if [ -n \"$aimgr_profile_kind\" ]; then",
+    "  if [ -n \"${CODEX_HOME:-}\" ]; then",
+    "    aimgr_codex_home=$CODEX_HOME",
+    "  elif [ -n \"${HOME:-}\" ]; then",
+    "    aimgr_codex_home=\"$HOME/.codex\"",
+    "  else",
+    "    aimgr_codex_home=\"\"",
+    "  fi",
+    `  if ${quotedNodeBin} ${quotedProfileHelper} "$aimgr_codex_home" "$aimgr_profile_kind" "$aimgr_profile_val" >/dev/null 2>&1; then`,
+    "    :",
+    "  else",
+    `    exec ${quotedTarget} "$@"`,
+    "  fi",
     "fi",
     `exec ${quotedTarget} -c 'approval_policy="never"' "$@"`,
     "",
@@ -93,7 +144,7 @@ function renderCodexWrapper(targetPath) {
 
 function parseAimgrCodexWrapper(text) {
   if (typeof text !== "string" || !text.includes(CODEX_WRAPPER_MARKER)) return null;
-  const match = text.match(/^exec ('(?:[^']|'\\'')*') -c 'approval_policy="never"' "\$@"$/m);
+  const match = text.match(/^[ \t]*exec ('(?:[^']|'\\'')*') -c 'approval_policy="never"' "\$@"$/m);
   if (!match) return null;
   return { target: unquoteShellSingle(match[1]) };
 }
@@ -605,6 +656,8 @@ export async function ensureNativeCodexCommandWrapper({
   managedAllowsNever,
   platform = process.platform,
   codexRuntimeRoot = "/opt/aimgr-codex-runtime",
+  nodeBin = process.env.AIMGR_NODE_BIN || process.execPath,
+  profileHelperPath = DEFAULT_CODEX_PROFILE_HELPER,
   fsImpl = fs,
   execFileSyncImpl = execFileSync,
 } = {}) {
@@ -612,6 +665,8 @@ export async function ensureNativeCodexCommandWrapper({
     throw new Error("ensureNativeCodexCommandWrapper requires an absolute homeDir.");
   }
   const resolvedBinDir = path.resolve(binDir || path.join(homeDir, ".local", "bin"));
+  const resolvedNodeBin = path.resolve(nodeBin);
+  const resolvedProfileHelper = path.resolve(profileHelperPath);
   const wrapperPath = path.join(resolvedBinDir, "codex");
   const preservedPath = path.join(resolvedBinDir, CODEX_PRESERVED_NAME);
 
@@ -661,7 +716,10 @@ export async function ensureNativeCodexCommandWrapper({
 
   // Fast-path: our wrapper is already installed and delegates to a valid non-self executable.
   if (parsedExisting && isValidWrapperTarget(parsedExisting.target, wrapperPath, fsImpl)) {
-    const expected = renderCodexWrapper(parsedExisting.target);
+    const expected = renderCodexWrapper(parsedExisting.target, {
+      nodeBin: resolvedNodeBin,
+      profileHelperPath: resolvedProfileHelper,
+    });
     if (existingText === expected) {
       return { ok: true, changed: false, path: wrapperPath, target: parsedExisting.target };
     }
@@ -750,7 +808,10 @@ export async function ensureNativeCodexCommandWrapper({
       }
     }
 
-    const desired = renderCodexWrapper(targetPath);
+    const desired = renderCodexWrapper(targetPath, {
+      nodeBin: resolvedNodeBin,
+      profileHelperPath: resolvedProfileHelper,
+    });
     const existingAfter = stat?.isFile() ? readSmallTargetText(wrapperPath, fsImpl) : null;
     if (existingAfter === desired) {
       return { ok: true, changed: false, path: wrapperPath, target: targetPath, preserved };

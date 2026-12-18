@@ -353,6 +353,12 @@ test("default approval_policy=never applies across profiles, resume, modelOnly a
     return { nativeArgs, seenConfig, parsedArgs: inv.parsedArgs, defaultApprovalPolicy };
   };
 
+  // Create named profiles in sharedHome: explicit-policy profiles, policy-less profile, and malformed profile.
+  fs.writeFileSync(path.join(prepared.sharedHome, "askprof.config.toml"), 'sandbox_mode = "workspace-write"\napproval_policy = "on-request"\n');
+  fs.writeFileSync(path.join(prepared.sharedHome, "granprof.config.toml"), "[approval_policy.granular]\nsandbox_approval = true\nrules = true\nmcp_elicitations = true\n");
+  fs.writeFileSync(path.join(prepared.sharedHome, "plainprof.config.toml"), '# approval_policy = "on-request"\nsandbox_mode = "workspace-write"\n');
+  fs.writeFileSync(path.join(prepared.sharedHome, "broken.config.toml"), "approval_policy = [\n");
+
   // Default resume, exec, and plain launches get -c approval_policy="never" without altering sandbox.
   for (const args of [[], ["resume", "019a0000-0000-7000-8000-000000000001"], ["exec", "hi"]]) {
     const { nativeArgs, seenConfig, parsedArgs, defaultApprovalPolicy } = await runCase({ args });
@@ -363,8 +369,40 @@ test("default approval_policy=never applies across profiles, resume, modelOnly a
     assert.ok(idx > 0 && nativeArgs[idx - 1] === "-c");
   }
 
-  // Explicit named profiles (-p / --profile / -c profile=...) are NOT overwritten by a CLI -c override.
-  for (const args of [["-p", "askprof"], ["--profile", "askprof", "resume", "019a0000-0000-7000-8000-000000000001"], ["-c", 'profile="askprof"']]) {
+  // Named profiles WITH an explicit approval_policy (or malformed TOML) are NOT overwritten by a CLI -c override.
+  for (const args of [
+    ["-p", "askprof"],
+    ["--profile", "askprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-c", 'profile="askprof"'],
+    ["-p", "granprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p", "broken", "resume", "019a0000-0000-7000-8000-000000000001"],
+  ]) {
+    const { nativeArgs, seenConfig, defaultApprovalPolicy } = await runCase({ args });
+    assert.equal(seenConfig.includes('approval_policy="never"'), false, JSON.stringify(args));
+    assert.equal(nativeArgs.includes('approval_policy="never"'), false, JSON.stringify(args));
+    assert.equal(defaultApprovalPolicy, null);
+  }
+
+  // Policy-less named profiles (setting only sandbox_mode, or absent) DO receive default approval_policy="never" while keeping sandbox untouched.
+  for (const args of [
+    ["-p", "plainprof"],
+    ["--profile", "plainprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p", "plainprof", "exec", "resume", "019a0000-0000-7000-8000-000000000001", "hi"],
+    ["-c", 'profile="plainprof"'],
+    ["-p", "missingprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+  ]) {
+    const { nativeArgs, seenConfig, parsedArgs, defaultApprovalPolicy } = await runCase({ args });
+    assert.ok(seenConfig.includes('approval_policy="never"'), JSON.stringify(args));
+    assert.ok(nativeArgs.includes('approval_policy="never"'), JSON.stringify(args));
+    assert.equal(parsedArgs.harness.sandbox, undefined);
+    assert.equal(defaultApprovalPolicy, "never");
+  }
+
+  // Policy-less named profile combined with explicit CLI/config policy override keeps the caller's override.
+  for (const args of [
+    ["-p", "plainprof", "-a", "on-request", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p", "plainprof", "-c", 'approval_policy="on-request"', "resume", "019a0000-0000-7000-8000-000000000001"],
+  ]) {
     const { nativeArgs, seenConfig, defaultApprovalPolicy } = await runCase({ args });
     assert.equal(seenConfig.includes('approval_policy="never"'), false, JSON.stringify(args));
     assert.equal(nativeArgs.includes('approval_policy="never"'), false, JSON.stringify(args));

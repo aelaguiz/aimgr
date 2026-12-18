@@ -45,7 +45,7 @@ fi
   [[ -x $candidate ]] && { node_bin=$candidate; break; }
 done
 [[ -n $node_bin && -x $node_bin ]] || fail "no node found for AI Manager; set AIMGR_NODE_BIN"
-"$node_bin" "$release/scripts/ensure-default-settings.mjs" --check --bin-dir "$bin_dir" || fail "native default permission settings are not configured"
+AIMGR_NODE_BIN="$node_bin" "$node_bin" "$release/scripts/ensure-default-settings.mjs" --check --bin-dir "$bin_dir" || fail "native default permission settings are not configured"
 
 # Every long-running AI Manager service runs through aim and is up.
 if [[ $(uname) == Darwin ]]; then

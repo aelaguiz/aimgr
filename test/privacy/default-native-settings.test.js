@@ -345,15 +345,31 @@ test("bare Codex command wrapper covers Homebrew-absent, symlinked, and Linux NV
   const m5Wrapper = path.join(m5Bin, "codex");
   const m5Ino = fs.statSync(m5Wrapper).ino;
   assert.match(fs.readFileSync(m5Wrapper, "utf8"), new RegExp(CODEX_WRAPPER_MARKER));
-  const m5Exec = spawnSync(m5Wrapper, ["--no-daemon", "resume", "019a0000-0000-7000-8000-000000000001"], { encoding: "utf8" });
+  const shSyntax = spawnSync("/bin/sh", ["-n", m5Wrapper], { encoding: "utf8" });
+  assert.equal(shSyntax.status, 0, shSyntax.stderr);
+  const m5CodexHome = path.join(m5Home, ".codex");
+  fs.mkdirSync(m5CodexHome, { recursive: true });
+  fs.writeFileSync(path.join(m5CodexHome, "askprof.config.toml"), 'sandbox_mode = "workspace-write"\napproval_policy = "on-request"\n');
+  fs.writeFileSync(path.join(m5CodexHome, "granprof.config.toml"), "[approval_policy.granular]\nsandbox_approval = true\nrules = true\nmcp_elicitations = true\n");
+  fs.writeFileSync(path.join(m5CodexHome, "plainprof.config.toml"), '# approval_policy = "on-request"\nsandbox_mode = "workspace-write"\n');
+  fs.writeFileSync(path.join(m5CodexHome, "broken.config.toml"), "approval_policy = [\n");
+  const m5RunEnv = { PATH: "/usr/bin:/bin", HOME: m5Home };
+  const m5Exec = spawnSync(m5Wrapper, ["--no-daemon", "resume", "019a0000-0000-7000-8000-000000000001"], { encoding: "utf8", env: m5RunEnv });
   assert.equal(m5Exec.status, 0, m5Exec.stderr);
   assert.deepEqual(m5Exec.stdout.trim().split("\n"), [
     "-c", 'approval_policy="never"', "--no-daemon", "resume", "019a0000-0000-7000-8000-000000000001",
   ]);
-  // Explicit profile and explicit approval policy flags/config pass through without -c approval_policy="never".
+  // Explicit approval policy flags/config, explicit-policy profiles, malformed profiles, and policy-less profiles combined with explicit overrides pass through without -c approval_policy="never".
   for (const explicitArgs of [
     ["-p", "askprof", "exec", "hi"],
     ["--profile=askprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-paskprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p=askprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p", "granprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p", "broken", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p", "plainprof", "-a", "on-request", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p", "plainprof", "-c", 'approval_policy="on-request"', "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p", "plainprof", "--approve-for-me"],
     ["-a", "on-request", "resume", "019a0000-0000-7000-8000-000000000001"],
     ["--ask-for-approval=untrusted", "exec", "hi"],
     ["--approve-for-me"],
@@ -362,19 +378,38 @@ test("bare Codex command wrapper covers Homebrew-absent, symlinked, and Linux NV
     ["-c", "approval_policy={granular={sandbox_approval=true}}", "exec", "hi"],
     ["--config=profile=\"askprof\"", "exec", "hi"],
   ]) {
-    const r = spawnSync(m5Wrapper, explicitArgs, { encoding: "utf8" });
+    const r = spawnSync(m5Wrapper, explicitArgs, { encoding: "utf8", env: m5RunEnv });
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(r.stdout.trim().split("\n"), explicitArgs, JSON.stringify(explicitArgs));
   }
-  // Unrelated -c keys and flags after -- still receive default -c approval_policy="never".
+  // Policy-less profiles, unrelated -c keys, and flags after -- still receive default -c approval_policy="never".
   for (const defaultedArgs of [
+    ["-p", "plainprof", "exec", "resume", "019a0000-0000-7000-8000-000000000001", "turn 2"],
+    ["-p", "plainprof", "--no-daemon", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["--no-daemon", "resume", "-p", "plainprof", "019a0000-0000-7000-8000-000000000001"],
+    ["--profile=plainprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-pplainprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p=plainprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["--config=profile=\"plainprof\"", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p", "missingprof", "resume", "019a0000-0000-7000-8000-000000000001"],
+    ["-p", "plainprof", "--", "-a", "on-request"],
     ["-c", 'model="gpt-6.2-sol"', "resume", "019a0000-0000-7000-8000-000000000001"],
-    ["-s", "read-only", "exec", "--", "-p", "literal"],
+    ["-s", "read-only", "exec", "--", "-p", "askprof"],
   ]) {
-    const r = spawnSync(m5Wrapper, defaultedArgs, { encoding: "utf8" });
+    const r = spawnSync(m5Wrapper, defaultedArgs, { encoding: "utf8", env: m5RunEnv });
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(r.stdout.trim().split("\n"), ["-c", 'approval_policy="never"', ...defaultedArgs], JSON.stringify(defaultedArgs));
   }
+  // CODEX_HOME overrides HOME/.codex when inspecting named profiles.
+  const customCodexHome = path.join(root, "custom-codex-home");
+  fs.mkdirSync(customCodexHome, { recursive: true });
+  fs.writeFileSync(path.join(customCodexHome, "plainprof.config.toml"), 'approval_policy = "on-request"\n');
+  const customRun = spawnSync(m5Wrapper, ["-p", "plainprof", "resume", "019a0000-0000-7000-8000-000000000001"], {
+    encoding: "utf8",
+    env: { ...m5RunEnv, CODEX_HOME: customCodexHome },
+  });
+  assert.equal(customRun.status, 0, customRun.stderr);
+  assert.deepEqual(customRun.stdout.trim().split("\n"), ["-p", "plainprof", "resume", "019a0000-0000-7000-8000-000000000001"]);
   const m5Repeat = await ensureNativeCodexCommandWrapper({
     homeDir: m5Home, binDir: m5Bin, apply: true, pathEnv: fakeBin, fallbackPaths: [], etcDirectory: etcDir,
   });
@@ -442,7 +477,47 @@ test("bare Codex command wrapper covers Homebrew-absent, symlinked, and Linux NV
   assert.equal(fs.readFileSync(path.join(linuxBin, "codex"), "utf8"), existingWrapperBody);
   assert.equal(fs.existsSync(preservedLinux), false);
 
-  // 5. Dangling symlink fails closed.
+  // 5. Upgrading an older AI Manager wrapper in-place preserves existing target and never clobbers .codex.aimgr-native.
+  const upHome = path.join(root, "upgrade-home");
+  const upBin = path.join(upHome, ".local", "bin");
+  fs.mkdirSync(upBin, { recursive: true });
+  const oldWrapper = [
+    "#!/bin/sh",
+    CODEX_WRAPPER_MARKER,
+    `exec '${fakeCodex}' -c 'approval_policy="never"' "$@"`,
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(upBin, "codex"), oldWrapper, { mode: 0o755 });
+  const upCheck = await ensureNativeCodexCommandWrapper({
+    homeDir: upHome, binDir: upBin, apply: false, pathEnv: "", fallbackPaths: [], etcDirectory: etcDir,
+  });
+  assert.equal(upCheck.ok, false);
+  const upApplied = await ensureNativeCodexCommandWrapper({
+    homeDir: upHome, binDir: upBin, apply: true, pathEnv: "", fallbackPaths: [], etcDirectory: etcDir,
+  });
+  assert.equal(upApplied.ok, true);
+  assert.equal(upApplied.changed, true);
+  assert.equal(upApplied.target, fakeCodex);
+  assert.equal(fs.existsSync(path.join(upBin, ".codex.aimgr-native")), false);
+
+  // 6. Missing profile helper fails closed on named profiles (preserving profile rather than overriding).
+  const failHome = path.join(root, "fail-closed-home");
+  const failBin = path.join(failHome, ".local", "bin");
+  fs.mkdirSync(path.join(failHome, ".codex"), { recursive: true });
+  fs.writeFileSync(path.join(failHome, ".codex", "plainprof.config.toml"), 'sandbox_mode = "workspace-write"\n');
+  const failApplied = await ensureNativeCodexCommandWrapper({
+    homeDir: failHome, binDir: failBin, apply: true, pathEnv: fakeBin, fallbackPaths: [], etcDirectory: etcDir,
+    profileHelperPath: path.join(root, "missing-helper.mjs"),
+  });
+  assert.equal(failApplied.ok, true);
+  const failRun = spawnSync(path.join(failBin, "codex"), ["-p", "plainprof", "resume", "sid-1"], {
+    encoding: "utf8",
+    env: { PATH: "/usr/bin:/bin", HOME: failHome },
+  });
+  assert.equal(failRun.status, 0, failRun.stderr);
+  assert.deepEqual(failRun.stdout.trim().split("\n"), ["-p", "plainprof", "resume", "sid-1"]);
+
+  // 7. Dangling symlink fails closed.
   const badHome = path.join(root, "bad-home");
   const badBin = path.join(badHome, ".local", "bin");
   fs.mkdirSync(badBin, { recursive: true });
