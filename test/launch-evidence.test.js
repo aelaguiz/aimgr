@@ -71,6 +71,21 @@ test("an account transfer preserves its original session on the materialized Cla
   assert.equal(evidence.file_id, "10:20");
 });
 
+test("only a staged Claude resume to a different session records the transfer", async t => {
+  const homeDir = await temporaryHome(t);
+  const source = randomUUID(), target = randomUUID();
+  for (const [continuationOf, sessionId, transfer] of [
+    [source, target, true], [source, source, false], [undefined, target, false],
+  ]) {
+    const context = captureLaunch({ runtime: "claude", env: {}, homeDir, mode: "headless",
+      operation: "resume", continuationOf });
+    createLaunchObserver(context)({ sessionId, bindingEvidence: "claude_process_session" });
+    const record = await readWhenWritten(evidenceFile(context, sessionId));
+    assert.equal(record.operation, transfer ? "fork" : "resume");
+    assert.equal(record.continuation_of, transfer ? source : undefined);
+  }
+});
+
 test("a delivery terminal records its route without claiming an owner or saving the URL", async t => {
   const evidence = await recordClaudeLaunch(t, undefined, {
     POD_RUNTIME_DELIVERY: "claude", POD_DASHBOARD_URL: "https://fixture.invalid"

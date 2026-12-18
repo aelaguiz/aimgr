@@ -104,6 +104,23 @@ test("native preparation admits, validates exact composed bytes, then transfers 
   assert.equal(fs.existsSync(prepared.retainedPaths.scratch), false);
 });
 
+test("a staged transfer preserves its source even when the fork flag follows the native argument boundary", async t => {
+  const f = fixture(t);
+  const donor = "52282d73-dba9-4048-9214-6bb638f63116";
+  const args = ["-p", "--resume", "staged.jsonl", "--", "task", "--fork-session", "--name", "Continued session"];
+  for (const continuationOf of [undefined, donor]) {
+    const native = await prepareClaudeNativeInvocation({ ...f.options, args, continuationOf });
+    try {
+      assert.deepEqual(native.args.slice(-args.length), args);
+      assert.equal(native.launchEvidence.context.operation, "resume");
+      assert.equal(native.launchEvidence.context.continuationOf, continuationOf);
+      assert.equal(JSON.stringify(native.args).includes(donor), false);
+    } finally {
+      native.disposeBeforeStart();
+    }
+  }
+});
+
 test("a native headless JSON invocation keeps the exact Codex parent in supervisor evidence", async t => {
   const f = fixture(t);
   const parentSession = "52282d73-dba9-4048-9214-6bb638f63116";

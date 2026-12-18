@@ -553,16 +553,20 @@ export function createLaunchObserver(context, { readProcesses = processTable } =
         && terminal && !serviceName && !parent && !parentConflict && !nativeParent
         && (context.launcherPid === process.pid || context.launcherPid === process.ppid)
         && await keeperLaunch(homeDir, (await processEvidence)?.get(context.launcherPid), launchedAtMs).catch(() => false);
+      // A staged transfer can still parse as a resume when the native
+      // option list ends at --. Keep native discovery unchanged. The reader
+      // also verifies the copied bytes against this exact source session.
+      const donor = !nativeParent && runtime === "claude" && ["fork", "resume"].includes(actualOperation)
+        ? matching(context.continuationOf, UUID)?.toLowerCase() : undefined;
+      const transfer = donor && donor !== id;
       const record = {
         session_id: id, runtime, launch_id: launchId, host, fleet_host: fleetHost, binding_evidence: bindingEvidence,
         launched_at: new Date(nativeParent && Number.isSafeInteger(createdAtMs) ? createdAtMs : launchedAtMs).toISOString(),
         recorded_at: new Date(nowMs).toISOString(),
-        launch_mode: nativeParent ? "native_subagent" : mode, operation: nativeParent ? "start" : actualOperation,
+        launch_mode: nativeParent ? "native_subagent" : mode, operation: nativeParent ? "start" : transfer ? "fork" : actualOperation,
         terminal: !nativeParent && terminal, owner_declared: ownerDeclared,
         runtime_delivery: context.runtimeDelivery,
-        ...(!nativeParent && runtime === "claude" && actualOperation === "fork"
-          && matching(context.continuationOf, UUID) && context.continuationOf !== id
-          ? { continuation_of: context.continuationOf } : {}),
+        ...(transfer ? { continuation_of: donor } : {}),
         ...(podInteractive ? { pod_interactive: true } : {}),
         ...(remoteShell ? { remote_shell: true } : {}),
         ...(matching(launchKind, SLUG) ? { launch_kind: launchKind } : {}),

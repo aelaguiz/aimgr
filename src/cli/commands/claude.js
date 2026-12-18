@@ -153,7 +153,7 @@ function stagedClaudeResume(plan, staged, managedSwitch) {
   if (!staged) return { args: plan.args };
   // Account switches use a native fork. Preserve a user's explicit fork
   // as a separate launch even if its account also changes.
-  const continuing = managedSwitch || !plan.args.includes("--fork-session");
+  const continuing = managedSwitch || !inspectClaudeArguments(plan.args).options.includes("--fork-session");
   const args = [...plan.args];
   const { index, inline } = plan.resumeOption;
   if (inline) args[index] = `${args[index].split("=")[0]}=${staged.targetTranscriptPath}`;

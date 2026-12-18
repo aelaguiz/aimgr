@@ -694,7 +694,12 @@ test("managed Claude session keeps starting seat cwd even after later Bash cd in
   assert.equal(session.lastUsedMs, NOW_MS + 10_000);
 });
 
-test("materialized Claude fork retains its copied boundary and exact launcher when native Claude appends", async t => {
+test("materialized Claude fork retains its copied boundary and exact launcher when native Claude appends",
+  t => checkMaterializedFork(t, "fork"));
+test("staged Claude resume preserves the donor when the file only materializes at exit",
+  t => checkMaterializedFork(t, "resume"));
+
+async function checkMaterializedFork(t, operation) {
   const home = mkTempHome();
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   fs.mkdirSync(path.join(home, ".devcluster"));
@@ -738,14 +743,16 @@ test("materialized Claude fork retains its copied boundary and exact launcher wh
     preparedLaunch: {
       command: process.execPath, userHomeDir: home, homeDir: path.dirname(targetB), configDir: targetB,
     },
-    cwd, noMcp: true, args: ["--fork-session", "-p", "--output-format", "json"],
+    cwd, noMcp: true, args: operation === "resume" ? ["-p", "--resume", stagedB.targetTranscriptPath, "--", "task"]
+      : ["--fork-session", "-p", "--output-format", "json"],
+    continuationOf: operation === "resume" ? sourceId : undefined,
     env: { CODEX_THREAD_ID: parentId },
-    async prepareClaudeNativeInvocationImpl({ env }) {
+    async prepareClaudeNativeInvocationImpl({ env, continuationOf }) {
       return {
         command: process.execPath, args: [], environment: {}, retainedPaths: { scratch: scratchB },
         launchEvidence: {
           configDir: targetB, persistence: true,
-          context: captureLaunch({ runtime: "claude", mode: "headless", operation: "fork", homeDir: home, env }),
+          context: captureLaunch({ runtime: "claude", mode: "headless", operation, continuationOf, homeDir: home, env }),
         },
         markStarted() {}, closeEnvironment() {},
       };
@@ -785,6 +792,7 @@ test("materialized Claude fork retains its copied boundary and exact launcher wh
   assert.equal(launchProof.session_id, forkedIdB);
   assert.equal(launchProof.binding_evidence, "claude_materialized_fork");
   assert.equal(launchProof.operation, "fork");
+  assert.equal(launchProof.continuation_of, operation === "resume" ? sourceId : undefined);
   assert.equal(launchProof.launch_mode, "headless");
   assert.equal(launchProof.parent_session_id, parentId);
   assert.equal(launchProof.parent_host, "m5");
@@ -815,7 +823,7 @@ test("materialized Claude fork retains its copied boundary and exact launcher wh
   assert.equal(receiptC.source_offset, extendedSize);
   assert.equal(receiptC.copied_offset, fs.statSync(resolvedC.transcriptPath).size);
   assert.ok(receiptC.source_offset > receiptB.copied_offset);
-});
+}
 
 test("stageManagedClaudeSessionFork materializeIfMissing does not overwrite transcript Claude already wrote", () => {
   const home = mkTempHome();

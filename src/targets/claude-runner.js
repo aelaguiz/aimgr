@@ -1068,7 +1068,7 @@ export async function runClaudeCli({
     native.markStarted();
     if (onLaunchPrepared) {
       const evidence = native.launchEvidence;
-      const observe = evidence?.persistence && evidence.context.operation === "fork"
+      const observe = evidence?.persistence && (evidence.context.operation === "fork" || evidence.context.continuationOf)
         ? createLaunchObserver(evidence.context) : null;
       onLaunchPrepared({
         scratchDir: native.retainedPaths?.scratch ?? null,
