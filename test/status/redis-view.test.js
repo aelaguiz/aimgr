@@ -913,3 +913,34 @@ test("lock observation failure degrades independently from Redis credentials and
   assert.equal(result.view.accounts[0].usage.ok, true);
   assert.deepEqual(result.view.accounts[0].lock, { status: "unknown", source: "unavailable" });
 });
+
+
+test("keeper evidence runs only alongside a recorded cluster health sample", async () => {
+  const homeDir = mkTempHome();
+  writeAimgrConfig({ homeDir, config: { redis: {
+    url: "redis://fake:6379", keyPrefix: "aimgr:status-test", primaryHost: "fake", transport: "test",
+  } } });
+  let observations = 0;
+  let finishObservation;
+  let beginStatus = () => {};
+  const deps = {
+    homeDir, readCodexEnvironmentImpl: readCodexTestEnvironment,
+    connectRedisStoreImpl: async () => { beginStatus(); throw new Error("offline fixture"); },
+    observeRunningClaudeKeeperImpl: async () => {
+      observations++;
+      await new Promise(resolve => { finishObservation = resolve; });
+      throw new Error("unavailable keeper fixture");
+    },
+  };
+  await buildRedisStatusView({ ...deps, forCluster: true });
+  await buildRedisStatusView({ ...deps, recordPace: true });
+  assert.equal(observations, 0);
+  // Start a new signal so the recording call must enter the ordinary report
+  // while its keeper check is still pending.
+  const recordingReachedStatus = new Promise(resolve => { beginStatus = resolve; });
+  const report = buildRedisStatusView({ ...deps, forCluster: true, recordPace: true });
+  await recordingReachedStatus;
+  assert.equal(observations, 1);
+  finishObservation();
+  assert.equal((await report).used, true);
+});

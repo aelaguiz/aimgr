@@ -52,11 +52,11 @@ function matching(value, pattern) {
   return typeof value === "string" && pattern.test(value) ? value : undefined;
 }
 
-async function privateJson(file) {
+async function privateJson(file, forbiddenMode = 0o077) {
   const handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) || stat.size > 4096) return null;
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & forbiddenMode) || stat.size > 4096) return null;
     return JSON.parse(await handle.readFile("utf8"));
   } finally { await handle.close(); }
 }
@@ -135,21 +135,21 @@ function environmentParents(env, host, includeExplicit = true) {
 // An env-free command remains a descendant of its native client or SSH server.
 // Read process identities, birth dates and executable names without argv or env.
 async function processTable() {
-  const { stdout } = await exec("/bin/ps", ["-A", "-o", "pid=,ppid=,lstart=,comm="], {
+  const { stdout } = await exec("/bin/ps", ["-A", "-o", "pid=,ppid=,uid=,lstart=,comm="], {
     env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, timeout: 2000, maxBuffer: 1024 * 1024,
   });
   const rows = new Map();
   for (const line of stdout.split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(line);
-    if (match) rows.set(Number(match[1]), { pid: Number(match[1]), parentPid: Number(match[2]), started: match[3],
-      executable: match[4] });
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(line);
+    if (match) rows.set(Number(match[1]), { pid: Number(match[1]), parentPid: Number(match[2]), uid: Number(match[3]), started: match[4],
+      executable: match[5] });
   }
   return rows;
 }
 
-function ancestors(rows) {
+function ancestors(rows, childPid = process.pid) {
   const processes = [];
-  let pid = rows?.get(process.pid)?.parentPid;
+  let pid = rows?.get(childPid)?.parentPid;
   while (pid > 1 && rows.has(pid)) {
     const info = rows.get(pid);
     processes.push({ pid, ...info });
@@ -234,17 +234,193 @@ async function registerLocalProcess(home, rows, pid, record, inheritedCodexAnces
 
 // bin/login-keeper writes its own PID, then execs aim. A stale file
 // from a prior owner of this PID cannot identify this launch.
-async function keeperLaunch(home, launcher, launchedAtMs) {
-  const started = Date.parse(launcher?.started);
-  if (!Number.isFinite(started)) return false;
+async function keeperClaim(home) {
   const file = path.join(home, ".cache", "aim-logins", "keeper.pid");
   const handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const stat = await handle.stat();
-    return stat.isFile() && stat.uid === process.getuid() && !(stat.mode & 0o022) && stat.size <= 20
-      && started <= stat.mtimeMs && stat.mtimeMs <= launchedAtMs
-      && (await handle.readFile("utf8")).trim() === String(launcher.pid);
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o022) || stat.size > 20) return null;
+    const pid = (await handle.readFile("utf8")).trim();
+    return /^[1-9]\d{0,9}$/.test(pid) ? { pid: Number(pid), mtimeMs: stat.mtimeMs } : null;
   } finally { await handle.close(); }
+}
+
+async function keeperLaunch(home, launcher, launchedAtMs) {
+  const started = Date.parse(launcher?.started);
+  if (!Number.isFinite(started)) return false;
+  const claim = await keeperClaim(home);
+  return claim?.pid === launcher.pid && started <= claim.mtimeMs && claim.mtimeMs <= launchedAtMs;
+}
+
+// A recorded health sample can observe an old keeper even while its original
+// immutable launcher remains alive. The observation cannot become a launch.
+function processStart(processInfo) {
+  return Date.parse(processInfo?.started);
+}
+
+function utcProcessStart(processInfo) {
+  const [weekday, day, month, year, time] = new Date(processStart(processInfo)).toUTCString().split(" ");
+  return `${weekday.slice(0, -1)} ${month} ${Number(day)} ${time} ${year}`;
+}
+
+async function absent(file) {
+  try { await fs.lstat(file); return false; }
+  catch (error) { if (error.code === "ENOENT") return true; throw error; }
+}
+
+async function keeperConfig(home, pid) {
+  const leases = path.join(home, ".aimgr", "runtime", "claude-leases");
+  const matches = [];
+  for (const entry of await fs.readdir(leases)) {
+    const label = /^local-([a-zA-Z0-9_-]+)\.json$/.exec(entry)?.[1];
+    if (!label) continue;
+    const lease = await privateJson(path.join(leases, entry)).catch(() => null);
+    if (lease?.token === "environment-local" && Array.isArray(lease.members) && lease.members.includes(pid)) {
+      matches.push(path.join(home, ".aimgr", "claude-homes", label, ".claude"));
+    }
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+async function keeperNativeProcess(rows, claim, runtimeRoot) {
+  const uid = process.getuid();
+  const keeper = rows.get(claim.pid);
+  if (keeper?.uid !== uid || path.basename(keeper.executable) !== "node" ||
+      !Number.isFinite(processStart(keeper)) || claim.mtimeMs < processStart(keeper)) return null;
+  const children = pid => [...rows.values()].filter(entry => entry.parentPid === pid);
+  const supervisors = children(keeper.pid);
+  const supervisor = supervisors[0];
+  if (supervisors.length !== 1 || supervisor.uid !== uid || path.basename(supervisor.executable) !== "node") return null;
+  const native = children(supervisor.pid);
+  const child = native[0];
+  if (native.length !== 1 || child.uid !== uid) return null;
+  const executable = process.platform === "linux" ? await fs.readlink(`/proc/${child.pid}/exe`) : child.executable;
+  const relative = path.relative(path.join(runtimeRoot, "artifacts"), executable);
+  if (!/^[a-f0-9]{64}\/claude$/.test(relative) ||
+      !(processStart(keeper) <= processStart(supervisor) && processStart(supervisor) <= processStart(child))) return null;
+  return { keeper, supervisor, child };
+}
+
+async function freshKeeperTranscript(config, registration, child, usageOriginPath) {
+  const { sessionId, startedAt } = registration;
+  const projects = path.join(config, "projects");
+  const candidates = [];
+  for (const project of await fs.readdir(projects, { withFileTypes: true })) {
+    if (!project.isDirectory()) continue;
+    const file = path.join(projects, project.name, `${sessionId}.jsonl`);
+    if (!await absent(file)) candidates.push(file);
+  }
+  if (candidates.length !== 1) return null;
+  const file = candidates[0];
+  if (!await absent(usageOriginPath(file)) || !await absent(path.join(path.dirname(file), `${sessionId}.aimgr-staged-fork`))) return null;
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat({ bigint: true });
+    const birth = Number(stat.birthtimeNs / 1000000n);
+    if (!stat.isFile() || stat.uid !== BigInt(process.getuid()) || stat.nlink !== 1n ||
+        !(processStart(child) <= birth && birth <= Date.now())) return null;
+    // Read only the bounded prefix needed to establish a new native root.
+    // A copied/forked transcript can have a fresh inode and an old root.
+    const buffer = Buffer.alloc(512 * 1024);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const complete = buffer.subarray(0, bytesRead).toString("utf8").split("\n").slice(0, -1);
+    for (const line of complete) {
+      const row = JSON.parse(line);
+      if ((row.sessionId && row.sessionId !== sessionId) || row.forkedFrom || row.isSidechain ||
+          (row.requestSessionId && row.requestSessionId !== sessionId) || row.type === "assistant") return null;
+      if (row.type !== "user") continue;
+      if (row.sessionId !== sessionId || row.parentUuid !== null || row.isSidechain !== false || row.isMeta ||
+          row.entrypoint !== "cli" || row.userType !== "external" || row.cwd !== registration.cwd ||
+          !(startedAt <= Date.parse(row.timestamp) && Date.parse(row.timestamp) <= Date.now())) return null;
+      return { file, fileId: `${stat.dev}:${stat.ino}`, birth };
+    }
+    return null;
+  } finally { await handle.close(); }
+}
+
+async function keeperRegistration(config, child) {
+  const file = path.join(config, "sessions", `${child.pid}.json`);
+  const registration = await privateJson(file, 0o022);
+  if (registration?.pid !== child.pid || !UUID.test(registration.sessionId ?? "") ||
+      registration.kind !== "interactive" || registration.entrypoint !== "cli" ||
+      registration.pidDomain !== process.platform ||
+      !Number.isSafeInteger(registration.startedAt) ||
+      !(processStart(child) <= registration.startedAt && registration.startedAt <= Date.now()) ||
+      typeof registration.cwd !== "string" || !path.isAbsolute(registration.cwd)) return null;
+  const procStart = process.platform === "linux"
+    ? (await fs.readFile(`/proc/${child.pid}/stat`, "utf8")).split(")").at(-1).trim().split(/\s+/)[19]
+    : utcProcessStart(child);
+  if (String(registration.procStart).replace(/\s+/g, " ") !== procStart) return null;
+  return registration;
+}
+
+async function noKeeperReceipt(home, id) {
+  const directory = path.join(home, ...HOME_STATE, "claude");
+  if (!await absent(path.join(directory, `${id}.json`)) ||
+      !await absent(path.join(directory, "verified", `${id}.json`)) ||
+      !await absent(path.join(directory, "parent-link", `${id}.jsonl`)) ||
+      !await absent(path.join(home, ".aimgr", "session-scopes", "claude", `${id}.jsonl`))) return false;
+  const folder = path.join(directory, "launch-evidence", id);
+  try {
+    const stat = await fs.lstat(folder);
+    if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077)) return false;
+    // The atomic writer may have created the directory before a failed write.
+    return !(await fs.readdir(folder)).some(name => name.endsWith(".json"));
+  } catch (error) { if (error.code === "ENOENT") return true; throw error; }
+}
+
+export async function observeRunningClaudeKeeper({ homeDir, readProcesses = processTable, writeReceipt = atomicJson } = {}) {
+  try {
+    const claim = await keeperClaim(homeDir);
+    if (!claim || claim.mtimeMs > Date.now()) return false;
+    const { host, fleetHost } = await localHost(homeDir);
+    if (!fleetHost) return false;
+    const rows = await readProcesses();
+    const { CLAUDE_RUNTIME_ROOT } = await import("./privacy/claude-artifacts.js");
+    const chain = await keeperNativeProcess(rows, claim, CLAUDE_RUNTIME_ROOT);
+    if (!chain) return false;
+    const { keeper, supervisor, child } = chain;
+    const parents = ancestors(rows, keeper.pid);
+    if (parents.some(parent => /(?:^|\/)(?:claude|codex|antigravity)(?:$|[-.])/.test(parent.executable)) ||
+        await localProcessParent(homeDir, parents, host)) return false;
+    const config = await keeperConfig(homeDir, keeper.pid);
+    if (!config) return false;
+    const registration = await keeperRegistration(config, child);
+    if (!registration || claim.mtimeMs > registration.startedAt || claim.mtimeMs >= processStart(child) + 1000 ||
+        !await noKeeperReceipt(homeDir, registration.sessionId)) return false;
+    const { usageOriginPath } = await import("./targets/usage-origin.js");
+    const transcript = await freshKeeperTranscript(config, registration, child, usageOriginPath);
+    if (!transcript) return false;
+    // A concurrent launch receipt or session switch must not be replaced by
+    // this observation. Recheck the live identities after reading the root.
+    const after = await keeperClaim(homeDir);
+    const confirmed = await keeperNativeProcess(await readProcesses(), after ?? {}, CLAUDE_RUNTIME_ROOT);
+    if (!confirmed || after.pid !== claim.pid || after.mtimeMs !== claim.mtimeMs ||
+        JSON.stringify(confirmed) !== JSON.stringify(chain) ||
+        await keeperConfig(homeDir, keeper.pid) !== config) return false;
+    const latest = await keeperRegistration(config, child);
+    const stat = await fs.lstat(transcript.file, { bigint: true });
+    if (!latest || latest.sessionId !== registration.sessionId || latest.startedAt !== registration.startedAt ||
+        latest.cwd !== registration.cwd ||
+        !stat.isFile() || stat.uid !== BigInt(process.getuid()) || stat.nlink !== 1n ||
+        Number(stat.birthtimeNs / 1000000n) !== transcript.birth || `${stat.dev}:${stat.ino}` !== transcript.fileId ||
+        !await absent(usageOriginPath(transcript.file)) ||
+        !await noKeeperReceipt(homeDir, registration.sessionId)) return false;
+    const sessionId = registration.sessionId;
+    const hash = createHash("sha256").update(JSON.stringify([host, keeper.pid, keeper.started,
+      supervisor.pid, supervisor.started, child.pid, child.started, sessionId, transcript.fileId])).digest("hex");
+    const launchId = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+    const record = {
+      session_id: sessionId, runtime: "claude", launch_id: launchId, host, fleet_host: true,
+      binding_evidence: "claude_observed_service", operation: "observe",
+      launched_at: new Date(processStart(keeper)).toISOString(), recorded_at: new Date().toISOString(),
+      native_created_at: new Date(transcript.birth).toISOString(), native_started_at: new Date(registration.startedAt).toISOString(),
+      launcher_pid: keeper.pid, native_pid: child.pid, native_process_started_at: new Date(processStart(child)).toISOString(),
+      service_name: "aim-login-keeper",
+      file_id: transcript.fileId,
+    };
+    return await writeReceipt(path.join(homeDir, ...HOME_STATE, "claude", "launch-evidence", sessionId, `${launchId}.json`), record);
+  } catch { return false; } // Local observation must never make fleet health fail.
 }
 
 // Snapshot only the fields attribution may observe. The asynchronous reads and

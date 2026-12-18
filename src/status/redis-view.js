@@ -44,6 +44,7 @@ import { CLAUDE_ROUTE_ERROR_CODES } from "../network/claude-egress-policy.js";
 import { readStatusPoolPace } from "./pool-pace.js";
 import { withAgyPoolSummary } from "./agy-pool.js";
 import { buildStatusAccountTables } from "./render.js";
+import { observeRunningClaudeKeeper } from "../launch-evidence.js";
 import { buildApiBudgetPool, isCodexSignedIn, previousCodexCreditBalance, readCodexCreditBalance, withCodexCreditSpend } from "./table.js";
 import {
   AIMGR_REDIS_STATUS_CACHE_KIND,
@@ -525,7 +526,9 @@ export async function buildRedisStatusView({
   refreshCodexLabel,
   runAgyNativeImpl,
   readLocalAgyStatusImpl,
+  observeRunningClaudeKeeperImpl = observeRunningClaudeKeeper,
 } = {}) {
+  const keeperObservation = forCluster && recordPace ? observeRunningClaudeKeeperImpl({ homeDir }).catch(() => {}) : null;
   const configRead = readAimgrConfig({ homeDir });
   let agyStatus;
   const localAgyStatus = roster => agyStatus ??= collectAgyUsageStatus({
@@ -569,10 +572,12 @@ export async function buildRedisStatusView({
     return { used: true, view: { ...statusView, pools }, claudeUsageStatus, tables };
   };
   if (!redisConfig.url) {
-    return withPools(
+    const status = withPools(
       buildLocalOnlyView({ configRead, homeDir, env, nowMs, cachePath, status: "unconfigured", agy: await localAgyStatus() }),
       null,
     );
+    if (keeperObservation) await keeperObservation;
+    return status;
   }
 
   let store = null;
@@ -853,5 +858,6 @@ export async function buildRedisStatusView({
     } catch {
       // Close failures do not replace the independently sourced view.
     }
+    if (keeperObservation) await keeperObservation;
   }
 }

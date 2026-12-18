@@ -7,7 +7,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import test from "node:test";
-import { captureLaunch, createLaunchObserver, REMOTE_LAUNCH_CONTEXT, sshLaunchContext } from "../src/launch-evidence.js";
+import { captureLaunch, createLaunchObserver, observeRunningClaudeKeeper, REMOTE_LAUNCH_CONTEXT, sshLaunchContext } from "../src/launch-evidence.js";
 import { readClaudeProcessSession } from "../src/session-owner.js";
 
 const exec = promisify(execFile);
@@ -285,3 +285,136 @@ test("successive detached Claude shells keep the immediate caller and verify the
     assert.equal(disputed.parent_session_id, undefined);
   }
 });
+
+async function keeperFixture(t) {
+  const homeDir = await temporaryHome(t);
+  const sessionId = randomUUID(), keeperPid = 71001, supervisorPid = 71002, nativePid = 71003;
+  const start = Math.floor(Date.now() / 1000) * 1000 - 10_000;
+  const started = offset => {
+    const [weekday, month, day, year, time] = new Date(start + offset).toString().split(" ");
+    return `${weekday} ${month} ${day} ${time} ${year}`;
+  };
+  const utcStarted = offset => {
+    const [weekday, day, month, year, time] = new Date(start + offset).toUTCString().split(" ");
+    return `${weekday.slice(0, -1)} ${month} ${Number(day)} ${time} ${year}`;
+  };
+  const uid = process.getuid();
+  const rows = new Map([
+    [keeperPid, { pid: keeperPid, parentPid: 1, uid, started: started(0), executable: "node" }],
+    [supervisorPid, { pid: supervisorPid, parentPid: keeperPid, uid, started: started(1000), executable: "node" }],
+    [nativePid, { pid: nativePid, parentPid: supervisorPid, uid, started: started(2000),
+      executable: `/opt/aimgr-claude-runtime/artifacts/${"a".repeat(64)}/claude` }],
+  ]);
+  const config = path.join(homeDir, ".aimgr", "claude-homes", "fixture", ".claude");
+  const project = path.join(config, "projects", "keeper");
+  const cwd = path.join(homeDir, "service-workspace");
+  const pidFile = path.join(homeDir, ".cache", "aim-logins", "keeper.pid");
+  const leaseDir = path.join(homeDir, ".aimgr", "runtime", "claude-leases");
+  const registrationFile = path.join(config, "sessions", `${nativePid}.json`);
+  const transcriptFile = path.join(project, `${sessionId}.jsonl`);
+  for (const dir of [project, cwd, path.dirname(pidFile), leaseDir, path.dirname(registrationFile)]) {
+    await fs.mkdir(dir, { recursive: true });
+  }
+  await fs.writeFile(pidFile, `${keeperPid}\n`, { mode: 0o644 });
+  await fs.utimes(pidFile, start / 1000, start / 1000);
+  const lease = { token: "environment-local", members: [keeperPid] };
+  await fs.writeFile(path.join(leaseDir, "local-fixture.json"), JSON.stringify(lease), { mode: 0o600 });
+  const registration = { pid: nativePid, sessionId, startedAt: start + 2500, prev: "ignored",
+    procStart: utcStarted(2000), pidDomain: "darwin", kind: "interactive", entrypoint: "cli", cwd };
+  await fs.writeFile(registrationFile, JSON.stringify(registration), { mode: 0o644 });
+  const root = { type: "user", sessionId, timestamp: new Date(start + 3000).toISOString(),
+    parentUuid: null, isSidechain: false, entrypoint: "cli", userType: "external", cwd };
+  await fs.writeFile(transcriptFile, JSON.stringify(root) + "\n");
+  return { homeDir, sessionId, rows, pidFile, leaseDir, lease, registration, registrationFile, transcriptFile, root, start,
+    readProcesses: async () => rows };
+}
+
+test("a live keeper observation uses its actual original launch time and never reclaims an existing receipt",
+  { skip: process.platform !== "darwin" }, async t => {
+    const f = await keeperFixture(t);
+    const before = Date.now();
+    const folder = path.join(f.homeDir, ".aimgr", "session-owners", "claude", "launch-evidence", f.sessionId);
+    // A failed first write can leave the private directory behind.
+    await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+    const outcomes = await Promise.all([observeRunningClaudeKeeper(f), observeRunningClaudeKeeper(f)]);
+    assert.equal(outcomes.filter(Boolean).length, 1);
+    const files = await fs.readdir(folder);
+    assert.equal(files.length, 1);
+    const file = path.join(folder, files[0]);
+    const record = JSON.parse(await fs.readFile(file, "utf8"));
+    assert.equal(record.binding_evidence, "claude_observed_service");
+    assert.equal(record.operation, "observe");
+    assert.equal(record.session_id, f.sessionId);
+    assert.equal(record.service_name, "aim-login-keeper");
+    assert.equal(record.host, "studio");
+    assert.equal(record.fleet_host, true);
+    assert.equal(Date.parse(record.launched_at), f.start);
+    assert.ok(Date.parse(record.recorded_at) >= before);
+    assert.equal(files[0], record.launch_id + ".json");
+    assert.equal(record.launch_kind, undefined);
+    assert.equal(record.terminal, undefined);
+    assert.equal(record.parent_session_id, undefined);
+    const stat = await fs.stat(f.transcriptFile, { bigint: true });
+    assert.equal(record.file_id, `${stat.dev}:${stat.ino}`);
+    assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+    assert.equal(await observeRunningClaudeKeeper(f), false);
+    assert.deepEqual(await fs.readdir(folder), files);
+  });
+
+test("observing a running keeper rejects ambiguous, stale, inherited and already claimed sessions",
+  { skip: process.platform !== "darwin" }, async t => {
+    const controls = [
+      ["stale PID file", async f => fs.utimes(f.pidFile, (f.start - 1000) / 1000, (f.start - 1000) / 1000)],
+      ["writable PID file", async f => fs.chmod(f.pidFile, 0o666)],
+      ["keeper marker written after vendor startup", async f => fs.utimes(f.pidFile, (f.start + 3000) / 1000, (f.start + 3000) / 1000)],
+      ["missing lease", async f => fs.unlink(path.join(f.leaseDir, "local-fixture.json"))],
+      ["competing lease", async f => fs.writeFile(path.join(f.leaseDir, "local-other.json"), JSON.stringify(f.lease), { mode: 0o600 })],
+      ["stale native PID", async f => fs.writeFile(f.registrationFile, JSON.stringify({ ...f.registration, procStart: "stale" }))],
+      ["resumed root", async f => fs.writeFile(f.transcriptFile, JSON.stringify({ ...f.root, timestamp: new Date(f.start - 1000).toISOString() }) + "\n")],
+      ["forked root", async f => fs.writeFile(f.transcriptFile, JSON.stringify({ ...f.root, forkedFrom: { sessionId: randomUUID() } }) + "\n")],
+      ["different native root cwd", async f => fs.writeFile(f.transcriptFile, JSON.stringify({ ...f.root, cwd: "/other" }) + "\n")],
+      ["copy origin", async f => fs.writeFile(f.transcriptFile + ".usage-origin.json", "{}")],
+      ["claimed owner", async f => {
+        const dir = path.join(f.homeDir, ".aimgr", "session-owners", "claude");
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(path.join(dir, f.sessionId + ".json"), "{}");
+      }],
+      ["earlier launch receipt", async f => {
+        const dir = path.join(f.homeDir, ".aimgr", "session-owners", "claude", "launch-evidence", f.sessionId);
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(path.join(dir, randomUUID() + ".json"), "{}");
+      }],
+      ["verified caller ancestor", async f => {
+        const keeper = f.rows.get(f.lease.members[0]);
+        const parentPid = 71998;
+        keeper.parentPid = parentPid;
+        f.rows.set(parentPid, { ...keeper, pid: parentPid, parentPid: 1 });
+        const dir = path.join(f.homeDir, ".aimgr", "session-owners", "local-process");
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(path.join(dir, `${parentPid}.json`), JSON.stringify({
+          started: keeper.started, runtime: "codex", host: "studio", session_id: randomUUID(),
+        }), { mode: 0o600 });
+      }],
+      ["ambiguous vendor", async f => {
+        const vendor = f.rows.get(f.registration.pid);
+        f.rows.set(71999, { ...vendor, pid: 71999 });
+      }],
+      ["process changed during observation", async f => {
+        const original = f.readProcesses;
+        let calls = 0;
+        f.readProcesses = async () => {
+          if (++calls === 1) return original();
+          const copy = new Map(await original());
+          copy.delete(f.registration.pid);
+          return copy;
+        };
+      }],
+    ];
+    for (const [name, change] of controls) await t.test(name, async st => {
+      const f = await keeperFixture(st);
+      await change(f);
+      let writes = 0;
+      assert.equal(await observeRunningClaudeKeeper({ ...f, writeReceipt: async () => { writes++; return true; } }), false);
+      assert.equal(writes, 0);
+    });
+  });
