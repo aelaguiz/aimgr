@@ -348,7 +348,11 @@ export async function runCodexWork(context, { prepare = prepareSubscription } = 
       recordUnsubmitted({ reauthRequired: error?.workStage?.stage === "account" && error.workStage.reason === "reauth_required" });
       throw error;
     }
-    const args = [...skills, "-m", model, "-c", `model_reasoning_effort="${effort}"`,
+    // Poker Skill seats put follow-ups on their Pod Base records (ST-24874).
+    const clockOptions = binding.company === "pokerskill"
+      ? ["--disable", "in_app_local_automation", "-c", "apps.connector_openai_automations.enabled=false"]
+      : [];
+    const args = [...skills, ...clockOptions, "-m", model, "-c", `model_reasoning_effort="${effort}"`,
       "-c", 'service_tier="default"', "-c", 'model_provider="openai"',
       "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
       "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"', ...taskArgs];
