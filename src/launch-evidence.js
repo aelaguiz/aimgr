@@ -384,19 +384,24 @@ async function freshKeeperTranscript(config, registration, child, usageOriginPat
   } finally { await handle.close(); }
 }
 
-async function keeperRegistration(config, child) {
+export async function keeperRegistration(config, child) {
   const file = path.join(config, "sessions", `${child.pid}.json`);
   const registration = await privateJson(file, 0o022);
   if (registration?.pid !== child.pid || !UUID.test(registration.sessionId ?? "") ||
       registration.kind !== "interactive" || registration.entrypoint !== "cli" ||
-      registration.pidDomain !== process.platform ||
       !Number.isSafeInteger(registration.startedAt) ||
       !(processStart(child) <= registration.startedAt && registration.startedAt <= Date.now()) ||
       typeof registration.cwd !== "string" || !path.isAbsolute(registration.cwd)) return null;
-  const procStart = process.platform === "linux"
-    ? (await fs.readFile(`/proc/${child.pid}/stat`, "utf8")).split(")").at(-1).trim().split(/\s+/)[19]
-    : utcProcessStart(child);
-  if (String(registration.procStart).replace(/\s+/g, " ") !== procStart) return null;
+  if (process.platform === "linux") {
+    const proc = `/proc/${child.pid}`;
+    const namespace = await fs.readlink(`${proc}/ns/pid`);
+    if (registration.pidDomain !== `linux::${namespace}`) return null;
+    // Field 22 follows the last ')' because the process name can contain ')'.
+    const stat = await fs.readFile(`${proc}/stat`, "utf8");
+    const procStart = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
+    if (!/^\d+$/.test(procStart ?? "") || registration.procStart !== procStart) return null;
+  } else if (registration.pidDomain !== process.platform ||
+      String(registration.procStart).replace(/\s+/g, " ") !== utcProcessStart(child)) return null;
   return registration;
 }
 

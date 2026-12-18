@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import test from "node:test";
-import { captureLaunch, captureRoutineCaller, createLaunchObserver, observeRunningClaudeKeeper, REMOTE_LAUNCH_CONTEXT, sshLaunchContext } from "../src/launch-evidence.js";
+import { captureLaunch, captureRoutineCaller, createLaunchObserver, keeperRegistration, observeRunningClaudeKeeper, REMOTE_LAUNCH_CONTEXT, sshLaunchContext } from "../src/launch-evidence.js";
 import { readClaudeProcessSession } from "../src/session-owner.js";
 
 const exec = promisify(execFile);
@@ -388,6 +389,46 @@ async function keeperFixture(t) {
   return { homeDir, sessionId, rows, pidFile, leaseDir, lease, registration, registrationFile, transcriptFile, root, start,
     readProcesses: async () => rows };
 }
+
+test("Linux keeper registration proves the live PID namespace and raw start ticks",
+  { skip: process.platform !== "linux" }, async t => {
+    const native = spawn(process.execPath, ["-e",
+      'process.title = "claude)keeper"; process.stdout.write("ready\\n"); process.stdin.resume();']);
+    const exited = once(native, "exit");
+    t.after(async () => { native.kill(); await exited; });
+    await once(native.stdout, "data");
+    const { pid } = native;
+    const config = await temporaryHome(t);
+    const proc = `/proc/${pid}`;
+    const namespace = await fs.readlink(`${proc}/ns/pid`);
+    const stat = await fs.readFile(`${proc}/stat`, "utf8");
+    const statPrefix = `${pid} (claude)keeper) `;
+    assert.ok(stat.startsWith(statPrefix));
+    const procStart = stat.slice(statPrefix.length).split(" ")[19];
+    assert.match(procStart, /^\d+$/);
+    const { stdout } = await exec("/bin/ps", ["-p", String(pid), "-o", "lstart="], { env: { LC_ALL: "C" } });
+    const child = { pid, started: stdout.trim() };
+    const file = path.join(config, "sessions", `${pid}.json`);
+    await fs.mkdir(path.dirname(file));
+    const registration = { pid, sessionId: randomUUID(), startedAt: Date.now(), procStart,
+      pidDomain: `linux::${namespace}`, kind: "interactive", entrypoint: "cli", cwd: config };
+    await fs.writeFile(file, JSON.stringify(registration), { mode: 0o644 });
+    assert.deepEqual(await keeperRegistration(config, child), registration);
+
+    const controls = [
+      ["bare platform", { pidDomain: "linux" }],
+      ["different namespace", { pidDomain: "linux::pid:[0]" }],
+      ["stale native start", { procStart: String(BigInt(procStart) + 1n) }],
+      ["non-native start representation", { procStart: Number(procStart) }],
+    ];
+    for (const [name, replacement] of controls) await t.test(name, async () => {
+      await fs.writeFile(file, JSON.stringify({ ...registration, ...replacement }));
+      assert.equal(await keeperRegistration(config, child), null);
+    });
+    await fs.writeFile(file, JSON.stringify(registration));
+    await fs.chmod(file, 0o664);
+    assert.equal(await keeperRegistration(config, child), null);
+  });
 
 test("a live keeper observation uses its actual original launch time and never reclaims an existing receipt",
   { skip: process.platform !== "darwin" }, async t => {
