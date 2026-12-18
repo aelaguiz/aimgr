@@ -183,35 +183,6 @@ function sameRealPath(left, right, fsImpl) {
   }
 }
 
-// Compares two PATH entries by canonical directory and exact basename, so a symlink
-// such as codex-bin/codex stays distinct from the file it points to.
-function sameEntryPath(left, right, fsImpl) {
-  const canonical = entry => {
-    const dir = path.dirname(path.resolve(entry));
-    let canonicalDir = dir;
-    try { canonicalDir = fsImpl.realpathSync(dir); } catch {}
-    return path.join(canonicalDir, path.basename(entry));
-  };
-  return canonical(left) === canonical(right);
-}
-
-function stripPathEntries(pathEnv, dirToRemove, fsImpl) {
-  if (!pathEnv || !dirToRemove) return pathEnv;
-  const resolvedRemove = path.resolve(dirToRemove);
-  let realRemove = null;
-  try { realRemove = fsImpl.realpathSync(dirToRemove); } catch {}
-  return String(pathEnv).split(path.delimiter).filter(entry => {
-    if (!entry) return true;
-    if (path.resolve(entry) === resolvedRemove) return false;
-    if (realRemove) {
-      try {
-        if (fsImpl.realpathSync(entry) === realRemove) return false;
-      } catch {}
-    }
-    return true;
-  }).join(path.delimiter);
-}
-
 function isValidWrapperTarget(candidate, wrapperPath, fsImpl) {
   if (!isExecutableRegularFile(candidate, fsImpl)) return false;
   if (sameRealPath(candidate, wrapperPath, fsImpl)) return false;
@@ -1024,77 +995,6 @@ function computeStartupWithoutCodexLoginHook(raw, { insertedLeadingNewline = fal
   };
 }
 
-// Proves every Codex login hook artifact is exactly what the installer created and
-// nobody has changed since, so removing them cannot lose a user edit.
-function inspectUnchangedInstallerArtifacts({
-  homeDir,
-  hookStatePath,
-  hookScriptPath,
-  codexBinDir,
-  codexBinLink,
-  wrapperPath,
-  desiredHook,
-  fsImpl,
-}) {
-  const refuse = reason => ({ eligible: false, reason });
-  const stateStat = fsImpl.lstatSync(hookStatePath, { throwIfNoEntry: false });
-  if (!stateStat || stateStat.isSymbolicLink() || !stateStat.isFile()) {
-    return refuse(`no record that AI Manager created the hook (${hookStatePath} is missing or not a regular file)`);
-  }
-  const savedState = readCodexLoginState(hookStatePath, fsImpl);
-  if (!savedState) return refuse(`${hookStatePath} is unreadable`);
-  const allowedStartupPaths = new Set([".bash_profile", ".bash_login", ".profile"].map(name => path.join(homeDir, name)));
-  if (
-    savedState.createdStartupFile !== true
-    || !allowedStartupPaths.has(savedState.startupPath)
-    || savedState.createdSha256 !== digest(CODEX_LOGIN_MANAGED_BLOCK)
-  ) {
-    return refuse(`${hookStatePath} does not prove AI Manager created ${savedState.startupPath}`);
-  }
-
-  const current = selectBashLoginStartupFile(homeDir, fsImpl);
-  if (current.existed && current.path !== savedState.startupPath) {
-    let currentState;
-    try {
-      const resolved = resolveTargetFile(current.path, fsImpl);
-      currentState = inspectCodexLoginStartupText(fsImpl.readFileSync(resolved.target, "utf8"));
-    } catch (error) {
-      return refuse(`${current.path} is unreadable (${error.message})`);
-    }
-    if (currentState.hasActiveSource || currentState.hasUserOptOut) {
-      return refuse(`${current.path} also refers to the Codex login hook`);
-    }
-  }
-
-  const startupStat = fsImpl.lstatSync(savedState.startupPath, { throwIfNoEntry: false });
-  if (startupStat) {
-    if (startupStat.isSymbolicLink() || !startupStat.isFile()) {
-      return refuse(`${savedState.startupPath} is not a regular file`);
-    }
-    const raw = readSmallTargetText(savedState.startupPath, fsImpl);
-    if (raw !== CODEX_LOGIN_MANAGED_BLOCK || digest(raw) !== savedState.createdSha256) {
-      return refuse(`${savedState.startupPath} was edited after AI Manager created it`);
-    }
-  }
-
-  const hookStat = fsImpl.lstatSync(hookScriptPath, { throwIfNoEntry: false });
-  if (hookStat) {
-    if (hookStat.isSymbolicLink() || !hookStat.isFile() || readSmallTargetText(hookScriptPath, fsImpl) !== desiredHook) {
-      return refuse(`${hookScriptPath} was changed after AI Manager wrote it`);
-    }
-  }
-
-  const linkStat = fsImpl.lstatSync(codexBinLink, { throwIfNoEntry: false });
-  if (linkStat) {
-    if (!linkStat.isSymbolicLink()
-      || path.resolve(codexBinDir, fsImpl.readlinkSync(codexBinLink)) !== path.resolve(wrapperPath)) {
-      return refuse(`${codexBinLink} no longer points to ${wrapperPath}`);
-    }
-  }
-
-  return { eligible: true, startupPath: savedState.startupPath };
-}
-
 const CODEX_LOGIN_PROBE_MARKER = "__AIMGR_CODEX__=";
 
 function formatProbeError(error) {
@@ -1121,14 +1021,7 @@ function formatProbeError(error) {
   return parts.join(": ") || "unknown error";
 }
 
-function probeBashLoginCodex({
-  homeDir,
-  pathEnv,
-  disableHook = false,
-  codexBinDir = null,
-  fsImpl = fs,
-  execFileSyncImpl = execFileSync,
-}) {
+function probeBashLoginCodex({ homeDir, pathEnv, execFileSyncImpl = execFileSync }) {
   const runProbe = env => {
     let out;
     try {
@@ -1170,14 +1063,10 @@ function probeBashLoginCodex({
     USER: process.env.USER ?? "",
     LOGNAME: process.env.LOGNAME ?? "",
   };
-  if (disableHook) baseEnv.AIMGR_NO_CODEX_LOGIN_HOOK = "1";
   const clean = runProbe(baseEnv);
   if (!clean.ok) return clean;
   if (clean.resolved) return clean;
-  // A caller inside an already-hooked login shell inherits codex-bin first on PATH;
-  // drop it so the hook-disabled lookup shows what bare `codex` resolves without the hook.
-  const fallbackPath = disableHook ? stripPathEntries(pathEnv, codexBinDir, fsImpl) : pathEnv;
-  if (fallbackPath) return runProbe({ ...baseEnv, PATH: fallbackPath });
+  if (pathEnv) return runProbe({ ...baseEnv, PATH: pathEnv });
   return clean;
 }
 
@@ -1219,13 +1108,12 @@ export async function ensureNativeCodexLoginHook({
   const stateDir = resolveAimgrStateDir({ homeDir });
   const lockPath = path.join(stateDir, "settings-locks", `codex-login-${digest(path.resolve(homeDir))}`);
   const startupLockPathFor = target => path.join(stateDir, "settings-locks", `shell-startup-${digest(target)}`);
-  const probe = ({ disableHook = false } = {}) => {
+  const probe = () => {
     if (!probeLoginCodex) {
-      return probeBashLoginCodex({ homeDir, pathEnv, disableHook, codexBinDir, fsImpl, execFileSyncImpl });
+      return probeBashLoginCodex({ homeDir, pathEnv, execFileSyncImpl });
     }
-    const effectivePathEnv = disableHook ? stripPathEntries(pathEnv, codexBinDir, fsImpl) : pathEnv;
     try {
-      const result = probeLoginCodex({ homeDir, pathEnv: effectivePathEnv, disableHook });
+      const result = probeLoginCodex({ homeDir, pathEnv });
       if (typeof result === "string") {
         return { ok: true, resolved: result };
       }
@@ -1359,10 +1247,6 @@ export async function ensureNativeCodexLoginHook({
   const hookInstalled = Boolean(hookText && hookText.includes(CODEX_LOGIN_HOOK_MARKER));
   const linkStat = fsImpl.lstatSync(codexBinLink, { throwIfNoEntry: false });
   const linkMatches = Boolean(linkStat?.isSymbolicLink() && fsImpl.readlinkSync(codexBinLink) === wrapperPath);
-  const linkManaged = Boolean(linkStat?.isSymbolicLink()
-    && path.resolve(codexBinDir, fsImpl.readlinkSync(codexBinLink)) === path.resolve(wrapperPath));
-  const hookStateExists = Boolean(fsImpl.lstatSync(hookStatePath, { throwIfNoEntry: false }));
-  const hasInstalledArtifacts = hookInstalled || linkManaged || hookStateExists || startupState.hasActiveSource;
   const probedBefore = probe();
   if (!probedBefore.ok) {
     return {
@@ -1379,127 +1263,34 @@ export async function ensureNativeCodexLoginHook({
 
   // If login Bash already resolves the wrapper without our hook, leave the user's
   // existing startup setup (for example m3-max dotfiles or studio .bash_profile) untouched.
-  if (resolvedToWrapper && !hasInstalledArtifacts) {
+  if (resolvedToWrapper && !hookInstalled && !startupState.hasActiveSource) {
     return { ok: true, changed: false, skipped: "already_resolved", resolved: resolvedBefore };
   }
   // If login Bash finds no unwrapped underlying Codex binary at all (for example m3-36gb
   // with no Homebrew codex) and our hook was never installed, leave startup files untouched.
-  if (!resolvedToWrapper && !resolvedToTarget && !hasInstalledArtifacts) {
+  if (!resolvedToWrapper && !resolvedToTarget && !hookInstalled && !startupState.hasActiveSource) {
     return { ok: true, changed: false, skipped: "not_affected", resolved: resolvedBefore || null };
   }
 
-  // With hook artifacts present, ask login Bash what bare `codex` resolves with the hook
-  // disabled. If that is not the unwrapped target, this Mac does not need the hook: remove
-  // it only when every artifact is provably the installer's unchanged output.
-  if (hasInstalledArtifacts) {
-    const probedWithoutHook = probe({ disableHook: true });
-    if (!probedWithoutHook.ok) {
-      return {
-        ok: false,
-        changed: false,
-        startupFile: startup.path,
-        resolved: null,
-        reason: probedWithoutHook.reason,
-      };
-    }
-    const resolvedWithoutHook = probedWithoutHook.resolved;
-    const withoutHookUsedShim = Boolean(resolvedWithoutHook && sameEntryPath(resolvedWithoutHook, codexBinLink, fsImpl));
-    const withoutHookToTarget = Boolean(resolvedWithoutHook && sameRealPath(resolvedWithoutHook, parsedWrapper.target, fsImpl));
-    const withoutHookToWrapper = Boolean(resolvedWithoutHook && !withoutHookUsedShim
-      && sameRealPath(resolvedWithoutHook, wrapperPath, fsImpl));
-    if (!withoutHookUsedShim && !withoutHookToTarget) {
-      const skipped = withoutHookToWrapper ? "already_resolved" : "not_affected";
-      const inspectArgs = {
-        homeDir, hookStatePath, hookScriptPath, codexBinDir, codexBinLink, wrapperPath, desiredHook, fsImpl,
-      };
-      const leaveInstalled = inspection => {
-        if (resolvedToWrapper && hookText === desiredHook && linkMatches && startupState.hasActiveSource) {
-          return {
-            ok: true,
-            changed: false,
-            startupFile: startup.path,
-            hookScript: hookScriptPath,
-            codexBinDir,
-            resolved: resolvedBefore,
-            reconciliationSkipped: inspection.reason,
-          };
-        }
-        return {
-          ok: false,
-          changed: false,
-          startupFile: startup.path,
-          resolved: resolvedBefore || null,
-          reason: `the Codex login hook is not needed (login Bash resolves ${resolvedWithoutHook || "nothing"} without it) but was left in place because ${inspection.reason}`,
-        };
-      };
-      const inspection = inspectUnchangedInstallerArtifacts(inspectArgs);
-      if (!inspection.eligible) return leaveInstalled(inspection);
-      if (!apply) {
-        return {
-          ok: false,
-          changed: false,
-          startupFile: inspection.startupPath,
-          resolved: resolvedWithoutHook || null,
-          reason: `an unnecessary installer-created Codex login hook is installed in ${inspection.startupPath} (login Bash resolves ${resolvedWithoutHook || "nothing"} without it)`,
-        };
-      }
-      return await withTargetLock(lockPath, async () => {
-        const lockedCheck = inspectUnchangedInstallerArtifacts(inspectArgs);
-        if (!lockedCheck.eligible) return leaveInstalled(lockedCheck);
-        let startupLockDir = path.resolve(path.dirname(lockedCheck.startupPath));
-        try { startupLockDir = fsImpl.realpathSync(startupLockDir); } catch {}
-        const startupLockTarget = path.join(startupLockDir, path.basename(lockedCheck.startupPath));
-        const fresh = await withTargetLock(startupLockPathFor(startupLockTarget), async () => {
-          const recheck = inspectUnchangedInstallerArtifacts(inspectArgs);
-          if (!recheck.eligible) return recheck;
-          if (recheck.startupPath !== lockedCheck.startupPath) {
-            return { eligible: false, reason: `${hookStatePath} changed startup target during reconciliation` };
-          }
-          if (fsImpl.lstatSync(recheck.startupPath, { throwIfNoEntry: false })) {
-            fsImpl.unlinkSync(recheck.startupPath);
-            flushParentDir(recheck.startupPath, fsImpl);
-          }
-          return recheck;
-        }, fsImpl);
-        if (!fresh.eligible) return leaveInstalled(fresh);
-        if (fsImpl.lstatSync(codexBinLink, { throwIfNoEntry: false })) {
-          fsImpl.unlinkSync(codexBinLink);
-          flushParentDir(codexBinLink, fsImpl);
-        }
-        try { fsImpl.rmdirSync(codexBinDir); } catch {}
-        if (fsImpl.lstatSync(hookScriptPath, { throwIfNoEntry: false })) {
-          fsImpl.unlinkSync(hookScriptPath);
-          flushParentDir(hookScriptPath, fsImpl);
-        }
-        fsImpl.unlinkSync(hookStatePath);
-        flushParentDir(hookStatePath, fsImpl);
-        return {
-          ok: true,
-          changed: true,
-          removed: true,
-          skipped,
-          startupFile: fresh.startupPath,
-          resolved: resolvedWithoutHook || null,
-        };
-      }, fsImpl);
-    }
-  }
-
   const hookUpToDate = hookText === desiredHook;
-  if (resolvedToWrapper && hookUpToDate && linkMatches && startupState.hasActiveSource) {
+  const hookIntact = hookUpToDate && linkMatches && startupState.hasActiveSource;
+  // Preserve an existing intact hook on ordinary apply/check even when this caller's PATH
+  // cannot see the affected Codex path (for example PATH=/usr/bin:/bin during a reinstall
+  // on a Mac whose interactive logins inherit an unwrapped Codex ahead of ~/.local/bin).
+  if (!resolvedToTarget && hookIntact) {
     return {
       ok: true,
       changed: false,
       startupFile: startup.path,
       hookScript: hookScriptPath,
       codexBinDir,
-      resolved: resolvedBefore,
+      resolved: resolvedBefore || null,
     };
   }
 
   if (!apply) {
     const reasons = [];
-    if (!resolvedToWrapper) {
+    if (resolvedToTarget) {
       reasons.push(`login Bash resolves ${resolvedBefore || "nothing"} instead of managed ${wrapperPath}`);
     }
     if (!linkMatches) reasons.push(`missing or outdated ${codexBinLink}`);
@@ -1570,7 +1361,9 @@ export async function ensureNativeCodexLoginHook({
       `Codex login hook installed in ${startup.path}, but login Bash probe failed: ${probedAfter.reason}.`,
     );
   }
-  if (!probedAfter.resolved || !sameRealPath(probedAfter.resolved, wrapperPath, fsImpl)) {
+  const afterResolvedToWrapper = Boolean(probedAfter.resolved && sameRealPath(probedAfter.resolved, wrapperPath, fsImpl));
+  const afterResolvedToTarget = Boolean(probedAfter.resolved && sameRealPath(probedAfter.resolved, parsedWrapper.target, fsImpl));
+  if (afterResolvedToTarget || ((resolvedToTarget || resolvedToWrapper) && !afterResolvedToWrapper)) {
     throw new Error(
       `Codex login hook installed in ${startup.path}, but login Bash still resolves ${probedAfter.resolved || "nothing"} instead of ${wrapperPath}.`,
     );
@@ -1581,7 +1374,7 @@ export async function ensureNativeCodexLoginHook({
     startupFile: startup.path,
     hookScript: hookScriptPath,
     codexBinDir,
-    resolved: probedAfter.resolved,
+    resolved: probedAfter.resolved || null,
   };
 }
 

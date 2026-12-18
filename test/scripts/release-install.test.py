@@ -598,6 +598,7 @@ esac
             f'{self.bin}:{inherited}',
             f'{self.bin}:{wrappers}:{node_dir}:/usr/bin:/bin',
             f'{node_dir}:{wrappers}:{self.bin}:/usr/bin:/bin',
+            f'{self.bin}:/usr/bin:/bin',
         ]):
             with self.subTest(caller_path=caller_path):
                 (self.home / 'commit').write_text(str(index) * 40)
@@ -665,39 +666,54 @@ os.execv({str(self.bin / 'node')!r}, [{str(self.bin / 'node')!r}] + sys.argv[1:]
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assert_wrapper_without_login_hook(layout)
 
-    def test_m3_36gb_install_removes_the_unchanged_fee485c_login_hook(self):
-        for label, tail in [('full', '{wrappers}:{node_dir}:/usr/bin:/bin'), ('stripped', '/usr/bin:/bin')]:
-            with self.subTest(label):
-                self.setUp()
-                layout = self.real_settings_layout()
-                # fee485c ran the settings step with node_dir first on PATH.
-                seeded = layout.settings('--apply', f'{layout.node_dir}:/usr/bin:/bin')
-                self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
-                for path in [self.home / '.profile', *layout.hook_files[3:]]:
-                    self.assertTrue(path.exists(), path)
-                self.env['PATH'] = f'{self.bin}:' + tail.format(wrappers=layout.wrappers, node_dir=layout.node_dir)
-                check = layout.settings('--check', self.env['PATH'])
-                self.assertNotEqual(check.returncode, 0)
-                self.assertIn('unnecessary installer-created Codex login hook',
-                              json.loads(check.stdout)['codexLoginHook']['reason'])
-                result = self.run_install()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_wrapper_without_login_hook(layout)
-
     def test_inherited_path_with_node_dir_first_keeps_the_login_hook(self):
         layout = self.real_settings_layout()
-        self.env['PATH'] = f'{self.bin}:{layout.node_dir}:{layout.wrappers}:/usr/bin:/bin'
+        original_path = f'{self.bin}:{layout.node_dir}:{layout.wrappers}:/usr/bin:/bin'
+        self.env['PATH'] = original_path
+        link = self.home / '.config/aimgr/codex-bin/codex'
         for _ in range(2):
             result = self.run_install()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('codex-login.sh', (self.home / '.profile').read_text())
-            link = self.home / '.config/aimgr/codex-bin/codex'
             self.assertEqual(os.readlink(link), str(layout.wrappers / 'codex'))
             result = self.run_check()
             self.assertEqual(result.returncode, 0, result.stderr)
+        # Second install from a stripped caller PATH (/usr/bin:/bin) must keep every hook
+        # artifact intact so the original login still resolves through AI Manager.
+        hook_paths = [
+            self.home / '.profile',
+            self.home / '.config/aimgr/codex-login.sh',
+            link,
+            self.home / '.config/aimgr/codex-login-state.json',
+        ]
+        before = {
+            p: (p.lstat().st_ino, os.readlink(p) if p.is_symlink() else p.read_text())
+            for p in hook_paths
+        }
+        self.env['PATH'] = f'{self.bin}:/usr/bin:/bin'
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stripped_apply = layout.settings('--apply', '/usr/bin:/bin')
+        self.assertEqual(stripped_apply.returncode, 0, stripped_apply.stdout + stripped_apply.stderr)
+        stripped_apply_hook = json.loads(stripped_apply.stdout)['codexLoginHook']
+        self.assertTrue(stripped_apply_hook['ok'])
+        self.assertFalse(stripped_apply_hook['changed'])
+        self.assertNotIn('removed', stripped_apply_hook)
+        stripped_check = layout.settings('--check', '/usr/bin:/bin')
+        self.assertEqual(stripped_check.returncode, 0, stripped_check.stdout + stripped_check.stderr)
+        self.assertTrue(json.loads(stripped_check.stdout)['codexLoginHook']['ok'])
+        after = {
+            p: (p.lstat().st_ino, os.readlink(p) if p.is_symlink() else p.read_text())
+            for p in hook_paths
+        }
+        self.assertEqual(after, before)
         login = subprocess.run(['/bin/bash', '-lc', 'command -v codex'], capture_output=True, text=True,
-                               env=dict(HOME=str(self.home), PATH=self.env['PATH']))
+                               env=dict(HOME=str(self.home), PATH=original_path))
+        self.assertEqual(login.returncode, 0, login.stderr)
         self.assertEqual(login.stdout.strip(), str(link))
+        self.assertEqual(os.path.realpath(login.stdout.strip()), os.path.realpath(layout.wrappers / 'codex'))
 
 
 if __name__ == '__main__':
