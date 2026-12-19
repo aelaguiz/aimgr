@@ -1273,20 +1273,24 @@ export async function ensureNativeCodexLoginHook({
   }
 
   const hookUpToDate = hookText === desiredHook;
-  if (resolvedToWrapper && hookUpToDate && linkMatches && startupState.hasActiveSource) {
+  const hookIntact = hookUpToDate && linkMatches && startupState.hasActiveSource;
+  // Preserve an existing intact hook on ordinary apply/check even when this caller's PATH
+  // cannot see the affected Codex path (for example PATH=/usr/bin:/bin during a reinstall
+  // on a Mac whose interactive logins inherit an unwrapped Codex ahead of ~/.local/bin).
+  if (!resolvedToTarget && hookIntact) {
     return {
       ok: true,
       changed: false,
       startupFile: startup.path,
       hookScript: hookScriptPath,
       codexBinDir,
-      resolved: resolvedBefore,
+      resolved: resolvedBefore || null,
     };
   }
 
   if (!apply) {
     const reasons = [];
-    if (!resolvedToWrapper) {
+    if (resolvedToTarget) {
       reasons.push(`login Bash resolves ${resolvedBefore || "nothing"} instead of managed ${wrapperPath}`);
     }
     if (!linkMatches) reasons.push(`missing or outdated ${codexBinLink}`);
@@ -1357,7 +1361,9 @@ export async function ensureNativeCodexLoginHook({
       `Codex login hook installed in ${startup.path}, but login Bash probe failed: ${probedAfter.reason}.`,
     );
   }
-  if (!probedAfter.resolved || !sameRealPath(probedAfter.resolved, wrapperPath, fsImpl)) {
+  const afterResolvedToWrapper = Boolean(probedAfter.resolved && sameRealPath(probedAfter.resolved, wrapperPath, fsImpl));
+  const afterResolvedToTarget = Boolean(probedAfter.resolved && sameRealPath(probedAfter.resolved, parsedWrapper.target, fsImpl));
+  if (afterResolvedToTarget || ((resolvedToTarget || resolvedToWrapper) && !afterResolvedToWrapper)) {
     throw new Error(
       `Codex login hook installed in ${startup.path}, but login Bash still resolves ${probedAfter.resolved || "nothing"} instead of ${wrapperPath}.`,
     );
@@ -1368,7 +1374,7 @@ export async function ensureNativeCodexLoginHook({
     startupFile: startup.path,
     hookScript: hookScriptPath,
     codexBinDir,
-    resolved: probedAfter.resolved,
+    resolved: probedAfter.resolved || null,
   };
 }
 

@@ -367,6 +367,8 @@ if sys.argv[1].endswith('ensure-default-settings.mjs'):
     if '--bin-dir' not in args or args[args.index('--bin-dir') + 1] != expected_bin:
         sys.stderr.write('missing expected --bin-dir argument\\n')
         sys.exit(2)
+    mode = '--apply' if '--apply' in args else '--check'
+    (home / ('settings-path' + mode)).write_text(os.environ.get('PATH', '<unset>'))
     if '--apply' in args:
         with (home / 'events').open('a') as f:
             f.write('settings\\n')
@@ -560,6 +562,158 @@ printf fresh > node_modules/sample
         result = self.run_check()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('native default permission settings are not configured', result.stderr)
+
+    def node_dir_with_codex(self, node_script):
+        """A node install whose bin directory also holds an unwrapped codex, as on m3-36gb."""
+        node_dir = self.home / 'node-v25.9.0-darwin-arm64' / 'bin'
+        node_dir.mkdir(parents=True)
+        executable(node_dir / 'node', node_script)
+        executable(node_dir / 'codex', '#!/bin/sh\nprintf "UNWRAPPED:%s\\n" "$*"\n')
+        self.env['AIMGR_NODE_BIN'] = str(node_dir / 'node')
+        return node_dir
+
+    def test_settings_step_gets_the_callers_path_while_npm_still_finds_node_dir(self):
+        node_dir = self.node_dir_with_codex((self.bin / 'node').read_text())
+        executable(node_dir / 'npm', """#!/bin/sh
+test "$1" = ci || exit 1
+printf '%s' "$PATH" > "$HOME/npm-path"
+mkdir -p node_modules
+echo '{}' > node_modules/.package-lock.json
+""")
+        source = self.home / 'source'
+        shutil.copytree(self.release, source, ignore=shutil.ignore_patterns('.aimgr-release'))
+        shutil.copy(REPO / 'scripts/clone-dependencies.py', source / 'scripts')
+        for name in ('package.json', 'package-lock.json'):
+            (source / name).write_text('{}')
+        executable(self.bin / 'git', """#!/bin/sh
+case "$3" in
+  rev-parse) cat "$HOME/commit";;
+  archive) tar -cf "${5#--output=}" -C "$HOME/source" .;;
+esac
+""")
+        wrappers = self.env['XDG_BIN_HOME']
+        inherited = os.environ['PATH']
+        real_node_dir = str(node_dir.resolve())
+        for index, caller_path in enumerate([
+            f'{self.bin}:{inherited}',
+            f'{self.bin}:{wrappers}:{node_dir}:/usr/bin:/bin',
+            f'{node_dir}:{wrappers}:{self.bin}:/usr/bin:/bin',
+            f'{self.bin}:/usr/bin:/bin',
+        ]):
+            with self.subTest(caller_path=caller_path):
+                (self.home / 'commit').write_text(str(index) * 40)
+                self.env['PATH'] = caller_path
+                result = self.run_install()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.home / 'npm-path').read_text().split(':')[0], real_node_dir)
+                self.assertEqual((self.home / 'settings-path--apply').read_text(), caller_path)
+                result = self.run_check()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.home / 'settings-path--check').read_text(), caller_path)
+
+    def real_settings_layout(self):
+        """Run the real ensure-default-settings.mjs from the release with a real node."""
+        real_node = shutil.which('node')
+        if sys.platform != 'darwin' or not real_node:
+            self.skipTest('needs macOS and node')
+        clean = subprocess.run(['/bin/bash', '-lc', 'command -v codex || true'], capture_output=True, text=True,
+                               env=dict(HOME=str(self.home), USER=os.environ.get('USER', '')))
+        if clean.returncode != 0 or clean.stdout.strip():
+            self.skipTest('clean login Bash finds a codex on this Mac')
+        real_node = os.path.realpath(real_node)
+        script = self.release / 'scripts' / 'ensure-default-settings.mjs'
+        script.symlink_to(REPO / 'scripts' / 'ensure-default-settings.mjs')
+        node_dir = self.node_dir_with_codex(f"""#!{sys.executable}
+import os, sys
+if sys.argv[1].endswith('ensure-default-settings.mjs'):
+    os.execv({real_node!r}, [{real_node!r}] + sys.argv[1:])
+os.execv({str(self.bin / 'node')!r}, [{str(self.bin / 'node')!r}] + sys.argv[1:])
+""")
+        wrappers = Path(self.env['XDG_BIN_HOME'])
+        wrappers.mkdir(parents=True)
+        (wrappers / 'codex').symlink_to(node_dir / 'codex')
+        config = self.home / '.config' / 'aimgr'
+        hook_files = [self.home / '.profile', self.home / '.bash_profile', self.home / '.bash_login',
+                      config / 'codex-login.sh', config / 'codex-bin', config / 'codex-login-state.json']
+
+        def settings(mode, path):
+            env = dict(HOME=str(self.home), USER=os.environ.get('USER', ''), PATH=path,
+                       AIMGR_NODE_BIN=self.env['AIMGR_NODE_BIN'])
+            return subprocess.run([real_node, str(script), mode, '--bin-dir', str(wrappers), '--json'],
+                                  env=env, capture_output=True, text=True)
+        return SimpleNamespace(node_dir=node_dir, wrappers=wrappers, hook_files=hook_files, settings=settings)
+
+    def assert_wrapper_without_login_hook(self, layout):
+        wrapper = (layout.wrappers / 'codex').read_text()
+        self.assertIn('default-codex-approval-policy-v1', wrapper)
+        self.assertIn(str(layout.node_dir / 'codex'), wrapper)
+        for path in layout.hook_files:
+            self.assertFalse(path.exists() or path.is_symlink(), path)
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stripped = layout.settings('--check', '/usr/bin:/bin')
+        self.assertEqual(stripped.returncode, 0, stripped.stdout + stripped.stderr)
+        self.assertEqual(json.loads(stripped.stdout)['codexLoginHook']['skipped'], 'not_affected')
+
+    def test_m3_36gb_install_with_real_settings_adds_no_login_hook(self):
+        for label, tail in [('full', '{wrappers}:{node_dir}:/usr/bin:/bin'), ('stripped', '/usr/bin:/bin')]:
+            with self.subTest(label):
+                self.setUp()
+                layout = self.real_settings_layout()
+                # The fixture's git and sudo fakes stay first; they hold no codex.
+                self.env['PATH'] = f'{self.bin}:' + tail.format(wrappers=layout.wrappers, node_dir=layout.node_dir)
+                result = self.run_install()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_wrapper_without_login_hook(layout)
+
+    def test_inherited_path_with_node_dir_first_keeps_the_login_hook(self):
+        layout = self.real_settings_layout()
+        original_path = f'{self.bin}:{layout.node_dir}:{layout.wrappers}:/usr/bin:/bin'
+        self.env['PATH'] = original_path
+        link = self.home / '.config/aimgr/codex-bin/codex'
+        for _ in range(2):
+            result = self.run_install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('codex-login.sh', (self.home / '.profile').read_text())
+            self.assertEqual(os.readlink(link), str(layout.wrappers / 'codex'))
+            result = self.run_check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        # Second install from a stripped caller PATH (/usr/bin:/bin) must keep every hook
+        # artifact intact so the original login still resolves through AI Manager.
+        hook_paths = [
+            self.home / '.profile',
+            self.home / '.config/aimgr/codex-login.sh',
+            link,
+            self.home / '.config/aimgr/codex-login-state.json',
+        ]
+        before = {
+            p: (p.lstat().st_ino, os.readlink(p) if p.is_symlink() else p.read_text())
+            for p in hook_paths
+        }
+        self.env['PATH'] = f'{self.bin}:/usr/bin:/bin'
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stripped_apply = layout.settings('--apply', '/usr/bin:/bin')
+        self.assertEqual(stripped_apply.returncode, 0, stripped_apply.stdout + stripped_apply.stderr)
+        stripped_apply_hook = json.loads(stripped_apply.stdout)['codexLoginHook']
+        self.assertTrue(stripped_apply_hook['ok'])
+        self.assertFalse(stripped_apply_hook['changed'])
+        self.assertNotIn('removed', stripped_apply_hook)
+        stripped_check = layout.settings('--check', '/usr/bin:/bin')
+        self.assertEqual(stripped_check.returncode, 0, stripped_check.stdout + stripped_check.stderr)
+        self.assertTrue(json.loads(stripped_check.stdout)['codexLoginHook']['ok'])
+        after = {
+            p: (p.lstat().st_ino, os.readlink(p) if p.is_symlink() else p.read_text())
+            for p in hook_paths
+        }
+        self.assertEqual(after, before)
+        login = subprocess.run(['/bin/bash', '-lc', 'command -v codex'], capture_output=True, text=True,
+                               env=dict(HOME=str(self.home), PATH=original_path))
+        self.assertEqual(login.returncode, 0, login.stderr)
+        self.assertEqual(login.stdout.strip(), str(link))
+        self.assertEqual(os.path.realpath(login.stdout.strip()), os.path.realpath(layout.wrappers / 'codex'))
 
 
 if __name__ == '__main__':

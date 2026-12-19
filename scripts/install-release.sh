@@ -44,7 +44,10 @@ fi
 done
 [[ -n $node_bin && -x $node_bin ]] || fail "no node found for AI Manager; set AIMGR_NODE_BIN"
 node_dir="$(dirname -- "$(readlink -f -- "$node_bin" 2>/dev/null || printf '%s' "$node_bin")")"
-export PATH="$node_dir:$PATH"
+# Steps 1-5 find npm beside this node. Step 6 gets the caller's own PATH, as check-install.sh does.
+caller_path_set="${PATH+1}"
+caller_path="${PATH-}"
+export PATH="$node_dir${caller_path:+:$caller_path}"
 
 # 1. The release.
 if [[ ! -f $release/.aimgr-release ]]; then
@@ -115,6 +118,10 @@ fi
 /usr/bin/python3 -I "$release/scripts/follow-release.py" "$bin_dir" "$runtime_root"
 
 # 6. Default non-prompting permissions for native claude and codex.
-AIMGR_NODE_BIN="$node_bin" "$node_bin" "$release/scripts/ensure-default-settings.mjs" --apply --bin-dir "$bin_dir"
+if [[ -n $caller_path_set ]]; then
+  PATH="$caller_path" AIMGR_NODE_BIN="$node_bin" "$node_bin" "$release/scripts/ensure-default-settings.mjs" --apply --bin-dir "$bin_dir"
+else
+  /usr/bin/env -u PATH AIMGR_NODE_BIN="$node_bin" "$node_bin" "$release/scripts/ensure-default-settings.mjs" --apply --bin-dir "$bin_dir"
+fi
 
 say "AI Manager ${commit:0:12} installed from $repo"

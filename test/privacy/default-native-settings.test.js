@@ -566,7 +566,10 @@ test("macOS Codex login hook routes login Bash/sh to managed wrapper while prese
     });
   };
   const simProbe = ({ homeDir }) => {
-    const r = runSimLoginBash(homeDir, 'printf "\\n__AIMGR_CODEX__=%s\\n" "$(command -v codex 2>/dev/null || true)"');
+    const r = runSimLoginBash(
+      homeDir,
+      'printf "\\n__AIMGR_CODEX__=%s\\n" "$(command -v codex 2>/dev/null || true)"',
+    );
     if (r.status !== 0) {
       return { ok: false, reason: `sim login probe failed (exit ${r.status})` };
     }
@@ -676,6 +679,20 @@ test("macOS Codex login hook routes login Bash/sh to managed wrapper while prese
   assert.equal((await ensureNativeCodexLoginHook({
     homeDir: m5Home, binDir: m5Bin, apply: false, platform: "darwin", probeLoginCodex: simProbe,
   })).ok, true);
+  // An empty or stripped caller PATH keeps the existing hook intact.
+  for (const pathEnv of ["", "/usr/bin:/bin"]) {
+    const repeatStripped = await ensureNativeCodexLoginHook({
+      homeDir: m5Home, binDir: m5Bin, apply: true, pathEnv, platform: "darwin", probeLoginCodex: simProbe,
+    });
+    assert.equal(repeatStripped.ok, true, `pathEnv=${pathEnv}`);
+    assert.equal(repeatStripped.changed, false, `pathEnv=${pathEnv}`);
+    assert.equal(repeatStripped.removed, undefined, `pathEnv=${pathEnv}`);
+    assert.equal((await ensureNativeCodexLoginHook({
+      homeDir: m5Home, binDir: m5Bin, apply: false, pathEnv, platform: "darwin", probeLoginCodex: simProbe,
+    })).ok, true, `pathEnv=${pathEnv}`);
+  }
+  assert.equal(fs.statSync(path.join(m5Home, ".profile")).ino, profileIno);
+  assert.equal(fs.statSync(hookScript).ino, hookIno);
   const reWrap = await ensureNativeCodexCommandWrapper({
     homeDir: m5Home, binDir: m5Bin, apply: true, pathEnv: `${codexBinDir}:${fakeVendorBin}`, fallbackPaths: [], etcDirectory: etcDir,
   });
@@ -738,6 +755,39 @@ test("macOS Codex login hook routes login Bash/sh to managed wrapper while prese
   assert.equal(optOutApply.ok, true);
   assert.equal(optOutApply.skipped, "user_opt_out");
   assert.equal(fs.readFileSync(path.join(m5Home, ".profile"), "utf8"), commented);
+  for (const pathEnv of ["", "/usr/bin:/bin"]) {
+    const optOutStripped = await ensureNativeCodexLoginHook({
+      homeDir: m5Home, binDir: m5Bin, apply: true, pathEnv, platform: "darwin", probeLoginCodex: simProbe,
+    });
+    assert.equal(optOutStripped.skipped, "user_opt_out");
+  }
+  assert.equal(fs.readFileSync(path.join(m5Home, ".profile"), "utf8"), commented);
+  assert.equal(fs.statSync(hookScript).ino, hookIno);
+
+  //    An AIMGR_NO_CODEX_LOGIN_HOOK=1 line in the startup file is also a persistent opt-out.
+  const envOptHome = path.join(root, "env-opt-out-home");
+  const envOptBin = path.join(envOptHome, ".local", "bin");
+  fs.mkdirSync(envOptBin, { recursive: true });
+  await ensureNativeCodexCommandWrapper({
+    homeDir: envOptHome, binDir: envOptBin, apply: true, pathEnv: fakeVendorBin, fallbackPaths: [], etcDirectory: etcDir,
+  });
+  await ensureNativeCodexLoginHook({
+    homeDir: envOptHome, binDir: envOptBin, apply: true, platform: "darwin", probeLoginCodex: simProbe,
+  });
+  const envOptProfile = path.join(envOptHome, ".profile");
+  fs.writeFileSync(envOptProfile, `export AIMGR_NO_CODEX_LOGIN_HOOK=1\n${fs.readFileSync(envOptProfile, "utf8")}`);
+  const envOptBytes = fs.readFileSync(envOptProfile, "utf8");
+  for (const pathEnv of ["", "/usr/bin:/bin"]) {
+    for (const apply of [false, true]) {
+      const res = await ensureNativeCodexLoginHook({
+        homeDir: envOptHome, binDir: envOptBin, apply, pathEnv, platform: "darwin", probeLoginCodex: simProbe,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.skipped, "user_opt_out");
+    }
+  }
+  assert.equal(fs.readFileSync(envOptProfile, "utf8"), envOptBytes);
+  assert.equal(fs.existsSync(path.join(envOptHome, ".config", "aimgr", "codex-login.sh")), true);
 
   // 5. Managed policy teardown round trips:
   //    (a) Unchanged AI-Manager-created ~/.profile with creation proof -> unlinked cleanly.
@@ -1062,4 +1112,297 @@ test("macOS Codex login hook distinguishes failed login probes from a successful
   assert.equal(aggRes.ok, false);
   assert.equal(aggRes.codexLoginHook.ok, false);
   assert.equal(aggRes.codexLoginHook.skipped, undefined);
+});
+
+// Emulates macOS login Bash for probeBashLoginCodex: /etc/profile's path_helper puts the
+// system paths first and keeps inherited entries behind them, then Bash sources the first of
+// .bash_profile, .bash_login, .profile. No codex exists on the system paths, so a clean login
+// (no inherited PATH) finds nothing, as on m3-36gb.
+function simLoginBashExec(file, args, opts = {}) {
+  assert.equal(file, "/bin/bash");
+  assert.equal(args[0], "-lc");
+  const env = { ...(opts.env ?? {}) };
+  const systemEntries = ["/usr/bin", "/bin"];
+  const inherited = String(env.PATH ?? "").split(":").filter(entry => entry && !systemEntries.includes(entry));
+  delete env.PATH;
+  const script = [
+    `PATH=${JSON.stringify([...systemEntries, ...inherited].join(":"))}`,
+    "export PATH",
+    'if [ -r "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile";',
+    'elif [ -r "$HOME/.bash_login" ]; then . "$HOME/.bash_login";',
+    'elif [ -r "$HOME/.profile" ]; then . "$HOME/.profile"; fi',
+    args[1],
+  ].join("\n");
+  const r = spawnSync("/bin/bash", ["-c", script], { encoding: "utf8", env });
+  if (r.status !== 0) {
+    const err = new Error(`sim login bash exit ${r.status}`);
+    err.status = r.status;
+    err.stderr = r.stderr;
+    throw err;
+  }
+  return r.stdout;
+}
+
+function simLoginCommandV(homeDir, pathEnv, extraEnv = {}) {
+  const out = simLoginBashExec("/bin/bash", ["-lc", "command -v codex || true"], {
+    env: { HOME: homeDir, ...extraEnv, ...(pathEnv ? { PATH: pathEnv } : {}) },
+  });
+  return out.trim();
+}
+
+function loginHookPaths(homeDir) {
+  const configDir = path.join(homeDir, ".config", "aimgr");
+  return {
+    profile: path.join(homeDir, ".profile"),
+    hookScript: path.join(configDir, "codex-login.sh"),
+    codexBinDir: path.join(configDir, "codex-bin"),
+    codexBinLink: path.join(configDir, "codex-bin", "codex"),
+    state: path.join(configDir, "codex-login-state.json"),
+  };
+}
+
+// Exact bytes (or link text) and inode of every login hook artifact, for all-or-nothing checks.
+function snapshotLoginHook(homeDir) {
+  const out = {};
+  for (const [key, filePath] of Object.entries(loginHookPaths(homeDir))) {
+    const st = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!st) { out[key] = null; continue; }
+    let content = null;
+    if (st.isSymbolicLink()) content = `link:${fs.readlinkSync(filePath)}`;
+    else if (st.isFile()) content = fs.readFileSync(filePath, "utf8");
+    else if (st.isDirectory()) content = `dir:${fs.readdirSync(filePath).sort().join(",")}`;
+    out[key] = { ino: st.ino, content };
+  }
+  return out;
+}
+
+async function makeM3Layout(root, name, { underlyingDir } = {}) {
+  // node_dir holds node and an unwrapped codex; ~/.local/bin/codex is AI Manager's wrapper of it.
+  const nodeDir = path.join(root, "node-v25.9.0-darwin-arm64", "bin");
+  fs.mkdirSync(nodeDir, { recursive: true });
+  const nodeCodex = path.join(nodeDir, "codex");
+  if (!fs.existsSync(nodeCodex)) {
+    fs.writeFileSync(nodeCodex, "#!/bin/sh\nprintf 'UNWRAPPED:%s\\n' \"$*\"\n", { mode: 0o755 });
+  }
+  const homeDir = path.join(root, name);
+  const binDir = path.join(homeDir, ".local", "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const wrapped = await ensureNativeCodexCommandWrapper({
+    homeDir, binDir, apply: true, pathEnv: underlyingDir ?? nodeDir, fallbackPaths: [], etcDirectory: path.join(root, "etc"),
+  });
+  assert.equal(wrapped.ok, true);
+  assert.equal(wrapped.target, path.join(underlyingDir ?? nodeDir, "codex"));
+  return { homeDir, binDir, nodeDir, wrapperPath: path.join(binDir, "codex") };
+}
+
+test("m3-36gb layout: an installer PATH with node_dir first no longer decides the login hook", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-codex-login-m3-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const { homeDir, binDir, nodeDir, wrapperPath } = await makeM3Layout(root, "m3-home");
+  const wrapperBytes = fs.readFileSync(wrapperPath, "utf8");
+  const hook = loginHookPaths(homeDir);
+  const run = (apply, pathEnv) => ensureNativeCodexLoginHook({
+    homeDir, binDir, apply, pathEnv, platform: "darwin", execFileSyncImpl: simLoginBashExec,
+  });
+  const assertNoHookFiles = label => {
+    for (const filePath of Object.values(hook)) {
+      assert.equal(fs.existsSync(filePath), false, `${label}: ${filePath}`);
+    }
+    assert.equal(fs.existsSync(path.join(homeDir, ".bash_profile")), false, label);
+    assert.equal(fs.existsSync(path.join(homeDir, ".bash_login")), false, label);
+  };
+
+  // Normal shell PATH: ~/.local/bin ahead of node_dir resolves the wrapper already.
+  const fullPath = `${binDir}:${nodeDir}:/usr/bin:/bin`;
+  for (const apply of [true, true, false]) {
+    const res = await run(apply, fullPath);
+    assert.equal(res.ok, true);
+    assert.equal(res.changed, false);
+    assert.equal(res.skipped, "already_resolved");
+    assert.equal(res.resolved, wrapperPath);
+  }
+  assertNoHookFiles("full PATH");
+
+  // Stripped PATH: login Bash finds no codex at all.
+  for (const apply of [false, true, false]) {
+    const res = await run(apply, "/usr/bin:/bin");
+    assert.equal(res.ok, true);
+    assert.equal(res.changed, false);
+    assert.equal(res.skipped, "not_affected");
+    assert.equal(res.resolved, null);
+  }
+  assertNoHookFiles("stripped PATH");
+  assert.equal(fs.readFileSync(wrapperPath, "utf8"), wrapperBytes);
+});
+
+test("legitimate inherited PATH with an unwrapped codex first installs and survives a stripped-PATH reinstall", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-codex-login-inherited-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const customDir = path.join(root, "custom-bin");
+  fs.mkdirSync(customDir, { recursive: true });
+  fs.writeFileSync(path.join(customDir, "codex"), "#!/bin/sh\nprintf 'CUSTOM:%s\\n' \"$*\"\n", { mode: 0o755 });
+  const { homeDir, binDir, wrapperPath } = await makeM3Layout(root, "inherited-home", { underlyingDir: customDir });
+  const hook = loginHookPaths(homeDir);
+  const callerPath = `${customDir}:${binDir}:/usr/bin:/bin`;
+  const run = (apply, pathEnv) => ensureNativeCodexLoginHook({
+    homeDir, binDir, apply, pathEnv, platform: "darwin", execFileSyncImpl: simLoginBashExec,
+  });
+
+  // 1. First install under the affected login PATH installs the hook so bare `codex` resolves through AI Manager.
+  const before = await run(false, callerPath);
+  assert.equal(before.ok, false);
+  const applied = await run(true, callerPath);
+  assert.equal(applied.ok, true);
+  assert.equal(applied.changed, true);
+  assert.equal(simLoginCommandV(homeDir, callerPath), hook.codexBinLink);
+  assert.equal(fs.realpathSync(simLoginCommandV(homeDir, callerPath)), fs.realpathSync(wrapperPath));
+  assert.equal(simLoginCommandV(homeDir, callerPath, { AIMGR_NO_CODEX_LOGIN_HOOK: "1" }), path.join(customDir, "codex"));
+
+  // 2. Two-install regression: a second apply/check from callers that cannot see custom-bin
+  //    (including PATH=/usr/bin:/bin and empty PATH) must preserve every hook artifact untouched
+  //    so the original login still resolves through AI Manager.
+  const snap = snapshotLoginHook(homeDir);
+  const hookedShellPath = `${hook.codexBinDir}:${callerPath}`;
+  for (const [pathEnv, expectResolved] of [
+    [callerPath, hook.codexBinLink],
+    [hookedShellPath, hook.codexBinLink],
+    ["/usr/bin:/bin", null],
+    ["", null],
+  ]) {
+    for (const apply of [true, false]) {
+      const res = await run(apply, pathEnv);
+      assert.equal(res.ok, true, `${pathEnv} apply=${apply}: ${res.reason}`);
+      assert.equal(res.changed, false, `${pathEnv} apply=${apply}`);
+      assert.equal(res.removed, undefined, `${pathEnv} apply=${apply}`);
+      assert.equal(res.skipped, undefined, `${pathEnv} apply=${apply}`);
+      assert.equal(res.resolved, expectResolved, `${pathEnv} apply=${apply}`);
+      assert.deepEqual(snapshotLoginHook(homeDir), snap, `${pathEnv} apply=${apply}`);
+      const originalLogin = simLoginCommandV(homeDir, callerPath);
+      assert.equal(originalLogin, hook.codexBinLink, `${pathEnv} apply=${apply}`);
+      assert.equal(fs.realpathSync(originalLogin), fs.realpathSync(wrapperPath), `${pathEnv} apply=${apply}`);
+      assert.equal(
+        simLoginCommandV(homeDir, callerPath, { AIMGR_NO_CODEX_LOGIN_HOOK: "1" }),
+        path.join(customDir, "codex"),
+        `${pathEnv} apply=${apply}`,
+      );
+    }
+  }
+
+  // 3. Updating an outdated hook script or missing shim symlink during a stripped-PATH apply
+  //    repairs the artifact cleanly without failing or dropping the hook.
+  const profileSnap = snapshotLoginHook(homeDir).profile;
+  fs.appendFileSync(hook.hookScript, "# older release comment\n");
+  const outdatedCheck = await run(false, "/usr/bin:/bin");
+  assert.equal(outdatedCheck.ok, false);
+  assert.match(outdatedCheck.reason, /missing or outdated.*codex-login\.sh/);
+  const repairedHook = await run(true, "/usr/bin:/bin");
+  assert.equal(repairedHook.ok, true);
+  assert.equal(repairedHook.changed, true);
+  assert.equal(repairedHook.removed, undefined);
+  assert.equal(repairedHook.resolved, null);
+  assert.deepEqual(snapshotLoginHook(homeDir).profile, profileSnap);
+  assert.equal(simLoginCommandV(homeDir, callerPath), hook.codexBinLink);
+
+  fs.unlinkSync(hook.codexBinLink);
+  const missingLinkCheck = await run(false, "/usr/bin:/bin");
+  assert.equal(missingLinkCheck.ok, false);
+  assert.match(missingLinkCheck.reason, /missing or outdated.*codex-bin\/codex/);
+  const repairedLink = await run(true, "/usr/bin:/bin");
+  assert.equal(repairedLink.ok, true);
+  assert.equal(repairedLink.changed, true);
+  assert.equal(repairedLink.removed, undefined);
+  assert.equal(repairedLink.resolved, null);
+  assert.equal(simLoginCommandV(homeDir, callerPath), hook.codexBinLink);
+});
+
+test("ordinary apply preserves an existing installer-created login hook without removing it", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-codex-login-preserve-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let homeCount = 0;
+
+  // Seed the exact four unchanged artifacts fee485c installed on m3-36gb.
+  const seedExistingHook = async () => {
+    const layout = await makeM3Layout(root, `home-${homeCount += 1}`);
+    const seeded = await ensureNativeCodexLoginHook({
+      homeDir: layout.homeDir, binDir: layout.binDir, apply: true, pathEnv: `${layout.nodeDir}:/usr/bin:/bin`,
+      platform: "darwin", execFileSyncImpl: simLoginBashExec,
+    });
+    assert.equal(seeded.ok, true);
+    assert.equal(seeded.changed, true);
+    const hook = loginHookPaths(layout.homeDir);
+    for (const filePath of [hook.profile, hook.hookScript, hook.codexBinLink, hook.state]) {
+      assert.equal(fs.existsSync(filePath), true, filePath);
+    }
+    const run = (apply, pathEnv, execFileSyncImpl = simLoginBashExec) => ensureNativeCodexLoginHook({
+      homeDir: layout.homeDir, binDir: layout.binDir, apply, pathEnv, platform: "darwin", execFileSyncImpl,
+    });
+    return {
+      ...layout,
+      hook,
+      fullPath: `${layout.binDir}:${layout.nodeDir}:/usr/bin:/bin`,
+      run,
+    };
+  };
+
+  // 1. Even with exact creation proof and unchanged hashes, ordinary apply/check preserves
+  //    all four artifacts under both full and stripped PATH (cleanup stays separate).
+  const unchanged = await seedExistingHook();
+  assert.equal(JSON.parse(fs.readFileSync(unchanged.hook.state, "utf8")).createdStartupFile, true);
+  const snap = snapshotLoginHook(unchanged.homeDir);
+  for (const [pathEnv, expectResolved] of [[unchanged.fullPath, unchanged.wrapperPath], ["/usr/bin:/bin", null]]) {
+    for (const apply of [false, true]) {
+      const res = await unchanged.run(apply, pathEnv);
+      assert.equal(res.ok, true, `${pathEnv} apply=${apply}: ${res.reason}`);
+      assert.equal(res.changed, false, `${pathEnv} apply=${apply}`);
+      assert.equal(res.removed, undefined, `${pathEnv} apply=${apply}`);
+      assert.equal(res.resolved, expectResolved, `${pathEnv} apply=${apply}`);
+      assert.deepEqual(snapshotLoginHook(unchanged.homeDir), snap, `${pathEnv} apply=${apply}`);
+    }
+  }
+
+  // 2. Commented-out opt-out stays untouched under both full and stripped PATH.
+  const optedOut = await seedExistingHook();
+  fs.writeFileSync(
+    optedOut.hook.profile,
+    fs.readFileSync(optedOut.hook.profile, "utf8").split("\n").map(l => (l.includes("codex-login.sh") ? `# ${l}` : l)).join("\n"),
+  );
+  const optOutSnap = snapshotLoginHook(optedOut.homeDir);
+  for (const pathEnv of [optedOut.fullPath, "/usr/bin:/bin"]) {
+    for (const apply of [false, true]) {
+      const res = await optedOut.run(apply, pathEnv);
+      assert.equal(res.ok, true, `${pathEnv} apply=${apply}`);
+      assert.equal(res.changed, false, `${pathEnv} apply=${apply}`);
+      assert.equal(res.removed, undefined, `${pathEnv} apply=${apply}`);
+      assert.equal(res.skipped, "user_opt_out", `${pathEnv} apply=${apply}`);
+      assert.deepEqual(snapshotLoginHook(optedOut.homeDir), optOutSnap, `${pathEnv} apply=${apply}`);
+    }
+  }
+
+  // 3. Probe failures still fail closed with zero modifications or deletions.
+  const exit17 = () => {
+    const err = new Error("exit 17");
+    err.status = 17;
+    throw err;
+  };
+  const timeout = () => {
+    const err = new Error("spawnSync /bin/bash ETIMEDOUT");
+    err.code = "ETIMEDOUT";
+    throw err;
+  };
+  for (const [label, failingExec] of [["exit 17", exit17], ["timeout", timeout]]) {
+    const h = await seedExistingHook();
+    const failSnap = snapshotLoginHook(h.homeDir);
+    for (const pathEnv of [h.fullPath, "/usr/bin:/bin"]) {
+      for (const apply of [false, true]) {
+        const res = await h.run(apply, pathEnv, failingExec);
+        assert.equal(res.ok, false, `${label} ${pathEnv} apply=${apply}`);
+        assert.equal(res.changed, false, `${label} ${pathEnv} apply=${apply}`);
+        assert.equal(res.removed, undefined, `${label} ${pathEnv} apply=${apply}`);
+        assert.match(res.reason, /failed to probe login Bash/, `${label} ${pathEnv} apply=${apply}`);
+        assert.deepEqual(snapshotLoginHook(h.homeDir), failSnap, `${label} ${pathEnv} apply=${apply}`);
+      }
+    }
+  }
 });
