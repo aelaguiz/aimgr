@@ -39,6 +39,23 @@ a daily rate summed across the pool, and when the pool would run out within the
 next seven days. With unavailable history, JSON reports `pace: null` and text
 omits the line.
 
+## Sharing an account
+
+An eligible, signed-in Codex or Claude account can serve any number of agents
+at once, including on different machines where it is signed in. Each agent
+draws from the same provider allowance. If a busy account has ample tokens
+left and an idle account has spent its allowance, the busy account can take
+the work. If the added work would drain the first account before its reset,
+use another eligible account with room to keep the work already on it moving.
+Use the requested model, the local sign-in, and expected usage through the reset
+to make that choice. Check the host's CPU, memory, and disk separately.
+
+AI Manager uses a short credential-refresh lease that expires unless renewed.
+The expiry is 60 seconds for Claude and 30 seconds for Codex. A held lease can
+affect automatic selection while the refresh runs. Claude shows the lease as
+`IN USE` and can still share with local sessions when its chooser finds the
+account eligible.
+
 ## Claude availability
 
 ```bash
@@ -68,14 +85,15 @@ qa                 NEEDS YOU  --   --     --    --     --     --     --       ai
 
 | Column | Meaning |
 |---|---|
-| `status` | `READY` — unlocked and usable. `LIMITED` — unlocked, but a window is full. `next` says when the limit resets. `IN USE` — a session holds it. `NEEDS YOU` — a human must reauthenticate. `UNKNOWN` — state could not be read. Retry status. |
-| `next` | The literal next action for that account. Trust this column. |
+| `status` | `READY` — unlocked and usable. `LIMITED` — unlocked, but a window is full. `next` says when the limit resets. `IN USE` — a credential-refresh lease is held. `NEEDS YOU` — a human must reauthenticate. `UNKNOWN` — state could not be read. Retry status. |
+| `next` | The status message for the account. The CLI's `session active` message accompanies the credential lease. |
 | `5h` / `week` / `Fable` | Percentage of that window **used**, not remaining. Lower is better. |
 | `5h_in` / `wk_in` / `Fb_in` | When that window resets. |
 | `updated` | Age of the reading. `now` is current. An idle account keeps its last reading for up to eight days; it stays true until its window resets, and a window past its reset reads `0%`. |
 
-**How to choose:** prefer a `READY` row with low `week` and low `Fable`. In the
-sample, `boss` is a better pick than `coder2`, whose weekly window is spent.
+**How to choose:** check the allowance windows for the requested model. In the
+sample, `boss` has room for Opus, and `coder2` has spent its weekly allowance.
+Fable has its own window, which is already full on `boss`.
 
 In practice you rarely choose by hand — `aim claude run fable`,
 `aim claude run opus`, and `aim claude run sonnet` apply this same ranking and select for you. Read the
@@ -113,6 +131,7 @@ pro15    blocked  free  --     6d   0%       2.6d   0       openai-codex  cache 
 | Column | Meaning |
 |---|---|
 | `st` | `ready` — selectable. `blocked` — not selectable, whatever its usage says. |
+| `lock` | Whether AI Manager holds a credential-refresh lease. |
 | `wk_used` | Percentage of the weekly window used. Lower is better. |
 | `wk_in` | When the weekly window resets. |
 | `flags` | `week_full` marks a spent weekly window. |
@@ -125,7 +144,8 @@ Again, `aim codex run` with no label applies this ranking itself.
 
 ## Pool capacity
 
-The `pool` row in both providers' tables weights usage by plan size. On this row,
+See [AI account capacity and how it is counted](https://pods.fun.country/#/thing/PG-6547)
+for the units, plan weights, and how to interpret pace. On the `pool` row,
 `wk_in` is when weekly resets return half of what the pool has used. Below it,
 `Pool` gives capacity in Max 20x or Pro Max weeks, `Left` shows how much of the
 remaining capacity is open now, and `Comes back` shows how much weekly capacity

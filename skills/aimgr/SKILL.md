@@ -1,6 +1,6 @@
 ---
 name: aimgr
-description: "Use AI Manager (the `aim` CLI) to launch a Claude, Codex, Prime, Grok, or Antigravity session on a pooled account, see which accounts are available, and pick an available one when the others are busy or rate-limited. Use when asked to launch or start a session through AI Manager or `aim`, to run Claude, Codex, Fable, Opus, Sol, Prime, or Grok on a managed account, or to find a free account. Not for developing the aimgr codebase itself, and not for credential enrollment, `aim login`, Redis administration, browser bindings, or scheduled routines — those are human or maintainer actions."
+description: "Use AI Manager (the `aim` CLI) to launch a Claude, Codex, Prime, Grok, or Antigravity session on a pooled account, check account availability, and choose an eligible account with usage left. Use when asked to launch or start a session through AI Manager or `aim`, to run Claude, Codex, Fable, Opus, Sol, Prime, or Grok on a managed account, or to check the pool's capacity. Credential enrollment, `aim login`, Redis administration, browser bindings, and scheduled routines are human or maintainer actions. For changes to AI Manager itself, follow the repository's instructions."
 ---
 
 # AI Manager (`aim`)
@@ -9,8 +9,7 @@ Use `aim agy run` for an available local Antigravity account, or `aim agy run <l
 
 AI Manager pools many provider accounts and launches coding-agent sessions on
 whichever one is healthy. You do three things with it: **launch a session**,
-**see what is available**, and **choose an available account** when the one you
-wanted is busy or limited.
+**see what is available**, and **choose an eligible account** with room for the work.
 
 `aim` picks the account for you. The label-free launch forms rank eligible
 accounts and select one, so an agent that never types an account name is
@@ -38,7 +37,7 @@ change its automatic selection for them.
 - The user asks you to launch or start a session through AI Manager or `aim`.
 - The user asks for Claude, Codex, Fable, Opus, Sol, Prime, or Grok on a
   managed or pooled account.
-- The user asks which accounts are free, which are rate-limited, or what the
+- The user asks which accounts have usage left, which are rate-limited, or what the
   account pool looks like.
 - A session needs to start and you need to know which account is healthy first.
 
