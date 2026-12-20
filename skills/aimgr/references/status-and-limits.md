@@ -50,10 +50,11 @@ use another eligible account with room to keep the work already on it moving.
 Use the requested model, the local sign-in, and expected usage through the reset
 to make that choice. Check the host's CPU, memory, and disk separately.
 
-AI Manager uses a short credential-refresh lease, up to 60 seconds for Claude
-and 30 seconds for Codex. A held lease can affect automatic selection while the
-refresh runs. Claude shows the lease as `IN USE` and can still share with local
-sessions when its chooser finds the account eligible.
+AI Manager uses a short credential-refresh lease that expires unless renewed.
+The expiry is 60 seconds for Claude and 30 seconds for Codex. A held lease can
+affect automatic selection while the refresh runs. Claude shows the lease as
+`IN USE` and can still share with local sessions when its chooser finds the
+account eligible.
 
 ## Claude availability
 
