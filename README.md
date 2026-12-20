@@ -1193,8 +1193,8 @@ but cannot be newly enrolled through those retired paths. Grok's explicit
 ## Agent skill
 
 `skills/aimgr/` is an agent skill that teaches coding agents the three basics of this CLI:
-launch a session, see which accounts are available, and choose an available one when the others
-are busy or rate-limited. It deliberately omits the credential, enrollment, Redis-admin, and
+launch a session, check account availability, and choose an eligible account with room for the
+work. It deliberately omits the credential, enrollment, Redis-admin, and
 routine surfaces, and it tells agents never to run them.
 
 For a standalone global install, select the `aimgr` package with
