@@ -218,7 +218,7 @@ test("native A1/A2/B route without proxy variables and stop when the tunnel proc
     nativeTurn = async (prompt, extraArgs = []) => {
       let stdout = "";
       const result = await runClaudeCliNoninteractive({ command: process.env.AIMGR_TEST_CLAUDE_BIN, userHomeDir: root, homeDir: path.dirname(configDir), configDir, cwd: root,
-      args: ["-p", prompt, "--settings", mockSettings, "--output-format", "json", "--dangerously-skip-permissions", "--model", "claude-sonnet-4-6", "--max-turns", "3", ...extraArgs],
+      args: ["-p", prompt, "--settings", mockSettings, "--output-format", "json", "--dangerously-skip-permissions", "--model", "claude-sonnet-5-6", "--max-turns", "3", ...extraArgs],
       env: { ...process.env, ANTHROPIC_BASE_URL: destination, ANTHROPIC_API_KEY: "synthetic-native-key", API_TIMEOUT_MS: "3000" }, egressProfile: profile, timeoutMs: 45000,
       spawnImpl: (...args) => {
         const child = spawn(...args);

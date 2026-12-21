@@ -35,7 +35,6 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "  aim grok status [label...] [--json]  # SuperGrok seat health plus monthly leftover",
     "  aim grok inventory [--json]  # SuperGrok seats only; no provider requests",
 
-    "  aim rebalance openclaw # choose pooled Codex assignments for configured OpenClaw agents",
     "  aim rebalance hermes   # choose pooled Codex assignments for live Hermes homes",
     "  aim auth write hermes <label> --auth-file <abs-path>  # write Hermes auth.json only",
     "  aim auth maintain     # refresh due machine-local Claude and Codex OAuth credentials once",

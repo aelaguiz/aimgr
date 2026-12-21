@@ -1,12 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { rebalanceOpenclawPool } from "../../src/openclaw/rebalance.js";
 import { rebalanceHermesPool } from "../../src/pool/hermes-rebalance.js";
 import { collectCodexPoolStatus } from "../../src/pool/ranking.js";
 import { createEmptyState } from "../../src/state/empty.js";
 import { mkTempHome } from "../helpers/files.js";
 
-test("Hermes and OpenClaw rebalancers do not pick an account on workspace credits", async () => {
+test("The Hermes rebalancer does not pick an account on workspace credits", async () => {
   const homeDir = mkTempHome();
   const state = createEmptyState();
   state.accounts.team = { provider: "openai-codex", pool: { enabled: true } };
@@ -40,13 +39,6 @@ test("Hermes and OpenClaw rebalancers do not pick an account on workspace credit
     refreshHermesHomeDemandLedgerImpl: () => ({ demandByHome: {} }),
     writeHermesAuthFromStateImpl: () => assert.fail("Hermes must not write an account on credits"),
   });
-  const openclaw = await rebalanceOpenclawPool({ homeDir }, state, {
-    probeUsageSnapshotsByProviderImpl: async () => usageByProvider,
-    readOpenclawAgentsListFromConfigImpl: () => [{ id: "default" }],
-    syncOpenclawFromStateImpl: () => assert.fail("OpenClaw must not apply an account on credits"),
-  });
-  for (const result of [hermes, openclaw]) {
-    assert.equal(result.status, "blocked");
-    assert.deepEqual(result.receipt.blockers, [{ reason: "no_eligible_pool_account" }]);
-  }
+  assert.equal(hermes.status, "blocked");
+  assert.deepEqual(hermes.receipt.blockers, [{ reason: "no_eligible_pool_account" }]);
 });

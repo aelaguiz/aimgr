@@ -98,7 +98,7 @@ export async function createNativeRoutineFixture({ root, profile, destination, c
   writeAimgrConfig({ homeDir, config: {
     redis: { url: redisUrl ?? "redis://fake:6379", keyPrefix },
     ...(profile ? { claudeProxyProfiles: { [profile.profileRef]: { socksPort: profile.socksPort, expectedExits: profile.expectedExits } } } : {}),
-    routines: { [routineId]: { agent: "claude", provider: "anthropic", model: "claude-sonnet-4-6", thinking: "high",
+    routines: { [routineId]: { agent: "claude", provider: "anthropic", model: "claude-sonnet-5-6", thinking: "high",
       calendar: scheduledDate ? [{ hour: scheduledDate.getHours(), minute: scheduledDate.getMinutes() }] : Array.from({length: defaultServices?.realRedisUrl ? 10 : 3}, (_,minute) => ({hour:7,minute})),
       cwd, promptFile, herdrSession: "fixture", spaceTitleFormat: "native · {scheduled_local}" } },
   } });

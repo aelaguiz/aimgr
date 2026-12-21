@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { buildOpenclawModelSyncOps, extractOpenclawConfigAgentModelPrimary, partitionOpenclawPinsByConfiguredAgents } from "../../src/openclaw/models.js";
+import { extractOpenclawConfigAgentModelPrimary } from "../../src/openclaw/models.js";
 import { refreshOpenclawAgentDemandLedger } from "../../src/pool/demand-ledger.js";
 import { readOpenclawAgentTokenUsage } from "../../src/pool/token-usage.js";
 import { planOpenclawRebalance, planWeightedOpenclawRebalance } from "../../src/pool/weighted-planner.js";
@@ -62,65 +62,6 @@ test("extractOpenclawConfigAgentModelPrimary handles string/object/null", () => 
   assert.equal(extractOpenclawConfigAgentModelPrimary(" openai/gpt-5.4 "), "openai/gpt-5.4");
   assert.equal(extractOpenclawConfigAgentModelPrimary({ primary: "openai-codex/gpt-5.4" }), "openai-codex/gpt-5.4");
   assert.equal(extractOpenclawConfigAgentModelPrimary({ primary: 123 }), null);
-});
-
-test("buildOpenclawModelSyncOps enforces openai-codex/gpt-5.4 for pinned agents", () => {
-  const agentsList = [
-    { id: "agent_boss", model: "openai/gpt-5.4" },
-    { id: "agent_coder", model: { primary: "openai-codex/gpt-5.4" } },
-    { id: "agent_lessons", model: null },
-    { id: "agent_growth_analyst", model: { primary: "openai-codex/gpt-5.3-codex", fallbacks: ["openai/gpt-5.4"] } },
-  ];
-
-  const ops = buildOpenclawModelSyncOps({
-    agentsList,
-    pinnedAgentIds: ["agent_boss", "agent_coder", "agent_lessons", "agent_growth_analyst"],
-  });
-
-  assert.deepEqual(ops, [
-    { path: "agents.list[0].model", value: "\"openai-codex/gpt-5.4\"" },
-    { path: "agents.list[2].model", value: "\"openai-codex/gpt-5.4\"" },
-    { path: "agents.list[3].model.primary", value: "\"openai-codex/gpt-5.4\"" },
-    { path: "agents.list[3].model.fallbacks", value: "[]" },
-  ]);
-});
-
-test("buildOpenclawModelSyncOps supports per-agent desired model refs", () => {
-  const agentsList = [
-    { id: "agent_boss", model: "openai-codex/gpt-5.4" },
-    { id: "agent_claudalyst", model: "openai-codex/gpt-5.4" },
-  ];
-
-  const ops = buildOpenclawModelSyncOps({
-    agentsList,
-    pinnedAgentIds: ["agent_boss", "agent_claudalyst"],
-    modelRefByAgentId: {
-      agent_boss: "openai-codex/gpt-5.4",
-      agent_claudalyst: "anthropic/claude-opus-4-6",
-    },
-  });
-
-  assert.deepEqual(ops, [{ path: "agents.list[1].model", value: "\"anthropic/claude-opus-4-6\"" }]);
-});
-
-test("partitionOpenclawPinsByConfiguredAgents separates stale pins from active pins", () => {
-  const partition = partitionOpenclawPinsByConfiguredAgents({
-    pinsByAgentId: {
-      agent_boss: "boss",
-      agent_lessons: "lessons",
-      agent_growth_analyst: "growth",
-    },
-    agentsList: [
-      { id: "agent_boss", model: "openai-codex/gpt-5.4" },
-      { id: "agent_growth_analyst", model: "openai-codex/gpt-5.4" },
-    ],
-  });
-
-  assert.deepEqual(partition.activePins, {
-    agent_boss: "boss",
-    agent_growth_analyst: "growth",
-  });
-  assert.deepEqual(partition.stalePins, [{ agentId: "agent_lessons", label: "lessons" }]);
 });
 
 test("refreshOpenclawAgentDemandLedger imports OpenClaw session counters and seeds cold-start demand", () => {

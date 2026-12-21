@@ -41,7 +41,7 @@ for await(const line of readline.createInterface({input:process.stdin})){
     const now = new Date(), id = 'concurrent-native', prompt = path.join(cwd, 'routine-prompt.md');
     fs.writeFileSync(prompt, 'Run the synthetic scheduled turn. CONCURRENT_ROUTINE_CANARY.\n');
     writeAimgrConfig({ homeDir: home, config: { ...config, routines: { [id]: { agent: 'claude', provider: 'anthropic',
-      model: 'claude-sonnet-4-6', thinking: 'high', calendar: [{ hour: now.getHours(), minute: now.getMinutes() }],
+      model: 'claude-sonnet-5-6', thinking: 'high', calendar: [{ hour: now.getHours(), minute: now.getMinutes() }],
       cwd, promptFile: prompt, herdrSession: 'overlap', spaceTitleFormat: 'Overlap {scheduled_local}' } } } });
     const routineEnv = { ...env, HERDR_SESSION: 'overlap', HERDR_WORKSPACE_ID: 'w', HERDR_PANE_ID: 'p' };
     const spawnSyncImpl = (_command, args) => ({ status: 0, stderr: '', stdout: JSON.stringify({ result: args.includes('create')

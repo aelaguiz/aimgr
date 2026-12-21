@@ -68,10 +68,6 @@ export function isPrimeKeyBackedProvider(provider) {
   return PRIME_KEY_BACKED_PROVIDERS.includes(String(provider ?? ""));
 }
 
-export const OPENCLAW_ENFORCED_CODEX_MODEL = "openai-codex/gpt-5.4";
-
-export const OPENCLAW_ENFORCED_ANTHROPIC_MODEL = "anthropic/claude-opus-4-6";
-
 export const DEFAULT_ANTHROPIC_OAUTH_SCOPES = ["org:create_api_key", "user:profile", "user:inference"];
 
 export const INFERRED_ANTHROPIC_SUBSCRIPTION_MAX = "claude_max";
