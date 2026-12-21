@@ -180,7 +180,7 @@ test("Claude status shows OAuth extra usage in text and JSON without paying for 
   const summary = /Paid extra usage: paid: \$42\.50 \/ \$100\.00 extra usage\n/;
   for (const flags of [[], ["--verbose"]]) {
     const text = await runCliWithExitCode([...args, ...flags], deps);
-    assert.match(text.stdout, /Pool: 2\.0 Max 20x weeks/);
+    assert.match(text.stdout, /Pool: 4\.0 Max 20x weeks \(Max 20x counts 2\)/);
     assert.match(text.stdout, summary);
   }
   assert.equal(requests, 2, "text reads the same cached projection without another provider request");
@@ -762,7 +762,7 @@ test("Claude usage status weighs each readable window in plain and verbose outpu
   for (const verbose of [false, true]) {
     const rendered = renderClaudeRedisAccountUsageStatus(result, { verbose });
     assert.match(rendered, /^pool\s+(?:--\s+){2,3}16%\s+--\s+20%\s+2\.0d\s+53%\s+--\s+50%\s+--\s+60%\s+--\s+--\s+--/m);
-    assert.match(rendered, /\nPool: 1\.0 Max 20x weeks \(a team account counts 0\.46\) · 0\.2 used \(20%\) · 0\.8 left \(80%\)/);
+    assert.match(rendered, /\nPool: 2\.0 Max 20x weeks \(Max 20x counts 2, Team counts 0\.92\) · 0\.4 used \(20%\) · 1\.6 left \(80%\)/);
     assert.equal(rendered.match(/^pool\s/gm)?.length, 1);
   }
 });
@@ -1785,7 +1785,7 @@ test("a running session's own usage reading replaces the provider request and ke
       seven_day: { used_percentage: 40, resets_at: (NOW_MS + 24 * 60 * 60_000) / 1000 },
     },
   }));
-  const readAtMs = NOW_MS + 6 * 60_000;
+  const readAtMs = Math.floor(NOW_MS / 1000) * 1000 + 6 * 60_000;
   fs.utimesSync(usagePath, new Date(readAtMs), new Date(readAtMs));
 
   const fromSession = await collectClaudeRedisAccountUsageStatus({

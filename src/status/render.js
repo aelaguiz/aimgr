@@ -6,13 +6,16 @@ import { isCodexPlanLimitReached, findCodexSessionWindow, findCodexWeekWindow, p
 import { buildClaudeStatusAccountTable, renderClaudeStatusAccountTable } from "./claude-redis-view.js";
 import { formatClaudeEgress, formatClaudeProxyHealth, hasNoLocalClaudeRoute } from "./claude-egress.js";
 import {
+  CLAUDE_MEASURED_WEEK_WEIGHTS,
   PLAN_WEEK_WEIGHTS,
   buildApiBudgetPool,
   buildPoolAccountRow,
   buildStatusAccountFlags,
   buildStatusPool,
   buildStatusPoolAccountTableRow,
+  claudePlanWeekWeights,
   formatClaudeExtraUsageLines,
+  formatClaudePoolWeightNote,
   formatCodexCreditsLine,
   formatCodexStatus,
   formatInteractiveLoginSummary,
@@ -29,7 +32,7 @@ import {
 } from "./table.js";
 
 export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
-  const weights = codex ? PLAN_WEEK_WEIGHTS.codex : PLAN_WEEK_WEIGHTS.claude;
+  const weights = codex ? PLAN_WEEK_WEIGHTS.codex : claudePlanWeekWeights(now);
   const money = accounts.map((account) => account.money ?? resolveAccountMoney(account, account.usage));
   const entries = accounts.map((account, index) => {
     const planKey = codex ? account.plan : account.plan?.split("/").at(-1);
@@ -38,6 +41,7 @@ export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
     const windows = usage?.ok === true ? usage.windows : null;
     return {
       weight: knownPlan ? weights[planKey] : 1,
+      ...(!codex && knownPlan ? { sessionWeight: CLAUDE_MEASURED_WEEK_WEIGHTS[planKey] } : {}),
       planKey: planKey === "--" ? null : planKey,
       knownPlan,
       week: codex ? findCodexWeekWindow(windows) : windows?.[1] ?? null,
@@ -77,11 +81,11 @@ export function buildStatusAccountTable(accounts, now, { codex = false } = {}) {
     ...(entries[index].countsTowardPool === false ? { countsTowardPool: false } : {}),
   }));
   const count = (status) => accountRows.filter((row) => row.status === status).length;
-  const smallerPlan = codex ? "pro" : "team";
   const pool = buildStatusPool(entries, accountRows, now, {
     unit: codex ? "Pro Max weeks" : "Max 20x weeks",
-    weightNote: entries.some((entry) => entry.planKey === smallerPlan)
-      ? `a ${smallerPlan} account counts ${weights[smallerPlan]}` : "",
+    weightNote: codex
+      ? (entries.some((entry) => entry.planKey === "pro") ? `a pro account counts ${weights.pro}` : "")
+      : formatClaudePoolWeightNote(entries, now),
     counts: {
       ready: count("ready"),
       limited: count("limited"),

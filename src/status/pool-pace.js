@@ -2,6 +2,10 @@ export const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 export const SAMPLE_SPACING_MS = 10 * 60_000;
 export const HISTORY_MS = DAY_MS + HOUR_MS;
+// The planning decision doubled the known Claude allowances in Nov 24 units.
+// The effective time is for our planning estimates, independent of provider resets.
+export const CLAUDE_PLANNING_BASELINE_AT_MS = Date.parse("2026-12-21T20:06:55.685Z");
+export const CLAUDE_PLANNING_MULTIPLIER = 2;
 // The collectors retry after five minutes. Mark three missed intervals as
 // stale, but retain observed usage and never treat the unobserved tail as idle.
 export const PACE_MAX_AGE_MS = 15 * 60_000;
@@ -168,7 +172,7 @@ export function summarizePoolPaces(pool, rows, measurements, nowMs) {
       if (!point || !Number.isFinite(row.weight) || (hasInWindow && point.outsideWindow)) continue;
       if (point.joined) joinedAccounts++;
       if (point.resetGap) resetGapAccounts++;
-      const accountUsed = row.weight * point.usedFraction;
+      const accountUsed = (point.weight ?? row.weight) * point.usedFraction;
       const availableWindowMs = point.outsideWindow ? windowMs : windowMs - (nowMs - point.observedAtMs);
       const short = point.hours * HOUR_MS < availableWindowMs - SAMPLE_SPACING_MS;
       // A five-point rise observed over only 90 minutes of a four-hour
@@ -284,7 +288,20 @@ export async function readStatusPoolPace(store, pools, nowMs, { recordPace = fal
         return null;
       }
     }));
-    summarizePoolPaces(pool, rows, measurements, nowMs);
+    const planningMeasurements = name === "claude" && nowMs >= CLAUDE_PLANNING_BASELINE_AT_MS
+      ? measurements.map((item, index) => {
+        const row = rows[index];
+        if (!item || row.estimatedWeight || !["max_20x", "team"].includes(row.plan?.split("/").at(-1))) return item;
+        return Object.fromEntries(Object.entries(item).map(([field, point]) => {
+          if (point.observedAtMs - point.hours * HOUR_MS >= CLAUDE_PLANNING_BASELINE_AT_MS) return [field, point];
+          // Keep earlier percentage changes on their measured scale. A span
+          // across the change has no observed split, so its rate is incomplete.
+          return [field, { ...point, weight: row.weight / CLAUDE_PLANNING_MULTIPLIER,
+            complete: point.complete && point.observedAtMs <= CLAUDE_PLANNING_BASELINE_AT_MS }];
+        }));
+      })
+      : measurements;
+    summarizePoolPaces(pool, rows, planningMeasurements, nowMs);
     pool.planPaces = nativePlanPaces(rows, measurements, nowMs);
   }));
 }

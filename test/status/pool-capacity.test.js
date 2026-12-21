@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { PLAN_WEEK_WEIGHTS, formatPoolCapacityLines, summarizePoolCapacity } from "../../src/status/table.js";
+import { PLAN_WEEK_WEIGHTS, claudePlanWeekWeights, formatPoolCapacityLines, summarizePoolCapacity } from "../../src/status/table.js";
 
 const HOUR = 3_600_000;
 const NOW = Date.parse("2026-11-25T14:00:00Z");
 
 function entry(provider, planKey, usedPercent, resetInHours, sessionResetInHours, observedAtMs) {
-  const weights = PLAN_WEEK_WEIGHTS[provider];
+  const weights = provider === "claude" ? claudePlanWeekWeights(NOW) : PLAN_WEEK_WEIGHTS[provider];
   return {
     weight: weights[planKey] ?? 1,
     planKey,
@@ -17,11 +17,12 @@ function entry(provider, planKey, usedPercent, resetInHours, sessionResetInHours
   };
 }
 
-test("plan weights measure weekly capacity in weeks of the provider's biggest plan", () => {
+test("current planning weights keep the historic Claude scale and the existing Codex weights", () => {
   assert.deepEqual(PLAN_WEEK_WEIGHTS, {
-    claude: { max_20x: 1, team: 0.46 },
+    claude: { max_20x: 2, team: 0.92 },
     codex: { promax: 1, pro: 0.46, team: 0.09, self_serve_business_prolite: 0.2 },
   });
+  assert.deepEqual(claudePlanWeekWeights(NOW), { max_20x: 1, team: 0.46 });
 });
 
 test("pool capacity weights usage, separates room by limits, and counts resets and stale readings", () => {

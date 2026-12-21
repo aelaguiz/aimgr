@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { rankClaudeSwitchAccounts } from "../../src/pool/claude-switch.js";
+import { CLAUDE_PLANNING_BASELINE_AT_MS } from "../../src/status/pool-pace.js";
 
 const NOW_MS = Date.parse("2026-11-25T18:00:00Z");
 const HOUR_MS = 60 * 60_000;
@@ -79,6 +80,23 @@ test("Claude recovery breaks equal headroom scores by fewer local sessions and t
   assert.deepEqual(rank([busy, idleZ, idleA]).candidates.map(({ account: entry, score }) => (
     [entry.label, score]
   )), [["alpha-idle", 40], ["zulu-idle", 40], ["alpha-busy", 40]]);
+});
+
+test("Claude recovery scales eligible short and weekly routing scores and keeps raw limits", () => {
+  const nowMs = CLAUDE_PLANNING_BASELINE_AT_MS + HOUR_MS;
+  const windows = [{ label: "Week", usedPercent: 20 }, { label: "5h", usedPercent: 60 }];
+  const max = account("max", windows, { usageObservedAtMs: nowMs });
+  const team = account("team", windows, { subscriptionType: "team", rateLimitTier: "team", usageObservedAtMs: nowMs });
+  const unknown = account("unknown", windows, { rateLimitTier: "max_5x", usageObservedAtMs: nowMs });
+  const limited = account("limited", [{ label: "5h", usedPercent: 100, resetAt: nowMs + HOUR_MS }]);
+  assert.deepEqual(rankClaudeSwitchAccounts([unknown, team, max, limited], { preset: "opus", nowMs }), {
+    candidates: [
+      { account: max, score: 80, remainingPercent: 40, confirmed: true },
+      { account: team, score: 80 * 0.92, remainingPercent: 40, confirmed: true },
+      { account: unknown, score: 40, remainingPercent: 40, confirmed: true },
+    ],
+    blocked: [{ account: limited, resetAt: nowMs + HOUR_MS }],
+  });
 });
 
 test("Claude recovery shares Fable and Sonnet limits and ignores known other model scopes", () => {

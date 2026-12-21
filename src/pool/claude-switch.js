@@ -1,7 +1,8 @@
 import { CLAUDE_MODEL_PRESETS, isClaudeModelPreset } from "../core/constants.js";
 import { CLAUDE_ROUTE_ERROR_CODES } from "../network/claude-egress-policy.js";
 import { CLAUDE_ADMITTED_PLANS } from "../privacy/claude-provider-admission.js";
-import { PLAN_WEEK_WEIGHTS } from "../status/table.js";
+import { CLAUDE_PLANNING_BASELINE_AT_MS, CLAUDE_PLANNING_MULTIPLIER } from "../status/pool-pace.js";
+import { claudePlanWeekWeights } from "../status/table.js";
 
 const SWITCH_USAGE_FRESH_MS = 2 * 60_000;
 const UNKNOWN_USAGE_SCORE = -1;
@@ -57,8 +58,10 @@ function hasRecentObservation(account, preset, nowMs) {
 
 function assessAccount(account, { preset, nowMs, localSessions }) {
   const plan = account.rateLimitTier ?? account.subscriptionType;
-  const weights = PLAN_WEEK_WEIGHTS.claude;
-  const weekWeight = Object.hasOwn(weights, plan) ? weights[plan] : 1;
+  const weights = claudePlanWeekWeights(nowMs);
+  const knownPlan = Object.hasOwn(weights, plan);
+  const weekWeight = knownPlan ? weights[plan] : 1;
+  const sessionWeight = knownPlan && nowMs >= CLAUDE_PLANNING_BASELINE_AT_MS ? CLAUDE_PLANNING_MULTIPLIER : 1;
   const windows = account.usage?.ok === true ? account.usage.windows : [];
   const blockingResets = [];
   let remaining = Number.POSITIVE_INFINITY;
@@ -90,7 +93,7 @@ function assessAccount(account, { preset, nowMs, localSessions }) {
 
     const headroom = 100 - window.usedPercent;
     remaining = Math.min(remaining, headroom);
-    weightedRemaining = Math.min(weightedRemaining, headroom * (kind === "session" ? 1 : weekWeight));
+    weightedRemaining = Math.min(weightedRemaining, headroom * (kind === "session" ? sessionWeight : weekWeight));
     if (kind === "session" || kind === "weekly_all") hasCurrentGeneralMeter = true;
   }
 

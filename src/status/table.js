@@ -5,18 +5,35 @@ import { formatDurationRough, parseExpiresAtToMs } from "../core/time.js";
 import { findCodexSessionWindow, findCodexWeekWindow, isCodexPlanLimitReached } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_GRANT_STATE_TEXT, AGY_STATUS_STALE_MS } from "./agy-view.js";
-import { summarizePoolPaces } from "./pool-pace.js";
+import { CLAUDE_PLANNING_BASELINE_AT_MS, CLAUDE_PLANNING_MULTIPLIER, summarizePoolPaces } from "./pool-pace.js";
 
-// Measured from fleet transcripts: Claude 2026-11-24, Codex promax/pro 2026-11-25,
+// Measured from fleet transcripts: Claude 2026-11-24 (Max 20x = 1, Team = 0.46), Codex promax/pro 2026-11-25,
 // Codex team 2026-12-04 (M5 rollout 01a24281: 66,001 weighted tok/% across 7% week
 // vs 1,701 Dec 3-4 fleet promax sessions at 735,383 weighted tok/% -> 0.090).
 // psbrain: pods/executive/cfo/work/2026-11-25-aim-pool-capacity-view/
 // Codex Business Premium (self_serve_business_prolite) is the $100 tier, one fifth of
 // Pro Max, per Amir 2026-12-17 (#pod-leads). Not yet measured from transcripts.
+export const CLAUDE_MEASURED_WEEK_WEIGHTS = Object.freeze({ max_20x: 1, team: 0.46 });
+
 export const PLAN_WEEK_WEIGHTS = Object.freeze({
-  claude: Object.freeze({ max_20x: 1, team: 0.46 }),
+  claude: Object.freeze(Object.fromEntries(Object.entries(CLAUDE_MEASURED_WEEK_WEIGHTS)
+    .map(([plan, weight]) => [plan, weight * CLAUDE_PLANNING_MULTIPLIER]))),
   codex: Object.freeze({ promax: 1, pro: 0.46, team: 0.09, self_serve_business_prolite: 0.2 }),
 });
+
+export function claudePlanWeekWeights(nowMs) {
+  return nowMs >= CLAUDE_PLANNING_BASELINE_AT_MS ? PLAN_WEEK_WEIGHTS.claude : CLAUDE_MEASURED_WEEK_WEIGHTS;
+}
+
+export function formatClaudePoolWeightNote(entries, nowMs) {
+  const weights = claudePlanWeekWeights(nowMs);
+  const hasPlan = (planKey) => entries.some((entry) => entry.planKey === planKey);
+  if (nowMs < CLAUDE_PLANNING_BASELINE_AT_MS) return hasPlan("team") ? `a team account counts ${weights.team}` : "";
+  return [
+    hasPlan("max_20x") && `Max 20x counts ${weights.max_20x}`,
+    hasPlan("team") && `Team counts ${weights.team}`,
+  ].filter(Boolean).join(", ");
+}
 
 const HOUR_MS = 3_600_000;
 const RETURN_HORIZONS = [["6h", 6], ["12h", 12], ["24h", 24], ["2d", 48], ["3d", 72], ["5d", 120]];
@@ -126,7 +143,7 @@ export function buildStatusPoolAccountTableRow(accounts, entries, summary, now) 
   );
   const sessionUsedPercent = averageStatusNumbers(
     entries.map((entry) => entry.countsTowardPool === false ? null : entry.session?.usedPercent),
-    entries.map((entry) => entry.weight),
+    entries.map((entry) => entry.sessionWeight ?? entry.weight),
   );
 
   return [
