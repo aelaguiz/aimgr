@@ -124,7 +124,6 @@ test('unlabelled Claude run accepts only a persisted native print with exactly o
   const lane = await fixture(t, [record('ordinary')]);
   const print = ['-p', '--model', 'opus'];
   const ineligible = [
-    [],
     ['--', '-p'],
     ['--', '--model', 'opus'],
     ['--', '-p', '--model', 'claude-opus-5-5'],

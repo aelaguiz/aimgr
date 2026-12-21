@@ -1,5 +1,6 @@
 import {
   DEFAULT_CLAUDE_FABLE_MODEL,
+  DEFAULT_CLAUDE_MODEL,
   DEFAULT_CLAUDE_SONNET_MODEL,
   isClaudeModelPreset,
 } from "../core/constants.js";
@@ -40,6 +41,9 @@ export function isPodMember(value) {
 }
 
 function expandClaudeRunPreset(argv) {
+  if (argv.length === 2 && argv[0] === "claude" && argv[1] === "run") {
+    argv = [...argv, DEFAULT_CLAUDE_MODEL];
+  }
   if (argv[0] !== "claude" || argv[1] !== "run" || !argv[2]) {
     return { argv, autoSelect: false, autoSelectPreset: null };
   }

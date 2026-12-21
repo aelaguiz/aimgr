@@ -329,7 +329,7 @@ aim claude usage [account...] [--fresh] [--verbose] [--json]
 aim claude list [count] [--json]
 aim claude resume [<row-or-thread-id-or-name>] [--account <label>] [--switch-account fable|opus|sonnet]
 aim claude run -- -p --model opus --effort medium
-aim claude run (opus|fable|sonnet) [--resume]
+aim claude run [opus|fable|sonnet] [--resume]
 aim claude run <label> (opus|fable|sonnet) [--resume]
 aim claude run <label> [-- <claude args...>]
 aim agy login <label>
@@ -379,6 +379,8 @@ credentials. The enrolled machine retains the matching tier with the local
 observation so `aim agy status LABEL --subscription-only --json` can report
 the same plan, weight and subscription evidence independently of Redis.
 [Using Antigravity with AI Manager](docs/ANTIGRAVITY.md).
+
+Managed Claude Code launches default to Opus 5.6 on every account. The `sonnet` alias selects Sonnet 5.6. Explicit model IDs keep their requested version.
 
 For a new one-shot helper, use `aim claude run -- -p --model opus --effort medium`
 with a prompt argument or piped input. The model alias (`opus`, `fable` or
@@ -935,8 +937,7 @@ routines:
     thinking: xhigh
 ```
 
-Claude defaults to `provider: anthropic`, `model: fable` (Claude Code's name for
-its newest Fable), and `thinking: xhigh`. Thinking maps to Claude's `--effort` and accepts `low`,
+Claude defaults to `provider: anthropic`, `model: opus` (Opus 5.6), and `thinking: xhigh`. Thinking maps to Claude's `--effort` and accepts `low`,
 `medium`, `high`, `xhigh`, or `max`; the chosen model must support that effort.
 `profile` is Codex-only. Claude jobs run with `--dangerously-skip-permissions`
 for unattended execution, as the native AIM Claude presets do.

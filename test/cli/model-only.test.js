@@ -2,6 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseArgs } from "../../src/cli/args.js";
 
+test("bare Claude run selects the Opus preset", () => {
+  assert.deepEqual(parseArgs(["claude", "run"]), parseArgs(["claude", "run", "opus"]));
+});
+
 test("parseArgs accepts --model-only on claude, codex, and agy run", () => {
   const claudeBefore = parseArgs(["claude", "run", "--model-only", "fable", "--", "-p", "hi"]);
   assert.equal(claudeBefore.opts.modelOnly, true);

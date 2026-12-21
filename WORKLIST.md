@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Default to Opus 5.6 across AI Manager](https://github.com/aelaguiz/aimgr/issues/110).** Personal, Poker Skill and Cratejoy launches share the same Claude Code defaults. Explicit model IDs remain available.
+
 - **[Record one-shot Claude helpers in Token Usage](https://pods.fun.country/#/thing/ST-21323).** `aim claude run -- -p --model opus --effort medium` picks a subscription and records the native launch through the ordinary supervisor. The caller keeps control of permission flags. [CLI checks](test/cli/claude-route-selection.test.js) cover the three model aliases and an exhausted pool. Manual Claude and Codex routine dispatches preserve a verified initiating session in their private receipt before Herdr starts the worker, using the existing local-process and SSH command bindings. A staged Claude account transfer keeps the original session ID in its local launch record even when native options end at `--`. [Launch checks](test/launch-evidence.test.js) distinguish a transfer from resuming the same session.
 
 - **[Give Pod Base's message to a Codex seat in the turn it arrives](test/privacy/codex-prompt-hook.test.js).** A seat started with `POD_CODEX_PROMPT_HOOK` and no hook-carrying plugin on (managed Work today) runs that one prompt hook and no other, so the agent reads the original words, files and reply route without a lookup command. Without the variable, on an older AIM or Codex version, or when anything else on the machine or project defines hooks, the seat keeps every hook off.

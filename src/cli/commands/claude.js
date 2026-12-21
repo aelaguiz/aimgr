@@ -483,11 +483,11 @@ async function handleRedisClaudeRun(context, { launchCwd = context.cwd ?? proces
 }
 
 // Scheduled work uses the same machine-local login and native refresh locks.
-export async function runAutomaticClaudeSession(context, { cwd, runSession, jobName = "a scheduled job" }) {
+export async function runAutomaticClaudeSession(context, { cwd, model, runSession, jobName = "a scheduled job" }) {
   if (!isRedisConfigured({ homeDir: context.homeDir })) {
     throw new Error("Claude routines require configured Redis account coordination.");
   }
-  const selected = await selectAutomaticClaudeAccount(context, { preset: "fable" });
+  const selected = await selectAutomaticClaudeAccount(context, { preset: claudePresetForSessionModel(model) });
   if (!selected) throw new Error("No locally signed-in Claude account with usage left is available.");
   await handleRedisClaudeRun({
     ...context,

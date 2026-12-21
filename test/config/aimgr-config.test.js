@@ -140,7 +140,7 @@ test("Codex routine agent and profile survive unrelated config writes", () => {
   }
 });
 
-test("Claude routines preserve their agent, default to Fable xhigh, and reject incompatible settings", () => {
+test("Claude routines preserve their agent, default to Opus xhigh, and reject incompatible settings", () => {
   const home = mkTempHome();
   const definition = { agent: "claude", calendar: [{ hour: 8, minute: 0 }], cwd: "/tmp/work", promptFile: "/tmp/prompt.md",
     herdrSession: "growth", spaceTitleFormat: "Claude report · {scheduled_local}" };
@@ -150,7 +150,7 @@ test("Claude routines preserve their agent, default to Fable xhigh, and reject i
   const { routine } = readRoutineDefinition({ homeDir: home, id: "report" });
   assert.equal(routine.agent, "claude");
   assert.equal(routine.provider, "anthropic");
-  assert.equal(routine.model, "fable");
+  assert.equal(routine.model, "opus");
   assert.equal(routine.thinking, "xhigh");
   assert.equal(routine.profile, undefined);
   for (const [overrides, error] of [

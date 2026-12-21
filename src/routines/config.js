@@ -4,7 +4,7 @@ import { isObject } from "../core/normalize.js";
 import { resolveCodexModel } from "../core/codex-models.js";
 import {
   ANTHROPIC_PROVIDER,
-  DEFAULT_CLAUDE_FABLE_MODEL,
+  DEFAULT_CLAUDE_MODEL,
   OPENAI_CODEX_PROVIDER,
   PRIME_KEY_BACKED_PROVIDERS,
 } from "../core/constants.js";
@@ -107,7 +107,7 @@ export function validateRoutineDefinition(id, value, { homeDir } = {}) {
     provider,
     model: agent === "codex"
       ? resolveCodexModel(requiredString(value.model ?? "astra", "model", id), { homeDir })
-      : requiredString(value.model ?? (agent === "claude" ? DEFAULT_CLAUDE_FABLE_MODEL : undefined), "model", id),
+      : requiredString(value.model ?? (agent === "claude" ? DEFAULT_CLAUDE_MODEL : undefined), "model", id),
     thinking,
     herdrSession: requiredString(value.herdrSession, "herdrSession", id),
     spaceTitleFormat,
