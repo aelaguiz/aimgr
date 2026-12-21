@@ -28,8 +28,8 @@ export const OPENAI_ADMIN_PROVIDER = "openai-admin";
 export const API_BUDGET_PROVIDERS = Object.freeze([ANTHROPIC_API_PROVIDER, OPENAI_API_PROVIDER, GEMINI_API_PROVIDER]);
 export const API_ADMIN_PROVIDERS = Object.freeze([ANTHROPIC_ADMIN_PROVIDER, OPENAI_ADMIN_PROVIDER]);
 
-// Keep Claude Code's aliases on the fleet's verified models while the
-// approved runtime still defaults to the previous versions.
+// Temporary per-launch defaults for the verified Poker Skill model rollout.
+// The shared native settings and approved runtime still use vendor defaults.
 const CLAUDE_FAMILY_MODEL_DEFAULTS = Object.freeze({
   ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6",
   ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6",

@@ -367,6 +367,7 @@ export function composeClaudePrivacySettings({
   requiredHooks = {},
   providerEnvironment = {},
   protectedAccount,
+  migratePokerSkillModels = false,
   nativeTempDirectory = path.resolve(cwd ?? ".", process.env.CLAUDE_CODE_TMPDIR || os.tmpdir(), `claude-${process.getuid?.() ?? 0}`),
   fsImpl = fs,
 } = {}) {
@@ -412,7 +413,7 @@ export function composeClaudePrivacySettings({
   };
   const composed = {
     ...settings,
-    ...(Object.hasOwn(settings, "model") ? { model: currentClaudeModel(settings.model) } : {}),
+    ...(migratePokerSkillModels && Object.hasOwn(settings, "model") ? { model: currentClaudeModel(settings.model) } : {}),
     permissions,
     ...(Object.keys(hooks).length ? { hooks } : {}),
     // T18: merely retaining hook arrays does not run them when a lower
@@ -424,7 +425,11 @@ export function composeClaudePrivacySettings({
     // An empty higher-priority string disables a lower live API key helper.
     // Merely deleting a flag field would expose the lower helper again.
     ...(Object.keys(providerEnvironment).length ? { apiKeyHelper: "" } : {}),
-    env: { ...claudeModelEnvironment(settings.env, { includeDefaults: false }), ...critical.env, ...providerEnvironment },
+    env: {
+      ...(migratePokerSkillModels ? claudeModelEnvironment(settings.env, { includeDefaults: false }) : settings.env),
+      ...critical.env,
+      ...providerEnvironment,
+    },
   };
   // Validate and transfer THESE exact compact bytes. A valid near-limit input
   // can overflow after adding required fields; native then drops the complete
@@ -435,7 +440,7 @@ export function composeClaudePrivacySettings({
     fail("the settings plus required privacy controls exceed Claude's 2 MiB settings-file limit");
   }
   const launchArgs = [...args];
-  for (const { index, valueIndex, offset, value } of modelArguments) {
+  for (const { index, valueIndex, offset, value } of migratePokerSkillModels ? modelArguments : []) {
     if (valueIndex !== undefined) launchArgs[valueIndex] = currentClaudeModel(value);
     else launchArgs[index] = args[index].slice(0, offset) + currentClaudeModel(value);
   }

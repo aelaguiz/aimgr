@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
-import { claudeModelEnvironment } from "../core/constants.js";
 import { ClaudePrivacySettingsError, claudeCriticalSettings, inspectClaudeArguments } from "./claude-settings.js";
 import { claudeNativeSettingsFiles } from "./claude-session-headers.js";
 import { canonicalWorkingPath } from "./working-directories.js";
@@ -73,7 +72,7 @@ export function stageClaudeLaunchEnvironment(env, directory) {
 export function buildClaudePrivacyEnvironment({ env, protectedAccount, artifactSet, emptyProfiles, scratch }) {
   if (!env || !path.isAbsolute(emptyProfiles ?? "") || !path.isAbsolute(scratch ?? "")
     || !/^[a-f0-9]{64}$/.test(artifactSet ?? "")) fail("the privacy environment inputs are invalid");
-  const result = { ...claudeModelEnvironment(env), ...claudeCriticalSettings({ protectedAccount }).env,
+  const result = { ...env, ...claudeCriticalSettings({ protectedAccount }).env,
     ANTHROPIC_CONFIG_DIR: emptyProfiles, AIMGR_CLAUDE_ARTIFACT_SET: artifactSet,
     CLAUDE_CODE_TMPDIR: scratch };
   // These are loader code-injection controls, not ordinary build credentials.

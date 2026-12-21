@@ -4,8 +4,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import lockfile from "proper-lockfile";
-import { claudeModelEnvironment, currentClaudeModel } from "../core/constants.js";
-import { CLAUDE_PROVIDER_SWITCHES } from "./claude-provider-admission.js";
 import { resolveAimgrStateDir } from "../io/paths.js";
 import { codexStateIO } from "../io/codex-state-io.js";
 import { parseCodexSettings, updateCodexSettings } from "../io/codex-settings-toml.js";
@@ -496,7 +494,13 @@ function insertTopLevelCodexKey(text, key, valueLiteral) {
 }
 
 function computeClaudeSettings(raw, targetPath) {
-  const stripped = (raw ?? "").replace(/^\uFEFF/, "");
+  if (raw === null) {
+    return {
+      changed: true,
+      content: `${JSON.stringify({ permissions: { denyInsteadOfPrompting: true } }, null, 2)}\n`,
+    };
+  }
+  const stripped = raw.replace(/^\uFEFF/, "");
   let parsed;
   try {
     parsed = stripped.trim() ? JSON.parse(stripped) : {};
@@ -509,6 +513,9 @@ function computeClaudeSettings(raw, targetPath) {
   if (parsed.permissions !== undefined && !isPlainObject(parsed.permissions)) {
     throw new Error(`Refusing to modify non-object permissions field in ${targetPath}.`);
   }
+  if (parsed.permissions?.denyInsteadOfPrompting === true) {
+    return { changed: false, content: raw };
+  }
   const next = {
     ...parsed,
     permissions: {
@@ -516,13 +523,6 @@ function computeClaudeSettings(raw, targetPath) {
       denyInsteadOfPrompting: true,
     },
   };
-  const env = parsed.env;
-  if ((env === undefined || isPlainObject(env))
-    && !env?.ANTHROPIC_BASE_URL && !CLAUDE_PROVIDER_SWITCHES.some(key => ["true", "1"].includes(env?.[key]))) {
-    next.model = currentClaudeModel(parsed.model);
-    next.env = claudeModelEnvironment(env);
-  }
-  if (JSON.stringify(next) === JSON.stringify(parsed)) return { changed: false, content: raw };
   return { changed: true, content: `${JSON.stringify(next, null, 2)}\n` };
 }
 
@@ -575,7 +575,7 @@ export async function ensureNativeClaudeDefaultSettings({
         ok: false,
         changed: false,
         path: resolved.target,
-        reason: `native Claude defaults need updating in ${resolved.target}`,
+        reason: `permissions.denyInsteadOfPrompting is not true in ${resolved.target}`,
       };
     }
   }

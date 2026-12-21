@@ -18,7 +18,7 @@ import { inspectClaudePrivacyStatus, formatClaudePrivacyStatus } from "../../pri
 import { readAimgrConfig } from "../../config/aimgr-config.js";
 import { normalizeEgressPolicy, resolveClaudeEgressProfile } from "../../network/claude-egress-policy.js";
 import { normalizeLabel } from "../../core/normalize.js";
-import { AIMGR_REDIS_PRIMARY_HOST, AIMGR_REDIS_PRIMARY_URL, ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER, currentClaudeModel, isClaudeModelPreset } from "../../core/constants.js";
+import { AIMGR_REDIS_PRIMARY_HOST, AIMGR_REDIS_PRIMARY_URL, ANTHROPIC_API_PROVIDER, ANTHROPIC_PROVIDER, isClaudeModelPreset } from "../../core/constants.js";
 import { readAnthropicBudgetSpend } from "../../pool/budget-spend.js";
 import { resolveAimgrClaudeLabelHomeDir, resolveAimgrStateDir, resolveManagedClaudeDir } from "../../io/paths.js";
 import { rankClaudeSwitchAccounts } from "../../pool/claude-switch.js";
@@ -622,7 +622,7 @@ export async function handleClaude(context) {
       ? [
         "--dangerously-skip-permissions",
         "--model",
-        currentClaudeModel(session.model),
+        session.model,
         "--effort",
         session.effort,
       ]

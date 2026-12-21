@@ -68,7 +68,7 @@ test("managed launches migrate exact prior model selections and preserve literal
     "--effort", "high", "--append-system-prompt", "--model=claude-opus-5-5",
     "--", "--model", "claude-sonnet-5-5",
   ];
-  const result = composeClaudePrivacySettings({ cwd, protectedAccount: true, args });
+  const result = composeClaudePrivacySettings({ cwd, protectedAccount: true, args, migratePokerSkillModels: true });
   assert.deepEqual(result.args, [
     "--settings", settings, "--model", "claude-opus-5-6[1m]", "--fallback-model=claude-sonnet-5-6",
     "--effort", "high", "--append-system-prompt", "--model=claude-opus-5-5",
