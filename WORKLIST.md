@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Stop a stuck delete from locking an account](https://github.com/aelaguiz/aimgr/issues/114).** Cleaning up files from earlier Claude launches runs in a separate process with a two-second limit, so a delete that never returns can't keep new sessions off the account. [The check](test/privacy/claude-maintenance-stuck-delete.test.js) blocks that delete in a real maintenance run.
+
 - **[Remove OpenClaw sync](https://github.com/aelaguiz/aimgr/issues/112).** AI Manager leaves OpenClaw models, sessions and login files alone.
 
 - **[Default to Opus 5.6 across AI Manager](https://github.com/aelaguiz/aimgr/issues/110).** Personal, Poker Skill and Cratejoy launches share the same Claude Code defaults. Explicit model IDs remain available.

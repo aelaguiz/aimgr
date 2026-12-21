@@ -9,7 +9,7 @@ import { readClaudeActiveAppState } from "./claude-state-source.js";
 import { planClaudeCredentialProjection } from "./claude-credential-projection.js";
 import { commitClaudeIdentityMigration } from "./claude-state-transaction.js";
 import { claudeBackupRetirementComplete, retireClaudeLegacyBackups } from "./claude-backup-retirement.js";
-import { hasRetainedClaudeLaunchFiles, retireClaudeLaunchFiles } from "./claude-launch-retention.js";
+import { hasRetainedClaudeLaunchFiles, retireClaudeLaunchFilesBounded } from "./claude-launch-retention.js";
 import { getClaudeNativeBundle, hasCompleteClaudeNativeBundle } from "../credentials/claude-bundle.js";
 import { planClaudeNativeBundleReplacement } from "../credentials/claude-native.js";
 import { acquireClaudeAssignmentLock } from "../network/claude-offline-binding.js";
@@ -73,14 +73,14 @@ export function collectClaudeForeignIdentifiers({ userHomeDir, configDir }) {
   return result;
 }
 
-export async function assertClaudeNativeOwnersStopped({ configDir, command }) {
+export async function assertClaudeNativeOwnersStopped({ configDir, command, timeoutMs = 10_000 }) {
   try {
     // CLI resolution commonly returns ~/.local/bin/claude, a symlink. The
     // inventory compares actual executable images and requires canonical paths.
     const canonicalConfig = fs.realpathSync(configDir);
     const canonicalCommand = fs.realpathSync(command);
     await execute("/usr/bin/python3", ["-I", ownerHelper, canonicalConfig, canonicalCommand], {
-      env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, timeout: 10_000, maxBuffer: 16_384,
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, timeout: timeoutMs, maxBuffer: 16_384,
     });
   } catch {
     // Never forward native process metadata or raw helper errors into logs.
@@ -274,12 +274,13 @@ export async function acquireClaudeStateGuard({ homeDir, label, configDir, comma
       await migrateClaudePrivateState({ ...paths, command: fs.realpathSync(command),
         accountUuid: binding.accountUuid, organizationUuid: binding.organizationUuid,
         environmentBinding: binding.environmentBinding ?? null, credential: binding.credential, guard, assertStopped });
-      if (retire) retireClaudeLaunchFiles({ configDir: canonicalConfig, guard });
+      if (retire) await retireClaudeLaunchFilesBounded({ configDir: canonicalConfig, guard });
     } else if (retire) {
       let stopped = false;
-      try { await assertStopped({ configDir: canonicalConfig, command: fs.realpathSync(command) }); stopped = true; }
+      // Cleanup is optional: this check plus the deletes must end before a waiting launch gives up at 5 seconds.
+      try { await assertStopped({ configDir: canonicalConfig, command: fs.realpathSync(command), timeoutMs: 2_000 }); stopped = true; }
       catch { /* Detached owners or an uncertain inventory retain their files. */ }
-      if (stopped) retireClaudeLaunchFiles({ configDir: canonicalConfig, guard });
+      if (stopped) await retireClaudeLaunchFilesBounded({ configDir: canonicalConfig, guard });
     }
     await guard.release(); guard = null;
     guard = await acquireShared();
