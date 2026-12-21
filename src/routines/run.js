@@ -1027,7 +1027,7 @@ export async function executeRoutineWorker(context) {
       const eventsPath = receiptPath.replace(/\.json$/, ".claude.jsonl");
       const runSession = context.routineClaudeSessionImpl ?? runClaudeRoutineSession;
       let closeSpace = false;
-      await runSession(context, { cwd: routine.cwd, jobName: receipt.routineId, async runSession(launch) {
+      await runSession(context, { cwd: routine.cwd, model: routine.model, jobName: receipt.routineId, async runSession(launch) {
         const interactiveLaunch = prepareInteractiveClaudeRoutine({ launch, routine, sessionId, eventsPath });
         bootstrapLease.assertHealthy();
         await bootstrapLease.release();

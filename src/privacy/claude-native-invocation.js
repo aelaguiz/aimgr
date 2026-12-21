@@ -8,7 +8,7 @@ import { admitClaudeArtifact } from "./claude-artifacts.js";
 import { readClaudeActiveAppState } from "./claude-state-source.js";
 import { assertClaudeBudgetHome, assertClaudeBudgetSettings, assertClaudeIndividualOAuth, claudeBudgetProviderEnvironment,
   claudeStoredOAuthEnvironment, cleanClaudeRootEnvironment } from "./claude-provider-admission.js";
-import { pokerSkillClaudeModelEnvironment } from "../core/constants.js";
+import { CLAUDE_MODEL_DEFAULTS } from "../core/constants.js";
 import { composeClaudePrivacySettings, ClaudePrivacySettingsError, inspectClaudeArguments } from "./claude-settings.js";
 import { stageClaudeSettingsSnapshot, claudeArgsWithSettingsSnapshot } from "./claude-settings-handoff.js";
 import { inspectClaudeManagedPolicy } from "./claude-managed-policy.js";
@@ -214,10 +214,8 @@ export async function prepareClaudeNativeInvocation({
     updateRoots ??= resolveClaudeUpdateRoots({ userHomeDir: preparedLaunch.userHomeDir, env, cwd: effectiveCwd, vendorCommand: artifact.command });
     snapshot = stageClaudeSettingsSnapshot(composition);
     await validateSnapshot({ ...validation, snapshot, managedPolicy });
-    // Pod Base passes the actual owner, independent of the account or host.
-    // Set launch-local alias defaults and leave explicitly pinned model arguments alone.
-    const modelEnvironment = preparedLaunch.loginStaging ? env : pokerSkillClaudeModelEnvironment(env);
-    const environment = buildClaudePrivacyEnvironment({ env: { ...modelEnvironment, ...providerEnvironment }, protectedAccount,
+    const defaults = preparedLaunch.loginStaging ? {} : CLAUDE_MODEL_DEFAULTS;
+    const environment = buildClaudePrivacyEnvironment({ env: { ...defaults, ...env, ...providerEnvironment }, protectedAccount,
       artifactSet: artifact.artifactSet, emptyProfiles, scratch });
     if (budgetAccount) environment.ANTHROPIC_API_KEY = budgetApiKey;
     // Nested AIM must resolve the pinned immutable Claude, not an old user

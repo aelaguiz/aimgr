@@ -161,20 +161,20 @@ test("a native headless JSON invocation keeps the exact Codex parent in supervis
   }
 });
 
-test("a shared account gets 5.6 launch selections only for its Poker Skill owner", async t => {
+test("Claude defaults to Opus 5.6 for every owner and standalone launch", async t => {
   const f = fixture(t);
   f.options.preparedLaunch.userHomeDir = f.root;
   for (const owner of [{ PD_OWNER_COMPANY: "pokerskill", PD_OWNER_SEAT: "example" },
     { PD_OWNER_COMPANY: "cratejoy", PD_OWNER_SEAT: "example" }, { PD_OWNER_COMPANY: "pokerskill" }, {}]) {
-    const enabled = owner.PD_OWNER_COMPANY === "pokerskill" && Boolean(owner.PD_OWNER_SEAT);
     for (const [preset, args] of [
+      [null, []],
       ["opus", []],
       ["sonnet", []],
       ["fable", []],
       ["opus", ["--model", "claude-opus-5-5"]],
       ["sonnet", ["--model=claude-sonnet-5-5[1m]"]],
     ]) {
-      const presetArgs = claudeRunPresetArgs(preset);
+      const presetArgs = claudeRunPresetArgs(preset) ?? [];
       const suffix = ["--effort", "high", "-p", "task"];
       const prepared = await prepareClaudeNativeInvocation({
         ...f.options, env: { ...f.options.env, ...owner }, modelOnly: true,
@@ -183,8 +183,9 @@ test("a shared account gets 5.6 launch selections only for its Poker Skill owner
       try {
         const expected = [...presetArgs, ...args, ...suffix];
         assert.deepEqual(prepared.args.slice(-expected.length), expected);
-        assert.equal(prepared.environment.ANTHROPIC_DEFAULT_OPUS_MODEL, enabled ? "claude-opus-5-6" : undefined);
-        assert.equal(prepared.environment.ANTHROPIC_DEFAULT_SONNET_MODEL, enabled ? "claude-sonnet-5-6" : undefined);
+        assert.equal(prepared.environment.ANTHROPIC_MODEL, "opus");
+        assert.equal(prepared.environment.ANTHROPIC_DEFAULT_OPUS_MODEL, "claude-opus-5-6");
+        assert.equal(prepared.environment.ANTHROPIC_DEFAULT_SONNET_MODEL, "claude-sonnet-5-6");
         assert.equal(prepared.environment.ANTHROPIC_DEFAULT_FABLE_MODEL, undefined);
       } finally {
         prepared.disposeBeforeStart();
