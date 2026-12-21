@@ -110,7 +110,7 @@ async function requireCurrentHostStart(raw, binding, env, fetchImpl, measured) {
   let result, status, failure;
   const started = performance.now();
   try {
-    const response = await fetchImpl(new URL("/api/fleet/delivery/v2/jobs/start-current", origin), {
+    const response = await fetchImpl(new URL("/api/pod/fleet/dispatch/jobs/start-current", origin), {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(START_CURRENT_LIMIT_MS),
       headers,
       body: JSON.stringify({ company, binding: request }),

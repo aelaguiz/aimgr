@@ -74,7 +74,7 @@ test("a registered Work start uses its assignment without overriding native help
       assert.equal(sent.binding.actor, selected.actor);
       assert.equal(sent.binding.launch_key, JSON.parse(binding.POD_WORK_OWNER_BINDING).launch_key);
       checks += 1;
-      assert.equal(url.pathname, "/api/fleet/delivery/v2/jobs/start-current");
+      assert.equal(url.pathname, "/api/pod/fleet/dispatch/jobs/start-current");
       return { ok: true, json: async () => ({ allowed: true, company: "fixture", host: "local" }) };
     },
     async runCodexInteractiveImpl({ beforeNativeSpawn, onNativeSession, cwd, args, env }) {
@@ -684,7 +684,7 @@ test("host rechecks the owner after account preparation and stops a revoked Work
       calls++;
       assert.equal(prepared, true);
       assert.equal(store.client.values.size, 1);
-      assert.equal(url.href, "https://fixture.invalid/api/fleet/delivery/v2/jobs/start-current");
+      assert.equal(url.href, "https://fixture.invalid/api/pod/fleet/dispatch/jobs/start-current");
       assert.equal(request.headers.Authorization, "Bearer " + grant);
       const binding = JSON.parse(env.POD_WORK_OWNER_BINDING);
       assert.deepEqual(JSON.parse(request.body), { company: "fixture", binding: { launch_key: binding.launch_key,
