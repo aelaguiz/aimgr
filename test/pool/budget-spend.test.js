@@ -139,6 +139,25 @@ test("unknown models and fast-mode usage fail without recording a partial spend 
   }
 });
 
+test("Opus and Sonnet 5.6 hourly spend use their confirmed standard rates", async () => {
+  for (const [model, expected] of [
+    ["claude-opus-5-5", 37.2], ["claude-opus-5-6", 37.2],
+    ["claude-sonnet-5-5", 18.6], ["claude-sonnet-5-6", 18.6],
+  ]) {
+    const { store, record } = await fixture({ startDate: "2026-12-04" });
+    const spend = await readAnthropicBudgetSpend(store, await record(), {
+      ...fresh,
+      fetchImpl: async () => reply([bucket(4, usage({
+        model, uncached_input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_input_tokens: 1_000_000,
+        cache_creation: { ephemeral_5m_input_tokens: 1_000_000, ephemeral_1h_input_tokens: 1_000_000 },
+        server_tool_use: {},
+      }))]),
+    });
+    assert.equal(spend.spent, expected, model);
+    assert.equal(spend.spentLast24h, expected, model);
+  }
+});
+
 test("Redis spend is shared for five minutes and fresh reads always call Anthropic", async () => {
   const { store, record } = await fixture();
   let reads = 0;

@@ -58,6 +58,27 @@ test("protected critical values defeat empty, false-like and conflicting forward
   }
 });
 
+test("managed launches migrate exact prior model selections and preserve literal task arguments", () => {
+  const settings = JSON.stringify({
+    model: "claude-opus-5-5",
+    env: { CLAUDE_CODE_SUBAGENT_MODEL: "claude-sonnet-5-5[1m]", TASK_MODEL: "claude-opus-5-5" },
+  });
+  const args = [
+    "--settings", settings, "--model", "claude-opus-5-5[1m]", "--fallback-model=claude-sonnet-5-5",
+    "--effort", "high", "--append-system-prompt", "--model=claude-opus-5-5",
+    "--", "--model", "claude-sonnet-5-5",
+  ];
+  const result = composeClaudePrivacySettings({ cwd, protectedAccount: true, args });
+  assert.deepEqual(result.args, [
+    "--settings", settings, "--model", "claude-opus-5-6[1m]", "--fallback-model=claude-sonnet-5-6",
+    "--effort", "high", "--append-system-prompt", "--model=claude-opus-5-5",
+    "--", "--model", "claude-sonnet-5-5",
+  ]);
+  assert.equal(result.settings.model, "claude-opus-5-6");
+  assert.equal(result.settings.env.CLAUDE_CODE_SUBAGENT_MODEL, "claude-sonnet-5-6[1m]");
+  assert.equal(result.settings.env.TASK_MODEL, "claude-opus-5-5");
+});
+
 test("direct accounts receive diagnostics and identity controls without changing task exporters", () => {
   const result = composeClaudePrivacySettings({ cwd, protectedAccount: false,
     defaultFlagSettings: { env: { DISABLE_TELEMETRY: "", CLAUDE_CODE_ENABLE_TELEMETRY: "1", ENABLE_BETA_TRACING_DETAILED: "1", BETA_TRACING_ENDPOINT: "http://task-collector",

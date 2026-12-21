@@ -40,8 +40,8 @@ export function currentClaudeModel(model) {
   return model.replace(/^claude-(opus|sonnet)-5-5(?=$|\[1m\]$)/, "claude-$1-5-6");
 }
 
-export function claudeModelEnvironment(env) {
-  const result = { ...CLAUDE_FAMILY_MODEL_DEFAULTS, ...env };
+export function claudeModelEnvironment(env, { includeDefaults = true } = {}) {
+  const result = includeDefaults ? { ...CLAUDE_FAMILY_MODEL_DEFAULTS, ...env } : { ...env };
   for (const key of [...Object.keys(CLAUDE_FAMILY_MODEL_DEFAULTS), "ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"]) {
     if (Object.hasOwn(result, key)) result[key] = currentClaudeModel(result[key]);
   }
