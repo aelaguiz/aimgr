@@ -146,11 +146,12 @@ test("a native headless JSON invocation keeps the exact Codex parent in supervis
   }
   const modelOnly = await prepareClaudeNativeInvocation({
     ...f.options,
-    args: ["-p", "task"],
+    args: ["-p", "task", "--model=claude-sonnet-5-5[1m]", "--effort", "high"],
     modelOnly: true,
     requiredHooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "/usr/bin/true" }] }] },
   });
   try {
+    assert.deepEqual(modelOnly.args.slice(-3), ["--model=claude-sonnet-5-6[1m]", "--effort", "high"]);
     assert.deepEqual(f.composed().permissions, { denyInsteadOfPrompting: true });
     assert.equal(f.composed().disableAllHooks, true);
     assert.deepEqual(f.composed().enabledPlugins, {});

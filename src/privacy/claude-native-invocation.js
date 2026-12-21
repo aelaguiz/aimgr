@@ -178,6 +178,7 @@ export async function prepareClaudeNativeInvocation({
       args: effectiveArgs, cwd: effectiveCwd, protectedAccount,
       defaultFlagSettings, requiredHooks: effectiveRequiredHooks, nativeTempDirectory, providerEnvironment,
     });
+    effectiveArgs = composition.args;
     if (budgetAccount) {
       assertClaudeBudgetSettings(composition.settings);
       for (const file of claudeNativeSettingsFiles({ parsed: inspectClaudeArguments(effectiveArgs), cwd: effectiveCwd,
