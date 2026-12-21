@@ -28,8 +28,19 @@ export const OPENAI_ADMIN_PROVIDER = "openai-admin";
 export const API_BUDGET_PROVIDERS = Object.freeze([ANTHROPIC_API_PROVIDER, OPENAI_API_PROVIDER, GEMINI_API_PROVIDER]);
 export const API_ADMIN_PROVIDERS = Object.freeze([ANTHROPIC_ADMIN_PROVIDER, OPENAI_ADMIN_PROVIDER]);
 
-// Claude Code resolves its family names to the newest model it knows, so a
-// new Fable or Sonnet release is used without editing AI Manager.
+// Temporary per-launch defaults for the verified Poker Skill model rollout.
+// The shared native settings and approved runtime still use vendor defaults.
+const CLAUDE_FAMILY_MODEL_DEFAULTS = Object.freeze({
+  ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6",
+  ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6",
+});
+
+export function pokerSkillClaudeModelEnvironment(env) {
+  if (env.PD_OWNER_COMPANY !== "pokerskill" || !(env.PD_OWNER_SEAT || env.PD_OWNER_MEMBER)) return env;
+  return { ...CLAUDE_FAMILY_MODEL_DEFAULTS, ...env };
+}
+
+// Claude Code resolves Fable using its existing alias.
 export const DEFAULT_CLAUDE_FABLE_MODEL = "fable";
 
 export const DEFAULT_CLAUDE_SONNET_MODEL = "sonnet";
