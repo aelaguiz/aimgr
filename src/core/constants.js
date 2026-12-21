@@ -35,17 +35,9 @@ const CLAUDE_FAMILY_MODEL_DEFAULTS = Object.freeze({
   ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6",
 });
 
-export function currentClaudeModel(model) {
-  if (typeof model !== "string") return model;
-  return model.replace(/^claude-(opus|sonnet)-5-5(?=$|\[1m\]$)/, "claude-$1-5-6");
-}
-
-export function claudeModelEnvironment(env, { includeDefaults = true } = {}) {
-  const result = includeDefaults ? { ...CLAUDE_FAMILY_MODEL_DEFAULTS, ...env } : { ...env };
-  for (const key of [...Object.keys(CLAUDE_FAMILY_MODEL_DEFAULTS), "ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"]) {
-    if (Object.hasOwn(result, key)) result[key] = currentClaudeModel(result[key]);
-  }
-  return result;
+export function pokerSkillClaudeModelEnvironment(env) {
+  if (env.PD_OWNER_COMPANY !== "pokerskill" || !(env.PD_OWNER_SEAT || env.PD_OWNER_MEMBER)) return env;
+  return { ...CLAUDE_FAMILY_MODEL_DEFAULTS, ...env };
 }
 
 // Claude Code resolves Fable using its existing alias.

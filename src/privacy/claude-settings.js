@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { claudeModelEnvironment, currentClaudeModel } from "../core/constants.js";
 
 // Match the reviewed client's 2 MiB file bound. A smaller wrapper limit would
 // reject settings that already work in vanilla Claude (T15 compatibility).
@@ -143,7 +142,7 @@ export function inspectClaudeArguments(args) {
     }
     index = eagerValueEnd(args, index);
   }
-  const options = [], settings = [], modelArguments = [], optionValues = {};
+  const options = [], settings = [], optionValues = {};
   let selectedCommand = null, commandAfterDelimiter = false;
   const registration = !eagerPrint || eagerUri;
   function scan(items, agents = false) {
@@ -155,11 +154,10 @@ export function inspectClaudeArguments(args) {
       options.push(flag);
       const value = offset !== undefined ? args[item.index].slice(offset) : valueItem?.text;
       if (value !== undefined) (optionValues[flag] ??= []).push(value);
-      if (flag === "--settings" || flag === "--model" || flag === "--fallback-model") {
-        const span = offset === undefined
-          ? { index: item.index, valueIndex: valueItem.index, value }
-          : { index: item.index, offset, value };
-        (flag === "--settings" ? settings : modelArguments).push(span);
+      if (flag === "--settings") {
+        settings.push(offset === undefined
+          ? { index: item.index, valueIndex: valueItem.index, value: valueItem.text }
+          : { index: item.index, offset, value: args[item.index].slice(offset) });
       }
     };
     while (items.length) {
@@ -221,7 +219,7 @@ export function inspectClaudeArguments(args) {
   if (eager.some(span => !actual.has(spanKey(span)))) {
     fail("the arguments give --settings conflicting native meanings; use unambiguous full options");
   }
-  return { settings, selectedSettings: eager.at(-1)?.value, modelArguments, options, optionValues, selectedCommand,
+  return { settings, selectedSettings: eager.at(-1)?.value, options, optionValues, selectedCommand,
     commandAfterDelimiter, eagerPrint, eagerUri, eagerManagedSettings, eagerRestricted, eagerBackground,
     eagerDetachedVerb: eagerDetachedVerb(args) };
 }
@@ -367,7 +365,6 @@ export function composeClaudePrivacySettings({
   requiredHooks = {},
   providerEnvironment = {},
   protectedAccount,
-  migratePokerSkillModels = false,
   nativeTempDirectory = path.resolve(cwd ?? ".", process.env.CLAUDE_CODE_TMPDIR || os.tmpdir(), `claude-${process.getuid?.() ?? 0}`),
   fsImpl = fs,
 } = {}) {
@@ -378,7 +375,7 @@ export function composeClaudePrivacySettings({
   if (!object(defaultFlagSettings) || !object(requiredHooks) || !object(providerEnvironment)
     || Object.values(providerEnvironment).some(value => typeof value !== "string")) fail("the AIM settings are invalid");
   assertClaudeLocalInvocation(args);
-  const { selectedSettings: selected, modelArguments } = inspectClaudeArguments(args);
+  const selected = inspectClaudeArguments(args).selectedSettings;
   if (selected === "") fail("--settings requires a file or JSON object");
   const chosen = selected === undefined
     ? { settings: defaultFlagSettings, source: { kind: "default", directory: nativeTempDirectory } }
@@ -413,7 +410,6 @@ export function composeClaudePrivacySettings({
   };
   const composed = {
     ...settings,
-    ...(migratePokerSkillModels && Object.hasOwn(settings, "model") ? { model: currentClaudeModel(settings.model) } : {}),
     permissions,
     ...(Object.keys(hooks).length ? { hooks } : {}),
     // T18: merely retaining hook arrays does not run them when a lower
@@ -425,11 +421,7 @@ export function composeClaudePrivacySettings({
     // An empty higher-priority string disables a lower live API key helper.
     // Merely deleting a flag field would expose the lower helper again.
     ...(Object.keys(providerEnvironment).length ? { apiKeyHelper: "" } : {}),
-    env: {
-      ...(migratePokerSkillModels ? claudeModelEnvironment(settings.env, { includeDefaults: false }) : settings.env),
-      ...critical.env,
-      ...providerEnvironment,
-    },
+    env: { ...(settings.env ?? {}), ...critical.env, ...providerEnvironment },
   };
   // Validate and transfer THESE exact compact bytes. A valid near-limit input
   // can overflow after adding required fields; native then drops the complete
@@ -439,15 +431,10 @@ export function composeClaudePrivacySettings({
   if (Buffer.byteLength(serialized) > MAX_SETTINGS_BYTES) {
     fail("the settings plus required privacy controls exceed Claude's 2 MiB settings-file limit");
   }
-  const launchArgs = [...args];
-  for (const { index, valueIndex, offset, value } of migratePokerSkillModels ? modelArguments : []) {
-    if (valueIndex !== undefined) launchArgs[valueIndex] = currentClaudeModel(value);
-    else launchArgs[index] = args[index].slice(0, offset) + currentClaudeModel(value);
-  }
   return {
-    // These still contain private settings. The handoff replaces settings
-    // values before passing argv to the native client.
-    args: launchArgs,
+    // These still contain private user settings. Only the handoff may form
+    // executable argv: it replaces settings values without rewriting clusters.
+    args: [...args],
     source: chosen.source,
     settings: composed,
     serialized,

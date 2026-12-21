@@ -8,7 +8,7 @@ import { admitClaudeArtifact } from "./claude-artifacts.js";
 import { readClaudeActiveAppState } from "./claude-state-source.js";
 import { assertClaudeBudgetHome, assertClaudeBudgetSettings, assertClaudeIndividualOAuth, claudeBudgetProviderEnvironment,
   claudeStoredOAuthEnvironment, cleanClaudeRootEnvironment } from "./claude-provider-admission.js";
-import { claudeModelEnvironment } from "../core/constants.js";
+import { pokerSkillClaudeModelEnvironment } from "../core/constants.js";
 import { composeClaudePrivacySettings, ClaudePrivacySettingsError, inspectClaudeArguments } from "./claude-settings.js";
 import { stageClaudeSettingsSnapshot, claudeArgsWithSettingsSnapshot } from "./claude-settings-handoff.js";
 import { inspectClaudeManagedPolicy } from "./claude-managed-policy.js";
@@ -175,16 +175,10 @@ export async function prepareClaudeNativeInvocation({
     fs.mkdirSync(emptyProfiles, { mode: 0o500 });
     const providerEnvironment = budgetAccount ? claudeBudgetProviderEnvironment({ emptyProfiles })
       : claudeStoredOAuthEnvironment({ emptyProfiles, subscriptionType: identity?.subscriptionType });
-    // Pod Base sets these fields from the launch's owner, independent of the
-    // label or host. Direct or unidentified launches retain vendor defaults.
-    const migratePokerSkillModels = !preparedLaunch.loginStaging && env.PD_OWNER_COMPANY === "pokerskill"
-      && Boolean(env.PD_OWNER_SEAT || env.PD_OWNER_MEMBER);
     const composition = composeClaudePrivacySettings({
       args: effectiveArgs, cwd: effectiveCwd, protectedAccount,
       defaultFlagSettings, requiredHooks: effectiveRequiredHooks, nativeTempDirectory, providerEnvironment,
-      migratePokerSkillModels,
     });
-    effectiveArgs = composition.args;
     if (budgetAccount) {
       assertClaudeBudgetSettings(composition.settings);
       for (const file of claudeNativeSettingsFiles({ parsed: inspectClaudeArguments(effectiveArgs), cwd: effectiveCwd,
@@ -220,7 +214,9 @@ export async function prepareClaudeNativeInvocation({
     updateRoots ??= resolveClaudeUpdateRoots({ userHomeDir: preparedLaunch.userHomeDir, env, cwd: effectiveCwd, vendorCommand: artifact.command });
     snapshot = stageClaudeSettingsSnapshot(composition);
     await validateSnapshot({ ...validation, snapshot, managedPolicy });
-    const modelEnvironment = migratePokerSkillModels ? claudeModelEnvironment(env) : env;
+    // Pod Base passes the actual owner, independent of the account or host.
+    // Set launch-local alias defaults and leave explicitly pinned model arguments alone.
+    const modelEnvironment = preparedLaunch.loginStaging ? env : pokerSkillClaudeModelEnvironment(env);
     const environment = buildClaudePrivacyEnvironment({ env: { ...modelEnvironment, ...providerEnvironment }, protectedAccount,
       artifactSet: artifact.artifactSet, emptyProfiles, scratch });
     if (budgetAccount) environment.ANTHROPIC_API_KEY = budgetApiKey;
