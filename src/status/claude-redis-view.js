@@ -29,11 +29,13 @@ import { readClaudeProxyHealth } from "./claude-proxy-health.js";
 import { rememberClaudeProtection } from "../network/claude-offline-binding.js";
 import { CLAUDE_ADMITTED_PLANS } from "../privacy/claude-provider-admission.js";
 import {
-  PLAN_WEEK_WEIGHTS,
+  CLAUDE_MEASURED_WEEK_WEIGHTS,
   averageStatusNumbers,
   buildPoolAccountRow,
   buildStatusPool,
+  claudePlanWeekWeights,
   formatClaudeExtraUsageLines,
+  formatClaudePoolWeightNote,
   formatPoolCapacityLines,
   formatStatusDeltaMsCell,
   formatStatusTable,
@@ -1386,7 +1388,7 @@ export function usageColumns(accounts, nowMs) {
     })),
   ];
   const headers = windows.flatMap((window) => window.headers);
-  const weights = PLAN_WEEK_WEIGHTS.claude;
+  const weights = claudePlanWeekWeights(nowMs);
   const entries = accounts.map((account) => {
     const planKey = normalizePlan(account.rateLimitTier ?? account.subscriptionType);
     const knownPlan = Object.hasOwn(weights, planKey);
@@ -1403,7 +1405,7 @@ export function usageColumns(accounts, nowMs) {
   });
   const poolOptions = {
     unit: "Max 20x weeks",
-    weightNote: entries.some((entry) => entry.planKey === "team") ? "a team account counts 0.46" : "",
+    weightNote: formatClaudePoolWeightNote(entries, nowMs),
   };
   const values = (entry) => {
     return windows.flatMap(({ labels }, index) => {
@@ -1411,7 +1413,7 @@ export function usageColumns(accounts, nowMs) {
       return [formatPercent(window), formatReset(window, nowMs)];
     });
   };
-  const accountWeights = entries.map((entry) => entry.weight);
+  const accountWeights = entries.map(({ planKey, knownPlan }) => knownPlan ? CLAUDE_MEASURED_WEEK_WEIGHTS[planKey] : 1);
   const averagePercent = (values) => {
     const usedPercent = averageStatusNumbers(values, accountWeights);
     return usedPercent === null ? null : Math.round(usedPercent);

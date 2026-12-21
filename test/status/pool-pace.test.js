@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { connectRedisStore } from "../../src/coordination/redis-store.js";
-import { projectLastsUntil, readStatusPoolPace } from "../../src/status/pool-pace.js";
+import { CLAUDE_PLANNING_BASELINE_AT_MS, projectLastsUntil, readStatusPoolPace } from "../../src/status/pool-pace.js";
 import { formatPoolPaceLines } from "../../src/status/table.js";
 import { FakeRedisClient } from "../helpers/fake-redis.js";
 
@@ -35,6 +35,23 @@ async function reporter() {
 }
 
 const seat = (sample, fields = {}) => ({ label: "seat", weight: 1, ...sample, ...fields });
+
+test("Claude planning pace uses the new weight only for a span measured on the new baseline", async () => {
+  const { client, key, seed, report } = await reporter();
+  const baseline = CLAUDE_PLANNING_BASELINE_AT_MS;
+  const plan = "max/max_20x";
+  const ampleWeek = (offset, weekUsedPercent) => ({
+    plan, observedAtMs: baseline + offset * HOUR, weekUsedPercent, weekResetAt: baseline + DAY,
+  });
+  const samples = [ampleWeek(-2, 20), ampleWeek(1, 25), ampleWeek(2, 30)];
+  await seed(samples.slice(0, -1));
+  const pool = await report([seat(samples.at(-1), { weight: 2 })], "claude", baseline + 2 * HOUR, 1.4);
+  near(pool.pace.used, 0.1);
+  assert.equal(pool.pace.partial, false);
+  near(pool.pace4h.used, 0.1);
+  assert.equal(pool.pace4h.partial, true);
+  assert.deepEqual(JSON.parse(await client.get(key())), samples);
+});
 
 test("three trailing paces use the same fresh meter as the balance inside Redis save spacing", async () => {
   const { client, key, seed, report } = await reporter();
