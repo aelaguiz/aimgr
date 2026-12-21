@@ -1,9 +1,14 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { ClaudePrivacySettingsError } from "./claude-settings.js";
 
 const fail = () => { throw new ClaudePrivacySettingsError("previous Claude launch files could not be retired safely"); };
+const worker = fileURLToPath(new URL("./claude-launch-retention-worker.js", import.meta.url));
+// Launches wait at most 5 seconds for EX to clear, so cleanup must end sooner.
+const RETIRE_TIMEOUT_MS = 2_000;
 const directoryFor = config => path.join(path.dirname(config), ".privacy-launches");
 const uuid = "[a-f0-9-]{36}";
 const receiptName = new RegExp(`^${uuid}\\.json$`);
@@ -131,4 +136,26 @@ export function retireClaudeLaunchFiles({ configDir, guard }) {
     }
     fs.unlinkSync(file);
   }
+}
+
+/** Retire in a separate process, so a delete that never returns cannot keep EX.
+ *
+ * A snapshot sits beside its original settings source, which can be on an
+ * external drive. On Dec 20, 2026 a scheduled maintenance run blocked in that
+ * unlink for a day (#114). A synchronous delete stops this process's timers and
+ * signal handlers, so only another process can bound it. The worker does not
+ * inherit the lock descriptor. On timeout, kill it and carry on without waiting
+ * for its exit: the receipt stays and a later launch retries.
+ */
+export async function retireClaudeLaunchFilesBounded({ configDir, guard }) {
+  if (guard?.exclusive !== true) fail();
+  guard.assertOwned();
+  const child = spawn(process.execPath, [worker, configDir, String(process.pid)], { stdio: "ignore" });
+  const ok = await new Promise(resolve => {
+    const timer = setTimeout(() => { child.kill("SIGKILL"); child.unref(); resolve(true); }, RETIRE_TIMEOUT_MS);
+    child.once("error", () => { clearTimeout(timer); resolve(false); });
+    child.once("exit", code => { clearTimeout(timer); resolve(code === 0); });
+  });
+  if (!ok) fail();
+  guard.assertOwned();
 }

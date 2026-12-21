@@ -9,7 +9,7 @@ import { readClaudeActiveAppState } from "./claude-state-source.js";
 import { planClaudeCredentialProjection } from "./claude-credential-projection.js";
 import { commitClaudeIdentityMigration } from "./claude-state-transaction.js";
 import { claudeBackupRetirementComplete, retireClaudeLegacyBackups } from "./claude-backup-retirement.js";
-import { hasRetainedClaudeLaunchFiles, retireClaudeLaunchFiles } from "./claude-launch-retention.js";
+import { hasRetainedClaudeLaunchFiles, retireClaudeLaunchFilesBounded } from "./claude-launch-retention.js";
 import { getClaudeNativeBundle, hasCompleteClaudeNativeBundle } from "../credentials/claude-bundle.js";
 import { planClaudeNativeBundleReplacement } from "../credentials/claude-native.js";
 import { acquireClaudeAssignmentLock } from "../network/claude-offline-binding.js";
@@ -274,12 +274,12 @@ export async function acquireClaudeStateGuard({ homeDir, label, configDir, comma
       await migrateClaudePrivateState({ ...paths, command: fs.realpathSync(command),
         accountUuid: binding.accountUuid, organizationUuid: binding.organizationUuid,
         environmentBinding: binding.environmentBinding ?? null, credential: binding.credential, guard, assertStopped });
-      if (retire) retireClaudeLaunchFiles({ configDir: canonicalConfig, guard });
+      if (retire) await retireClaudeLaunchFilesBounded({ configDir: canonicalConfig, guard });
     } else if (retire) {
       let stopped = false;
       try { await assertStopped({ configDir: canonicalConfig, command: fs.realpathSync(command) }); stopped = true; }
       catch { /* Detached owners or an uncertain inventory retain their files. */ }
-      if (stopped) retireClaudeLaunchFiles({ configDir: canonicalConfig, guard });
+      if (stopped) await retireClaudeLaunchFilesBounded({ configDir: canonicalConfig, guard });
     }
     await guard.release(); guard = null;
     guard = await acquireShared();
