@@ -19,6 +19,10 @@ import { parseCodexSettings } from "../../src/io/codex-settings-toml.js";
 import { resolveAimgrStateDir } from "../../src/io/paths.js";
 
 const SCRIPT = fileURLToPath(new URL("../../scripts/ensure-default-settings.mjs", import.meta.url));
+const CLAUDE_MODEL_ENV = {
+  ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6",
+  ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6",
+};
 
 test("missing native settings fail check, are created by apply, and repeat apply is an exact no-op", async t => {
   const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-native-defaults-")));
@@ -42,6 +46,7 @@ test("missing native settings fail check, are created by apply, and repeat apply
   const codexPath = path.join(homeDir, ".codex", "config.toml");
   assert.deepEqual(JSON.parse(fs.readFileSync(claudePath, "utf8")), {
     permissions: { denyInsteadOfPrompting: true },
+    env: CLAUDE_MODEL_ENV,
   });
   assert.equal(fs.statSync(claudePath).mode & 0o777, 0o644);
   assert.equal(parseCodexSettings(fs.readFileSync(codexPath, "utf8")).value.approval_policy, "never");
@@ -68,7 +73,8 @@ test("existing Claude and Codex user settings preserve rules, sandbox, profiles,
   const claudePath = path.join(homeDir, ".claude", "settings.json");
   fs.mkdirSync(path.dirname(claudePath), { recursive: true });
   fs.writeFileSync(claudePath, JSON.stringify({
-    model: "opus",
+    model: "claude-opus-5-5[1m]",
+    env: { CLAUDE_CODE_SUBAGENT_MODEL: "claude-sonnet-5-5", ANTHROPIC_DEFAULT_FABLE_MODEL: "custom-fable" },
     theme: "dark",
     permissions: {
       allow: ["Read", "Bash(git status)"],
@@ -107,7 +113,12 @@ test("existing Claude and Codex user settings preserve rules, sandbox, profiles,
   assert.equal(applied.codex.changed, true);
 
   const claudeAfter = JSON.parse(fs.readFileSync(claudePath, "utf8"));
-  assert.equal(claudeAfter.model, "opus");
+  assert.equal(claudeAfter.model, "claude-opus-5-6[1m]");
+  assert.deepEqual(claudeAfter.env, {
+    ...CLAUDE_MODEL_ENV,
+    CLAUDE_CODE_SUBAGENT_MODEL: "claude-sonnet-5-6",
+    ANTHROPIC_DEFAULT_FABLE_MODEL: "custom-fable",
+  });
   assert.equal(claudeAfter.theme, "dark");
   assert.deepEqual(claudeAfter.hooks, { Stop: [] });
   assert.deepEqual(claudeAfter.permissions, {
@@ -182,6 +193,7 @@ test("concurrent edits and concurrent creation are merged instead of overwritten
     model: "opus",
     theme: "light",
     permissions: { allow: ["Read", "Grep"], denyInsteadOfPrompting: true },
+    env: CLAUDE_MODEL_ENV,
   });
 
   // 2. Concurrent creation of ~/.codex/config.toml between missing check and linkSync.

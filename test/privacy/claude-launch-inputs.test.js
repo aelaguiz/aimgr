@@ -111,9 +111,13 @@ test("all-account controls disable Claude diagnostics while preserving task SDK 
     CLAUDE_CODE_ENABLE_TELEMETRY: "1", ENABLE_BETA_TRACING_DETAILED: "1", BETA_TRACING_ENDPOINT: "http://task-collector", OTEL_TRACES_EXPORTER: "otlp", OTEL_SDK_DISABLED: "false",
     AWS_ACCESS_KEY_ID: "synthetic-build-key", NODE_OPTIONS: "--max-old-space-size=2048", TERM: "xterm-256color",
     HOSTNAME: "SYNTHETIC_HOST", TERMINATOR_UUID: "SYNTHETIC_TERMINAL", TILIX_ID: "SYNTHETIC_TILIX", GNOME_TERMINAL_SERVICE: "SYNTHETIC_GNOME",
-    LD_PRELOAD: "/private/code", DYLD_INSERT_LIBRARIES: "/private/code" },
+    LD_PRELOAD: "/private/code", DYLD_INSERT_LIBRARIES: "/private/code",
+    ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-5", ANTHROPIC_DEFAULT_FABLE_MODEL: "claude-fable-5-2" },
     artifactSet: "a".repeat(64), emptyProfiles: "/approved/empty", scratch: "/private/scratch" };
   const ordinary = buildClaudePrivacyEnvironment({ ...inputs, protectedAccount: false });
+  assert.equal(ordinary.ANTHROPIC_DEFAULT_OPUS_MODEL, "claude-opus-5-6");
+  assert.equal(ordinary.ANTHROPIC_DEFAULT_SONNET_MODEL, "claude-sonnet-5-6");
+  assert.equal(ordinary.ANTHROPIC_DEFAULT_FABLE_MODEL, "claude-fable-5-2");
   assert.equal(ordinary.DISABLE_TELEMETRY, "1"); assert.equal(ordinary.DISABLE_ERROR_REPORTING, "1");
   assert.equal(ordinary.CLAUDE_CODE_ENABLE_TELEMETRY, "0");
   assert.equal(ordinary.ENABLE_BETA_TRACING_DETAILED, "0");

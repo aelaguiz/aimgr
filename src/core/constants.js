@@ -28,8 +28,27 @@ export const OPENAI_ADMIN_PROVIDER = "openai-admin";
 export const API_BUDGET_PROVIDERS = Object.freeze([ANTHROPIC_API_PROVIDER, OPENAI_API_PROVIDER, GEMINI_API_PROVIDER]);
 export const API_ADMIN_PROVIDERS = Object.freeze([ANTHROPIC_ADMIN_PROVIDER, OPENAI_ADMIN_PROVIDER]);
 
-// Claude Code resolves its family names to the newest model it knows, so a
-// new Fable or Sonnet release is used without editing AI Manager.
+// Keep Claude Code's aliases on the fleet's verified models while the
+// approved runtime still defaults to the previous versions.
+const CLAUDE_FAMILY_MODEL_DEFAULTS = Object.freeze({
+  ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6",
+  ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6",
+});
+
+export function currentClaudeModel(model) {
+  if (typeof model !== "string") return model;
+  return model.replace(/^claude-(opus|sonnet)-5-5(?=$|\[1m\]$)/, "claude-$1-5-6");
+}
+
+export function claudeModelEnvironment(env) {
+  const result = { ...CLAUDE_FAMILY_MODEL_DEFAULTS, ...env };
+  for (const key of [...Object.keys(CLAUDE_FAMILY_MODEL_DEFAULTS), "ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"]) {
+    if (Object.hasOwn(result, key)) result[key] = currentClaudeModel(result[key]);
+  }
+  return result;
+}
+
+// Claude Code resolves Fable using its existing alias.
 export const DEFAULT_CLAUDE_FABLE_MODEL = "fable";
 
 export const DEFAULT_CLAUDE_SONNET_MODEL = "sonnet";

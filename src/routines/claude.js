@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { currentClaudeModel } from "../core/constants.js";
 import { writeJsonFileIfChanged } from "../io/json-store.js";
 import { readFileLines } from "../io/file-lines.js";
 
@@ -32,7 +33,7 @@ export function parseClaudeRoutineJobStatus(text) {
 
 export function claudeRoutineArgs(routine) {
   return [
-    "--model", routine.model, "--effort", routine.thinking, "--dangerously-skip-permissions",
+    "--model", currentClaudeModel(routine.model), "--effort", routine.thinking, "--dangerously-skip-permissions",
     "--append-system-prompt", CLAUDE_ROUTINE_STATUS_RULE,
   ];
 }
