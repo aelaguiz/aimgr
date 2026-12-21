@@ -154,7 +154,7 @@ fs.writeFileSync(${JSON.stringify(root)}+'/'+process.argv[2]+'.json', JSON.strin
     const name = id[0].toLowerCase(), configDir = path.join(root, ".aimgr", "claude-homes", configAlias ? `${name}-alias` : name, ".claude");
     let output = "";
     const result = await (interactiveRunner ? runClaudeCli : runClaudeCliNoninteractive)({ command, userHomeDir: root, homeDir: path.dirname(configDir), configDir, cwd,
-      args: ["--bg", "--name", `aimgr-${id}`, `Run the synthetic owner tool. BG_${id}_CANARY.`, "--dangerously-skip-permissions", "--model", "claude-sonnet-4-6"],
+      args: ["--bg", "--name", `aimgr-${id}`, `Run the synthetic owner tool. BG_${id}_CANARY.`, "--dangerously-skip-permissions", "--model", "claude-sonnet-5-6"],
       env: { ...process.env }, timeoutMs: 30000,
       egressProfile: protectedRoute ? { ...profiles[profileName(name)], profileRef: profileName(name), label: name, socksHost: "127.0.0.1" } : undefined,
       spawnImpl: (command, args, options) => { const child = spawn(command, args, { ...options, stdio: interactiveRunner ? ["ignore", "pipe", "pipe", "ipc"] : options.stdio }); child.stdout.on("data", c => { output += c; }); child.stderr.on("data", c => { output += c; }); return child; },

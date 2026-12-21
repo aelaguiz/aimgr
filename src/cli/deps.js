@@ -49,16 +49,14 @@ export async function loadCommandDefaultDeps(command) {
   }
 
   if (command === "hermes" || command === "rebalance") {
-    const [usage, hermes, openclaw, streams] = await Promise.all([
+    const [usage, hermes, streams] = await Promise.all([
       import("../pool/usage.js"),
       import("../pool/hermes-rebalance.js"),
-      import("../openclaw/config.js"),
       import("../io/streams.js"),
     ]);
     return {
       probeUsageSnapshotsByProviderImpl: usage.probeUsageSnapshotsByProvider,
       rebalanceHermesPoolImpl: hermes.rebalanceHermesPool,
-      readOpenclawAgentsListFromConfigImpl: openclaw.readOpenclawAgentsListFromConfig,
       sleepImpl: streams.sleep,
     };
   }

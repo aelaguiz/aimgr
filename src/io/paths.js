@@ -121,10 +121,6 @@ export function resolveHermesStateDbPath(homeDir, homeId) {
   return path.join(resolveHermesHomePath(homeDir, homeId), "state.db");
 }
 
-export function resolveOpenclawAuthStorePath(homeDir, agentId) {
-  return path.join(homeDir, ".openclaw", "agents", agentId, "agent", "auth-profiles.json");
-}
-
 export function resolveExplicitHermesAuthFilePath(value) {
   const authPath = normalizeAbsolutePath(value);
   if (!authPath) {

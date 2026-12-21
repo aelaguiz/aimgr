@@ -16,7 +16,6 @@ const PUBLIC_COMMAND_STEMS = [
   "aim label rebind",
   "aim login <label>",
   "aim codex login",
-  "aim rebalance openclaw",
   "aim rebalance hermes",
   "aim auth write hermes",
   "aim codex use",

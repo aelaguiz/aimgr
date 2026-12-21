@@ -99,7 +99,7 @@ test("native telemetry positive control and opt-out preserve functional requests
       ANTHROPIC_API_KEY: "sk-ant-api03-synthetic-telemetry-fixture", NODE_EXTRA_CA_CERTS: certPath, API_TIMEOUT_MS: "5000" };
     for (const key of ["DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "DO_NOT_TRACK", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]) delete env[key];
     const result = await exec(mac ? "/opt/aimgr-claude-proxy/darwin_launch" : "/usr/bin/python3", [...(mac ? ["mac_a"] : [helper, "run", "telemetry_mock"]), JSON.stringify({ socksHost: "127.0.0.1", socksPort: socks.port, expectedExits: ["127.0.0.2"] }), "--", process.env.AIMGR_TEST_CLAUDE_BIN,
-      "-p", "Reply with the synthetic marker.", "--model", "claude-sonnet-4-6", "--dangerously-skip-permissions", "--output-format", "json"],
+      "-p", "Reply with the synthetic marker.", "--model", "claude-sonnet-5-6", "--dangerously-skip-permissions", "--output-format", "json"],
     { env: mode === "positive" ? env : nativeProxyEnvironment(env), cwd: home, timeout: 45000, maxBuffer: 128 * 1024 });
     assert.match(result.stdout, /TELEMETRY_MOCK_DONE/);
   }

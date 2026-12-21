@@ -1,5 +1,4 @@
 import { closeRedisRuntime, loadRedisRuntime, writeRedisLocalStateFromView } from "../../coordination/runtime.js";
-import { rebalanceOpenclawPool } from "../../openclaw/rebalance.js";
 import { sanitizeForStatus } from "../../core/sanitize.js";
 
 export async function handleRebalance(context) {
@@ -11,30 +10,12 @@ export async function handleRebalance(context) {
     stdout,
     setExitCode,
     probeUsageSnapshotsByProviderImpl,
-    readOpenclawAgentsListFromConfigImpl,
     rebalanceHermesPoolImpl,
     connectRedisStoreImpl,
   } = context;
   const system = String(positional[1] ?? "").trim().toLowerCase();
   if (!system) {
-    throw new Error("Missing rebalance target. Usage: aim rebalance openclaw | aim rebalance hermes");
-  }
-  if (system === "openclaw") {
-    const runtime = await loadRedisRuntime({ homeDir, connectRedisStoreImpl });
-    try {
-      const rebalanced = await rebalanceOpenclawPool({ ...opts, homeDir, env }, runtime.state, {
-        probeUsageSnapshotsByProviderImpl,
-        readOpenclawAgentsListFromConfigImpl,
-      });
-      writeRedisLocalStateFromView({ homeDir, state: runtime.state, localState: runtime.localState });
-      stdout.write(`${JSON.stringify(sanitizeForStatus({ ok: rebalanced.status !== "blocked", rebalanced }), null, 2)}\n`);
-      if (rebalanced.status === "blocked") {
-        setExitCode(1);
-      }
-    } finally {
-      await closeRedisRuntime(runtime);
-    }
-    return;
+    throw new Error("Missing rebalance target. Usage: aim rebalance hermes");
   }
   if (system === "hermes") {
     const runtime = await loadRedisRuntime({ homeDir, connectRedisStoreImpl });
@@ -52,5 +33,5 @@ export async function handleRebalance(context) {
     }
     return;
   }
-  throw new Error(`Unsupported rebalance target: ${system} (supported: openclaw, hermes).`);
+  throw new Error(`Unsupported rebalance target: ${system} (supported: hermes).`);
 }

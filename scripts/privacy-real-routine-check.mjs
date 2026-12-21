@@ -116,7 +116,7 @@ const server = net.createServer(connection => {
 });
 await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
 const target = new Date(Math.ceil((Date.now() + 35000) / 60000) * 60000);
-const routine = { id, agent: 'claude', provider: 'anthropic', model: 'claude-sonnet-4-6', thinking: 'high',
+const routine = { id, agent: 'claude', provider: 'anthropic', model: 'claude-sonnet-5-6', thinking: 'high',
   calendar: [{ hour: target.getHours(), minute: target.getMinutes() }], cwd, promptFile,
   herdrSession: session, spaceTitleFormat: 'Privacy test {scheduled_local}' };
 const fireKey = buildRoutineFireKey(id, target);

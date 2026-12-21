@@ -152,7 +152,7 @@ test("real native Claude keeps A1/A2/B concurrent and resumes each account throu
     const prompt = `${previous ? "Your final answer must contain two labeled lines: PREVIOUS MARKER (the exact marker printed by the previous turn's Bash command, recalled from this conversation), and NEW OUTPUT (the output of the command below). " : ""}Run this exact Bash command once and report its output: sleep 6; printf '${marker} '; curl -fsS 'https://api.ipify.org?format=json'. Do not do any other work.`;
     const startedAt = Date.now();
     const child = spawn(process.execPath, [cli, "claude", "run", label, "--", "-p", prompt,
-      "--model", "claude-sonnet-4-6", "--output-format", "json", "--dangerously-skip-permissions", "--max-turns", "5",
+      "--model", "claude-sonnet-5-6", "--output-format", "json", "--dangerously-skip-permissions", "--max-turns", "5",
       ...(previous ? ["--resume", previous.sessionId] : [])],
     { cwd, env: nativeEnv(), stdio: ["ignore", "pipe", "pipe"] });
     realChildren.add(child);

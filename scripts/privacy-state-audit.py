@@ -228,9 +228,9 @@ except (OSError,subprocess.SubprocessError):result['nativeBuild']=False
         if args.private_claude_temp:env['CLAUDE_CODE_TMPDIR']=str(os_home/'tmp')
         if telemetry_off:
             env.update(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',DISABLE_TELEMETRY='1',DISABLE_ERROR_REPORTING='1')
-        command=[args.claude,'-p','Reply AUDIT_OK. Do not use tools.','--model','claude-sonnet-4-6','--output-format','json']
+        command=[args.claude,'-p','Reply AUDIT_OK. Do not use tools.','--model','claude-sonnet-5-6','--output-format','json']
         if args.exercise_tools:
-            command=[args.claude,'-p','Use Bash to perform the synthetic native workflow test, then reply AUDIT_OK.','--model','claude-sonnet-4-6','--output-format','json','--dangerously-skip-permissions']
+            command=[args.claude,'-p','Use Bash to perform the synthetic native workflow test, then reply AUDIT_OK.','--model','claude-sonnet-5-6','--output-format','json','--dangerously-skip-permissions']
     before=inventory(os_home)+[dict(x,path='APP/'+x['path']) for x in inventory(app_home)]
     if args.sandbox_profile:
         command=['/usr/bin/sandbox-exec','-f',args.sandbox_profile]+command

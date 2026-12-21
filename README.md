@@ -311,7 +311,6 @@ separate columns, so a recently changed session is not automatically called live
 Target projections:
 
 ```bash
-aim rebalance openclaw
 aim rebalance hermes
 aim auth write hermes <label> --auth-file <abs-path>
 aim codex use [label]
@@ -1299,7 +1298,7 @@ Other local target files include:
 - Prime: `~/.prime/agent/auth.json` (non-secret external descriptors for managed providers)
 - AIM rollback: `~/.aimgr/backups/harness-auth/` (one private displaced native entry per target/provider)
 - Hermes: explicit `auth.json` paths
-- OpenClaw: configured agent auth stores and session metadata
+- OpenClaw owns its credentials, models and sessions. AI Manager can read session usage.
 
 ## Development
 

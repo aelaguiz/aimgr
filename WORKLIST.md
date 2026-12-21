@@ -4,6 +4,8 @@ Open development work is tracked in [GitHub Issues](https://github.com/aelaguiz/
 
 ## Current work
 
+- **[Remove OpenClaw sync](https://github.com/aelaguiz/aimgr/issues/112).** AI Manager leaves OpenClaw models, sessions and login files alone.
+
 - **[Default to Opus 5.6 across AI Manager](https://github.com/aelaguiz/aimgr/issues/110).** Personal, Poker Skill and Cratejoy launches share the same Claude Code defaults. Explicit model IDs remain available.
 
 - **[Record one-shot Claude helpers in Token Usage](https://pods.fun.country/#/thing/ST-21323).** `aim claude run -- -p --model opus --effort medium` picks a subscription and records the native launch through the ordinary supervisor. The caller keeps control of permission flags. [CLI checks](test/cli/claude-route-selection.test.js) cover the three model aliases and an exhausted pool. Manual Claude and Codex routine dispatches preserve a verified initiating session in their private receipt before Herdr starts the worker, using the existing local-process and SSH command bindings. A staged Claude account transfer keeps the original session ID in its local launch record even when native options end at `--`. [Launch checks](test/launch-evidence.test.js) distinguish a transfer from resuming the same session.
