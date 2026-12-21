@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import test from "node:test";
-import { retainClaudeLaunchFiles, retireClaudeLaunchFiles, hasRetainedClaudeLaunchFiles } from "../../src/privacy/claude-launch-retention.js";
+import { retainClaudeLaunchFiles, retireClaudeLaunchFiles, retireClaudeLaunchFilesBounded, hasRetainedClaudeLaunchFiles } from "../../src/privacy/claude-launch-retention.js";
 
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aim-retention-")));
@@ -77,4 +77,19 @@ test("unpublished receipt fragments do not block subsequent launches", t => {
   const f = fixture(t); retainClaudeLaunchFiles(f);
   fs.writeFileSync(path.join(path.dirname(f.configDir), ".privacy-launches", crypto.randomUUID() + ".json.pending"), '{"schema":', { mode: 0o600 });
   retireClaudeLaunchFiles(f); assert.equal(hasRetainedClaudeLaunchFiles(f.configDir), false);
+});
+
+test("overlapping cleanups of the same launches all finish", async t => {
+  const f = fixture(t), before = fs.readdirSync(path.dirname(f.settings));
+  for (let i = 0; i < 40; i += 1) {
+    const settings = path.join(path.dirname(f.settings), `.aim-claude-settings-${crypto.randomUUID()}.json`);
+    fs.writeFileSync(settings, "{}", { mode: 0o600 });
+    const scratch = fs.mkdtempSync(path.join(f.configDir, ".aim-private-runtime-"));
+    fs.writeFileSync(path.join(scratch, "file"), "");
+    retainClaudeLaunchFiles({ configDir: f.configDir, settings, scratch });
+  }
+  await Promise.all(Array.from({ length: 4 }, () => retireClaudeLaunchFilesBounded(f)));
+  assert.equal(hasRetainedClaudeLaunchFiles(f.configDir), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(f.settings)), [...before, ".privacy-launches"].sort());
+  assert.deepEqual(fs.readdirSync(f.configDir), [path.basename(f.scratch)]);
 });

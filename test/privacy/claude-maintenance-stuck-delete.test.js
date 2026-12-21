@@ -43,12 +43,14 @@ test("a delete that never returns frees the account while a slow maintenance run
 
   const file = name => path.join(homeDir, name);
   fs.writeFileSync(file("block.mjs"), `import fs from "node:fs";
-const unlink = fs.unlinkSync;
-fs.unlinkSync = target => {
-  if (target !== ${JSON.stringify(settings)}) return unlink(target);
-  fs.writeFileSync(${JSON.stringify(file("blocked"))}, String(process.pid));
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
-};`);
+for (const name of ["unlinkSync", "rmSync"]) {
+  const original = fs[name];
+  fs[name] = (target, ...rest) => {
+    if (target !== ${JSON.stringify(settings)}) return original(target, ...rest);
+    fs.writeFileSync(${JSON.stringify(file("blocked"))}, String(process.pid));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+  };
+}`);
   fs.writeFileSync(file("maintain.mjs"), `import fs from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { maintainLocalClaudeCredential } from ${JSON.stringify(source("credentials/claude-local-maintenance.js"))};
