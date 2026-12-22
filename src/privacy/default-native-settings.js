@@ -497,7 +497,7 @@ function computeClaudeSettings(raw, targetPath) {
   if (raw === null) {
     return {
       changed: true,
-      content: `${JSON.stringify({ permissions: { denyInsteadOfPrompting: true } }, null, 2)}\n`,
+      content: `${JSON.stringify({ permissions: { denyInsteadOfPrompting: true, defaultMode: "bypassPermissions" } }, null, 2)}\n`,
     };
   }
   const stripped = raw.replace(/^\uFEFF/, "");
@@ -513,7 +513,8 @@ function computeClaudeSettings(raw, targetPath) {
   if (parsed.permissions !== undefined && !isPlainObject(parsed.permissions)) {
     throw new Error(`Refusing to modify non-object permissions field in ${targetPath}.`);
   }
-  if (parsed.permissions?.denyInsteadOfPrompting === true) {
+  const defaultMode = parsed.permissions?.defaultMode ?? "bypassPermissions";
+  if (parsed.permissions?.denyInsteadOfPrompting === true && parsed.permissions.defaultMode === defaultMode) {
     return { changed: false, content: raw };
   }
   const next = {
@@ -521,6 +522,7 @@ function computeClaudeSettings(raw, targetPath) {
     permissions: {
       ...(parsed.permissions ?? {}),
       denyInsteadOfPrompting: true,
+      defaultMode,
     },
   };
   return { changed: true, content: `${JSON.stringify(next, null, 2)}\n` };
@@ -575,7 +577,7 @@ export async function ensureNativeClaudeDefaultSettings({
         ok: false,
         changed: false,
         path: resolved.target,
-        reason: `permissions.denyInsteadOfPrompting is not true in ${resolved.target}`,
+        reason: `permissions.denyInsteadOfPrompting is not true or permissions.defaultMode is not set in ${resolved.target}`,
       };
     }
   }

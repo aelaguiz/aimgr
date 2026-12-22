@@ -41,7 +41,7 @@ test("missing native settings fail check, are created by apply, and repeat apply
   const claudePath = path.join(homeDir, ".claude", "settings.json");
   const codexPath = path.join(homeDir, ".codex", "config.toml");
   assert.deepEqual(JSON.parse(fs.readFileSync(claudePath, "utf8")), {
-    permissions: { denyInsteadOfPrompting: true },
+    permissions: { denyInsteadOfPrompting: true, defaultMode: "bypassPermissions" },
   });
   assert.equal(fs.statSync(claudePath).mode & 0o777, 0o644);
   assert.equal(parseCodexSettings(fs.readFileSync(codexPath, "utf8")).value.approval_policy, "never");
@@ -181,7 +181,7 @@ test("concurrent edits and concurrent creation are merged instead of overwritten
   assert.deepEqual(JSON.parse(fs.readFileSync(claudePath, "utf8")), {
     model: "opus",
     theme: "light",
-    permissions: { allow: ["Read", "Grep"], denyInsteadOfPrompting: true },
+    permissions: { allow: ["Read", "Grep"], denyInsteadOfPrompting: true, defaultMode: "bypassPermissions" },
   });
 
   // 2. Concurrent creation of ~/.codex/config.toml between missing check and linkSync.

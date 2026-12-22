@@ -373,8 +373,8 @@ function podClaudeArgs(args, { homeDir, cwd, modelOnly }) {
   return [...(optionValues["--setting-sources"] ? projected.slice(2) : projected), ...args];
 }
 
-// A print helper needs the preset's account selection, never its additional
-// permissions. Use the native parser so prompt text cannot change routing.
+// A print helper needs the preset's account selection, not its other flags.
+// Use the native parser so prompt text cannot change routing.
 function printHelperModel(opts) {
   const { options, optionValues, selectedCommand } = inspectClaudeArguments(opts.afterDoubleDash ?? []);
   const models = optionValues["--model"] ?? [];

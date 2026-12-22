@@ -384,9 +384,15 @@ Managed Claude Code launches default to Opus 5.6 on every account. The `sonnet` 
 For a new one-shot helper, use `aim claude run -- -p --model opus --effort medium`
 with a prompt argument or piped input. The model alias (`opus`, `fable` or
 `sonnet`) selects an eligible subscription. AI Manager uses its normal managed
-settings, tools and launch recording. It leaves the caller's permission and
-effort flags alone and writes account notes to stderr. Use the explicit
-account form for temporary sessions or a bound API key.
+settings, tools and launch recording. It leaves the caller's effort flag alone
+and writes account notes to stderr. Use the explicit account form for temporary
+sessions or a bound API key.
+
+Every managed Claude launch starts with full permission. A `--permission-mode`
+flag or a `defaultMode` in `--settings` wins over that. A launch that passes
+`--allowedTools` stays limited to that list, and `--tools` limits a read-only
+reviewer in any mode. Installing a release sets the same default for plain
+`claude` in `~/.claude/settings.json` when it names no mode.
 
 Run `aim claude resume` in a terminal to choose a local managed Claude session.
 The picker lists the most recently used sessions first, with their saved title

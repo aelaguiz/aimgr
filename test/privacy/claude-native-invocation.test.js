@@ -151,7 +151,7 @@ test("a native headless JSON invocation keeps the exact Codex parent in supervis
     requiredHooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "/usr/bin/true" }] }] },
   });
   try {
-    assert.deepEqual(f.composed().permissions, { denyInsteadOfPrompting: true });
+    assert.deepEqual(f.composed().permissions, { denyInsteadOfPrompting: true, defaultMode: "bypassPermissions" });
     assert.equal(f.composed().disableAllHooks, true);
     assert.deepEqual(f.composed().enabledPlugins, {});
     assert.equal(f.composed().enableAllProjectMcpServers, false);

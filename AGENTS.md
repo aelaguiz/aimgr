@@ -12,6 +12,10 @@ issues before filing so each problem has one current discussion. Reference
 documents hold the evidence and design; their follow-up work belongs in issues.
 Choose a helper's model and thinking level with `$model-routing` when you start it. A session Amir starts through `aim` keeps the setting he gave it.
 
+## A change that stops someone
+
+If your change can make someone else's work stop, wait or ask, have one reader who didn't write it answer two questions before it lands: who does this stop on an ordinary day, and when did its absence last hurt someone? With no such day and no words of Amir's, leave it out. Taking a stop out needs no reader. For three days in December Claude started without one flag. Its built-in judge refused 126 ordinary steps, and a tax form Amir had already approved sat unsent for five days.
+
 ## Privacy investigations and test identities
 
 The [Claude and Codex privacy inventory](docs/AI_APP_PRIVACY_INVENTORY.md) is the
