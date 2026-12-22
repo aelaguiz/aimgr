@@ -918,6 +918,22 @@ Codex configuration and supplies permissions and other settings; use a custom
 profile for jobs that need different permissions. The routine explicitly sets
 the model/reasoning and uses AIM-selected ChatGPT account authentication.
 
+Every routine may run for two hours. Give a longer job its own limit with
+`timeLimitMinutes`; routines without it keep two hours. A run past its limit is
+stopped (Codex) or flagged and left open (Claude and Prime).
+
+Nobody watches a scheduled run's terminal, so set `notifyCommand` to tell the
+job's owner when a run passes its limit or stops on a failure. It is a command
+and its arguments, run in the routine's `cwd` with the message on standard input:
+
+```yaml
+    timeLimitMinutes: 240
+    notifyCommand: [/Users/you/workspace/project/tell-owner, build-team, "-"]
+```
+
+AIM tries it up to three times and records the outcome as `ownerNotice` in the
+receipt. A run stopped with Ctrl-C or a termination signal sends nothing.
+
 For an installed DeepSeek Codex profile, set `provider: deepseek`,
 `profile: dsflash`, `model: deepseek-flash`, and `thinking: high`. This lane
 uses the profile's existing DeepSeek API credential and does not select or
@@ -990,8 +1006,8 @@ model, transcript path, prompt hash, turn status, and interactive exit. Native
 `UserPromptSubmit` and `Stop`/`StopFailure` hooks observe the scheduled turn.
 Later messages and background notifications do not invalidate the prompt.
 Completion or a native API failure releases the job's overlap lock while the
-interactive session stays available. Observation errors and the two-hour
-observation deadline flag attention without terminating Claude; an unsettled
+interactive session stays available. Observation errors and the job's time
+limit flag attention without terminating Claude; an unsettled
 job keeps its overlap lock until it settles or its UI exits. Failed occurrences
 are never automatically replayed. Hook details follow the
 [official Claude hooks reference](https://code.claude.com/docs/en/hooks).
@@ -1001,8 +1017,8 @@ beside them as `<fire-key>.codex.jsonl`. Receipts include the chosen account,
 session ID, prompt hash, usage, completion status, and interactive resume exit.
 Codex prompt admission is recorded from `turn.started`; completion requires
 `turn.completed` plus a successful process exit. Failures after admission need
-attention and are never automatically replayed. Execution times out after two
-hours and stops the job's process group. A failed interactive resume preserves
+attention and are never automatically replayed. Execution stops at the
+job's time limit (two hours unless set) with its process group. A failed interactive resume preserves
 the completed task's result and records that the follow-up UI needs attention.
 
 All three agents share duplicate prevention, per-job overlap protection, and the

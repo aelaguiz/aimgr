@@ -2,6 +2,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createConnection } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import lockfile from "proper-lockfile";
 import {
@@ -115,6 +116,7 @@ function configuredReceipt(routine) {
     thinking: routine.thinking,
     herdrSession: routine.herdrSession,
     spaceTitleFormat: routine.spaceTitleFormat,
+    timeLimitMinutes: routine.timeLimitMinutes,
   };
 }
 
@@ -351,7 +353,9 @@ const BOOTSTRAP_LOCK_WAIT_MS = 60_000;
 const ACCOUNT_SELECTION_TIMEOUT_MS = 60_000;
 const PIN_TIMEOUT_MS = 120_000;
 const PROMPT_ADMISSION_TIMEOUT_MS = 30_000;
-const INITIAL_TURN_TIMEOUT_MS = 2 * 60 * 60 * 1_000;
+const NOTIFY_ATTEMPTS = 3;
+const NOTIFY_RETRY_MS = 20_000;
+const NOTIFY_TIMEOUT_MS = 60_000;
 // How long a scheduled Claude session may sit idle after a turn before AIM
 // stops it and releases the account (Amir, 2026-09-24). Unattended jobs went at
 // most 29 minutes between transcript writes while their background agents ran.
@@ -749,6 +753,8 @@ function startStreaming(command, args, {
       error: null,
     }));
   });
+  // A command may exit without reading its input; its exit code is the result.
+  child.stdin?.on?.("error", () => {});
   if (stdinText !== null) child.stdin?.end(stdinText);
   else child.stdin?.end();
   return { child, result, isSettled: () => settled };
@@ -837,6 +843,49 @@ function privateTimeout(context, key, fallback) {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
+function initialTurnTimeoutMs(context, routine) {
+  return privateTimeout(context, "initialTurnMs", routine.timeLimitMinutes * 60_000);
+}
+
+// Nobody watches a scheduled run's terminal, so a run that stops short tells
+// its owner through the routine's own command, which gets the message on stdin.
+// Returns what happened for the receipt; a failed notice never changes the run.
+async function notifyRoutineOwner({ context, routine, receipt, stopped }) {
+  if (!routine.notifyCommand) return null;
+  const [command, ...args] = routine.notifyCommand;
+  const message = [
+    `AI Manager: the scheduled agent ${routine.id} ${stopped
+      ? "stopped before it finished"
+      : "needs attention and is still open"}.`,
+    `Reason: ${receipt.error}`,
+    `Started: ${receipt.actualStart}. Terminal: ${receipt.herdr?.title ?? "none"}.`,
+    `Receipt on ${os.hostname()}: ${receipt.receiptPath}`,
+    ...(stopped ? ["Work it started elsewhere, such as a build, may still be going. Check what it left unfinished."] : []),
+  ].join("\n");
+  let error = null;
+  for (let attempt = 1; attempt <= NOTIFY_ATTEMPTS; attempt += 1) {
+    try {
+      const result = await runStreaming(command, args, {
+        cwd: routine.cwd,
+        env: context.env,
+        stdinText: `${message}\n`,
+        stdout: context.stdout,
+        stderr: context.stderr ?? process.stderr,
+        timeoutMs: NOTIFY_TIMEOUT_MS,
+      });
+      if (result.status === 0 && !result.timedOut) return { status: "sent", attempts: attempt, at: new Date().toISOString() };
+      error = result.timedOut
+        ? `${command} took longer than ${NOTIFY_TIMEOUT_MS}ms.`
+        : `${command} exited ${result.status}: ${(result.stderr || result.stdout).trim()}`;
+    } catch (caught) {
+      error = caught;
+    }
+    if (attempt < NOTIFY_ATTEMPTS) await lifecycleSleep(context, NOTIFY_RETRY_MS);
+  }
+  context.stderr?.write?.(`AIM routine ${routine.id} could not tell its owner: ${safeError(error)}\n`);
+  return { status: "failed", attempts: NOTIFY_ATTEMPTS, error: safeError(error), at: new Date().toISOString() };
+}
+
 function lifecycleSleep(context, milliseconds) {
   const sleepImpl = context.routineSleepImpl
     ?? ((delay) => new Promise((resolve) => setTimeout(resolve, delay)));
@@ -902,8 +951,8 @@ async function waitForPromptAdmission({ context, sessionPath, baselineSha256, ef
   throw new Error(`Routine prompt admission was not proven within ${timeoutMs}ms.${detail}`);
 }
 
-async function waitForInitialTurnSettlement({ context, sessionPath, effectiveSha256, tui }) {
-  const timeoutMs = privateTimeout(context, "initialTurnMs", INITIAL_TURN_TIMEOUT_MS);
+async function waitForInitialTurnSettlement({ context, routine, sessionPath, effectiveSha256, tui }) {
+  const timeoutMs = initialTurnTimeoutMs(context, routine);
   const pollMs = privateTimeout(context, "pollMs", LIFECYCLE_POLL_MS);
   const deadline = Date.now() + timeoutMs;
   let lastReadError = null;
@@ -999,6 +1048,17 @@ export async function executeRoutineWorker(context) {
   let codexInvocation = null;
   let promptSubmissionStarted = false;
   let ownershipReleased = false;
+  // Runs alongside the session, so a slow notice never delays reading or
+  // closing it. The receipt gets the outcome as soon as it is known.
+  const tellOwner = async ({ stopped }) => {
+    try {
+      const ownerNotice = await notifyRoutineOwner({ context, routine, receipt, stopped });
+      if (ownerNotice) receipt = writeReceipt(receiptPath, { ...receipt, ownerNotice });
+    } catch (error) {
+      context.stderr?.write?.(`AIM routine ${routineId} could not record its notice: ${safeError(error)}\n`);
+    }
+  };
+  let ownerTold = null;
   const releaseRoutineOwnership = () => {
     if (ownershipReleased) return;
     releaseOwnership(lockPath, token);
@@ -1055,7 +1115,7 @@ export async function executeRoutineWorker(context) {
         let settled = false;
         const readNewEvents = createClaudeRoutineEventReader(eventsPath);
         let observerError = null;
-        const timeoutMs = privateTimeout(context, "initialTurnMs", INITIAL_TURN_TIMEOUT_MS);
+        const timeoutMs = initialTurnTimeoutMs(context, routine);
         const deadline = Date.now() + timeoutMs;
         let timedOut = false;
         let lastTurnEnd = null;
@@ -1115,6 +1175,7 @@ export async function executeRoutineWorker(context) {
                 ...receipt, outcome: "needs_attention", needsAttention: true,
                 error: `Claude initial turn has not settled after ${timeoutMs}ms. The interactive session remains available.`,
               });
+              ownerTold = tellOwner({ stopped: false });
             }
             if (settled && !parked && lastTurnEnd) {
               const reason = claudeParkReason(lastTurnEnd, personJoined, turnOpen);
@@ -1184,6 +1245,7 @@ export async function executeRoutineWorker(context) {
         closeSpace = parked?.reason === "done" && !personJoined && !needsAttention;
         return { status: needsAttention ? 1 : 0, signal: null };
       } });
+      await ownerTold;
       // Only after the account is handed back and the receipt is final.
       if (closeSpace) receipt = closeRoutineSpace({ routine, receiptPath, receipt, context });
       return receipt;
@@ -1229,7 +1291,7 @@ export async function executeRoutineWorker(context) {
         stdout: context.stdout,
         stderr: context.stderr ?? process.stderr,
         spawnImpl: context.spawnImpl,
-        timeoutMs: privateTimeout(context, "initialTurnMs", INITIAL_TURN_TIMEOUT_MS),
+        timeoutMs: initialTurnTimeoutMs(context, routine),
         killGraceMs: privateTimeout(context, "killGraceMs", 5_000),
         onEvent(event) {
           if (event.type === "thread.started") {
@@ -1474,6 +1536,7 @@ export async function executeRoutineWorker(context) {
 
     const settlement = await waitForInitialTurnSettlement({
       context,
+      routine,
       sessionPath: liveProfile.sessionPath,
       effectiveSha256,
       tui,
@@ -1564,6 +1627,11 @@ export async function executeRoutineWorker(context) {
       }
     }
     releaseRoutineOwnership();
+    // A signal means someone stopped the run on purpose. A finished job whose
+    // follow-up terminal failed did its work.
+    if (receipt.outcome !== "completed" && !/interrupted by SIG(INT|TERM)/.test(receipt.error)) {
+      ownerTold = tellOwner({ stopped: !tui?.isRunning() });
+    }
     if (tui) {
       const promptAdmitted = Boolean(receipt.prompt?.admittedAt);
       if (!promptAdmitted) {
@@ -1583,6 +1651,7 @@ export async function executeRoutineWorker(context) {
         },
       });
     }
+    await ownerTold;
     throw error;
   } finally {
     try { if (codexInvocation) await codexInvocation.close(); }

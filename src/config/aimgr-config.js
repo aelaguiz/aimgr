@@ -36,6 +36,8 @@ function normalizeRoutineStorageMap(value) {
       thinking: definition.thinking,
       herdrSession: definition.herdrSession,
       spaceTitleFormat: definition.spaceTitleFormat,
+      ...(Object.hasOwn(definition, "timeLimitMinutes") ? { timeLimitMinutes: definition.timeLimitMinutes } : {}),
+      ...(Object.hasOwn(definition, "notifyCommand") ? { notifyCommand: definition.notifyCommand } : {}),
     };
   }
   return normalized;
