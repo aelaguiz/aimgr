@@ -707,10 +707,12 @@ function startStreaming(command, args, {
   spawnImpl = spawn,
   timeoutMs = null,
   abandonOnTimeout = false,
+  detached = false,
 } = {}) {
   const child = spawnImpl(command, args, {
     cwd,
     env,
+    detached,
     stdio: ["pipe", "pipe", "pipe"],
   });
   let output = "";
@@ -856,6 +858,20 @@ function initialTurnTimeoutMs(context, routine) {
   return privateTimeout(context, "initialTurnMs", routine.timeLimitMinutes * 60_000);
 }
 
+// What kills a run often takes its terminal a moment later. Until the returned
+// function is called, neither a termination signal nor output to a terminal
+// that has gone ends the worker.
+function surviveTermination(onSignal = () => {}) {
+  const ignoreLostTerminal = () => {};
+  const handlers = ["SIGTERM", "SIGHUP"].map((name) => [name, () => onSignal(name)]);
+  for (const [name, handler] of handlers) process.on(name, handler);
+  for (const stream of [process.stdout, process.stderr]) stream.on("error", ignoreLostTerminal);
+  return () => {
+    for (const [name, handler] of handlers) process.removeListener(name, handler);
+    for (const stream of [process.stdout, process.stderr]) stream.removeListener("error", ignoreLostTerminal);
+  };
+}
+
 // Nobody watches a scheduled run's terminal, so a run that stops short tells
 // its owner through the routine's own command, which gets the message on stdin.
 // Returns what happened for the receipt; a failed notice never changes the run.
@@ -884,6 +900,8 @@ async function notifyRoutineOwner({ context, routine, receipt, stopped }) {
         stderr: context.stderr ?? process.stderr,
         timeoutMs,
         abandonOnTimeout: true,
+        // Its own session, so losing the run's terminal can't take it down too.
+        detached: true,
       });
       if (result.status === 0 && !result.timedOut) return { status: "sent", attempts: attempt, at: new Date().toISOString() };
       error = result.timedOut
@@ -1063,6 +1081,7 @@ export async function executeRoutineWorker(context) {
   // Runs alongside the session, so a slow notice never delays reading or
   // closing it. The receipt gets the outcome as soon as it is known.
   let ownerTold = null;
+  let stopSurviving = null;
   const tellOwner = async ({ stopped }) => {
     try {
       const ownerNotice = await notifyRoutineOwner({ context, routine, receipt, stopped });
@@ -1115,7 +1134,13 @@ export async function executeRoutineWorker(context) {
         // AIM stops a finished or abandoned session through the same cancellation
         // path as a lost lease, so the supervisor saves and the account is released.
         const parkController = new AbortController();
-        const claudeSignal = launch.signal ? AbortSignal.any([launch.signal, parkController.signal]) : parkController.signal;
+        const killController = new AbortController();
+        let killedBy = null;
+        stopSurviving = surviveTermination((name) => {
+          killedBy ??= name;
+          killController.abort();
+        });
+        const claudeSignal = AbortSignal.any([launch.signal, parkController.signal, killController.signal].filter(Boolean));
         const interactiveExit = Promise.resolve().then(() => (context.runClaudeCliImpl ?? runClaudeCli)({
           ...interactiveLaunch,
           launchKind: receipt.manual ? "manual_routine" : "scheduled_job",
@@ -1235,7 +1260,9 @@ export async function executeRoutineWorker(context) {
           ...(settled ? {} : {
             outcome: promptSubmissionStarted ? "needs_attention" : "failed_before_prompt",
             initialTurn: { status: promptSubmissionStarted ? "uncertain" : "not_started", settledAt: new Date().toISOString() },
-            error: safeError(observerError ?? ended?.error ?? new Error("Claude exited before the scheduled turn settled.")),
+            error: safeError(observerError ?? ended?.error ?? new Error(killedBy
+              ? `Claude routine interrupted by ${killedBy}.`
+              : "Claude exited before the scheduled turn settled.")),
             completedAt: new Date().toISOString(),
           }),
           needsAttention, exitCode: needsAttention ? 1 : 0,
@@ -1247,8 +1274,8 @@ export async function executeRoutineWorker(context) {
           },
         });
         releaseRoutineOwnership();
-        // Someone who typed into the session or signalled it already knows.
-        const stoppedByPerson = !parked && !launch.signal?.aborted && ["SIGINT", "SIGTERM"].includes(ended?.signal);
+        // Someone who typed into the session or pressed Ctrl-C already knows.
+        const stoppedByPerson = !parked && !launch.signal?.aborted && !killedBy && ended?.signal === "SIGINT";
         if (receipt.outcome !== "completed" && !ownerTold && !personJoined && !stoppedByPerson) {
           ownerTold = tellOwner({ stopped: true });
         }
@@ -1617,6 +1644,7 @@ export async function executeRoutineWorker(context) {
     });
     return receipt;
   } catch (error) {
+    if (!tui?.isRunning()) stopSurviving ??= surviveTermination();
     if (nativeTurn) {
       nativeTurn.stop(error);
       await nativeTurn.result;
@@ -1644,9 +1672,10 @@ export async function executeRoutineWorker(context) {
       }
     }
     releaseRoutineOwnership();
-    // A signal means someone stopped the run on purpose. A finished job whose
-    // follow-up terminal failed did its work.
-    if (receipt.outcome !== "completed" && !/interrupted by SIG(INT|TERM)/.test(receipt.error)) {
+    // Ctrl-C comes from someone at the run's own terminal, who already knows. Any
+    // other signal can come from something that never meant to stop this run. A
+    // finished job whose follow-up terminal failed did its work.
+    if (receipt.outcome !== "completed" && !/interrupted by SIGINT/.test(receipt.error)) {
       ownerTold ??= tellOwner({ stopped: !tui?.isRunning() });
     }
     if (tui) {
@@ -1682,6 +1711,7 @@ export async function executeRoutineWorker(context) {
     releaseRoutineOwnership();
     // Last, so a slow notice holds nothing another run needs.
     await ownerTold;
+    stopSurviving?.();
     }
   }
 }

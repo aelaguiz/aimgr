@@ -1124,7 +1124,7 @@ test("a notice that never gets through is recorded and leaves the run's own resu
   assert.match(saved.error, /exceeded/);
 });
 
-test("a finished run and one someone stopped send no notice", async () => {
+test("a finished run and one stopped with Ctrl-C send no notice", async () => {
   for (const interrupt of [false, true]) {
     const home = mkTempHome();
     const notice = notifyFixture(home);
@@ -1134,9 +1134,9 @@ test("a finished run and one someone stopped send no notice", async () => {
     context.routineTimeouts.initialTurnMs = 5_000;
     const worker = executeRoutineWorker(context);
     if (interrupt) {
-      const rejected = assert.rejects(worker, /interrupted by SIGTERM/);
+      const rejected = assert.rejects(worker, /interrupted by SIGINT/);
       await waitUntil(() => JSON.parse(fs.readFileSync(receipt.receiptPath)).outcome === "prompt_admitted", "prompt was not admitted");
-      process.emit("SIGTERM");
+      process.emit("SIGINT");
       await rejected;
     } else {
       await waitUntil(() => runtime.calls.length === 2, "Codex TUI did not open");
@@ -1146,6 +1146,42 @@ test("a finished run and one someone stopped send no notice", async () => {
     assert.equal(fs.existsSync(notice.count), false);
   }
 });
+
+for (const signal of ["SIGTERM", "SIGHUP"]) {
+  test(`a run killed by ${signal} tells its owner once, even as its terminal goes away`, async () => {
+    for (const agent of ["codex", "claude"]) {
+      const home = mkTempHome();
+      const notice = notifyFixture(home, { failures: 1 });
+      const definition = (agent === "codex" ? codexDefinition : claudeDefinition)(home, { notifyCommand: notice.notifyCommand });
+      const { receipt } = await prepareQueuedWorker(home, definition);
+      const runtime = agent === "codex" ? makeCodexRuntime(home, CODEX_HANG) : makeClaudeRuntime(home);
+      const context = (agent === "codex" ? workerContext : claudeWorkerContext)(home, receipt, runtime);
+      context.routineTimeouts.initialTurnMs = 5_000;
+      const listenersBefore = ["SIGTERM", "SIGHUP"].map((name) => process.listenerCount(name));
+      let guardedDuringNotice = false;
+      context.routineSleepImpl = async () => {
+        if (fs.existsSync(notice.count)) {
+          guardedDuringNotice = process.listenerCount("SIGHUP") > listenersBefore[1];
+          process.emit("SIGHUP");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      };
+      const worker = executeRoutineWorker(context);
+      const ended = agent === "codex" ? assert.rejects(worker, new RegExp(`interrupted by ${signal}`)) : worker;
+      if (agent === "claude") {
+        await waitUntil(() => runtime.active, "Claude UI did not start");
+        runtime.emit("UserPromptSubmit", { promptSha256: receipt.prompt.effectiveSha256 });
+      }
+      await waitUntil(() => JSON.parse(fs.readFileSync(receipt.receiptPath)).outcome === "prompt_admitted", "prompt was not admitted");
+      process.emit(signal);
+      await ended;
+      assert.match(fs.readFileSync(notice.file, "utf8"), new RegExp(`demo stopped before it finished[^]*interrupted by ${signal}`));
+      assert.equal(JSON.parse(fs.readFileSync(receipt.receiptPath)).ownerNotice.attempts, 2);
+      assert.equal(guardedDuringNotice, true);
+      assert.deepEqual(["SIGTERM", "SIGHUP"].map((name) => process.listenerCount(name)), listenersBefore);
+    }
+  });
+}
 
 test("Codex resume failure preserves the completed job and records the TUI error", async () => {
   const home = mkTempHome();

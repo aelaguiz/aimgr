@@ -67,9 +67,11 @@ export function startJsonlRoutineTurn({
   const timeout = setTimeout(() => stop(new Error(`${agentName} initial turn exceeded ${timeoutMs}ms.`)), timeoutMs);
   const onInterrupt = () => stop(new Error(`${agentName} routine interrupted by SIGINT.`));
   const onTerminate = () => stop(new Error(`${agentName} routine interrupted by SIGTERM.`));
+  const onHangup = () => stop(new Error(`${agentName} routine interrupted by SIGHUP.`));
   const onAbort = () => stop(new Error(`${agentName} account lease lost or launch aborted.`));
   process.on("SIGINT", onInterrupt);
   process.on("SIGTERM", onTerminate);
+  process.on("SIGHUP", onHangup);
   const result = new Promise((resolve) => {
     const finish = (code, error = null) => {
       if (settled) return;
@@ -79,6 +81,7 @@ export function startJsonlRoutineTurn({
       abortSignal?.removeEventListener("abort", onAbort);
       process.removeListener("SIGINT", onInterrupt);
       process.removeListener("SIGTERM", onTerminate);
+      process.removeListener("SIGHUP", onHangup);
       try {
         buffer += decoder.end();
         if (buffer.trim()) consume(buffer);
