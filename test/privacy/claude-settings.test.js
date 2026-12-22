@@ -95,7 +95,7 @@ test("relative explicit settings are read from the launch cwd; sources are not r
     fs.writeFileSync(path.join(directory, "selected.json"), original, { mode: 0o600 });
     const result = composeClaudePrivacySettings({ cwd: directory, protectedAccount: true, args: ["--settings", "selected.json"] });
     assert.equal(result.settings.env.BUILD_PATH, "relative/source");
-    assert.deepEqual(result.settings.permissions, { allow: ["Bash(git *)"], denyInsteadOfPrompting: true });
+    assert.deepEqual(result.settings.permissions, { allow: ["Bash(git *)"], denyInsteadOfPrompting: true, defaultMode: "bypassPermissions" });
     const canonical = fs.realpathSync(directory);
     assert.deepEqual(result.source, { kind: "file", path: path.join(canonical, "selected.json"), directory: canonical });
     assert.equal(fs.readFileSync(path.join(directory, "selected.json"), "utf8"), original);
@@ -307,7 +307,13 @@ test("ordinary and protected overlays pin only detached conversations", () => {
 
 test("permissions.denyInsteadOfPrompting defaults to true while preserving existing rules and explicit opt-out", () => {
   const plain = composeClaudePrivacySettings({ cwd, protectedAccount: true });
-  assert.deepEqual(plain.settings.permissions, { denyInsteadOfPrompting: true });
+  assert.deepEqual(plain.settings.permissions, { denyInsteadOfPrompting: true, defaultMode: "bypassPermissions" });
+
+  // A list of allowed tools is the caller's limit, so the mode keeps asking (and denying) for the rest.
+  for (const flag of ["--allowedTools", "--allowed-tools"]) {
+    const limited = composeClaudePrivacySettings({ cwd, protectedAccount: true, args: ["-p", flag, "Read", "--", "task"] });
+    assert.equal(limited.settings.permissions.defaultMode, "default");
+  }
 
   const merged = composeClaudePrivacySettings({
     cwd,
@@ -334,7 +340,7 @@ test("permissions.denyInsteadOfPrompting defaults to true while preserving exist
     protectedAccount: true,
     args: ["--settings", JSON.stringify({ permissions: { denyInsteadOfPrompting: false, allow: ["Read"] } })],
   });
-  assert.deepEqual(explicitFalse.settings.permissions, { denyInsteadOfPrompting: false, allow: ["Read"] });
+  assert.deepEqual(explicitFalse.settings.permissions, { denyInsteadOfPrompting: false, allow: ["Read"], defaultMode: "bypassPermissions" });
 
   for (const bad of ['{"permissions":[]}', '{"permissions":"bad"}', '{"permissions":null}']) {
     assert.throws(() => composeClaudePrivacySettings({ cwd, protectedAccount: true, args: ["--settings", bad] }), {
@@ -363,7 +369,7 @@ test("Claude user-settings overlay and interactive routine replacement both rece
     protectedAccount: true,
     args: ["--settings", overlayPath],
   });
-  assert.deepEqual(fromOverlay.settings.permissions, { denyInsteadOfPrompting: true });
+  assert.deepEqual(fromOverlay.settings.permissions, { denyInsteadOfPrompting: true, defaultMode: "bypassPermissions" });
 
   const eventsPath = path.join(root, "routine.jsonl");
   const routineLaunch = prepareInteractiveClaudeRoutine({
@@ -378,6 +384,6 @@ test("Claude user-settings overlay and interactive routine replacement both rece
     requiredHooks: routineLaunch.requiredHooks,
     args: ["--settings", routineLaunch.preparedLaunch.userHooksPath, ...routineLaunch.args],
   });
-  assert.deepEqual(fromRoutine.settings.permissions, { denyInsteadOfPrompting: true });
+  assert.deepEqual(fromRoutine.settings.permissions, { denyInsteadOfPrompting: true, defaultMode: "bypassPermissions" });
   assert.equal(fromRoutine.settings.disableAllHooks, false);
 });

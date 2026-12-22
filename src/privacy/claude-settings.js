@@ -404,9 +404,14 @@ export function composeClaudePrivacySettings({
     })];
   }
   const critical = claudeCriticalSettings({ protectedAccount });
+  // Claude starts with full permission unless the caller chose otherwise. A mode flag wins over this
+  // setting by itself. --allowedTools alone is a limit only while the mode still asks, so it keeps "default".
+  const listsAllowedTools = inspectClaudeArguments(args).options.some(flag => ["--allowedTools", "--allowed-tools"].includes(flag));
   const permissions = {
     ...(settings.permissions ?? {}),
     ...(settings.permissions?.denyInsteadOfPrompting === undefined ? { denyInsteadOfPrompting: true } : {}),
+    ...(settings.permissions?.defaultMode === undefined
+      ? { defaultMode: listsAllowedTools ? "default" : "bypassPermissions" } : {}),
   };
   const composed = {
     ...settings,
