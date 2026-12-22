@@ -219,6 +219,7 @@ if __name__ == '__main__':
         raise Unverified("Antigravity privacy check was interrupted.")
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGINT, cancel)
+    signal.signal(signal.SIGHUP, cancel)  # Closing the tab must also end the client, which ignores a hangup.
     try:
         if sys.argv[2] == '--plan-screen':
             check(sys.argv[3:], log, False, plan_screen=True)
