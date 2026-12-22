@@ -64,6 +64,33 @@ time.sleep(10)
   assert.match(denied.stderr, /could not confirm/);
 });
 
+test("closing the terminal ends a client that ignores the hangup, even when a second signal follows", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hangup-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fd = fs.openSync("/dev/null", "r");
+  t.after(() => fs.closeSync(fd));
+  const fixture = `import os,signal,sys,time
+signal.signal(signal.SIGHUP,signal.SIG_IGN)
+signal.signal(signal.SIGTERM,signal.SIG_IGN)
+with open(sys.argv[1]+'/part','w') as output:output.write(str(os.getpid()))
+os.rename(sys.argv[1]+'/part',sys.argv[1]+'/pid')
+time.sleep(20)
+`;
+  const child = spawn("/usr/bin/python3", ["-I", checker, dir, "--plan-screen", "/usr/bin/python3", "-I", "-c", fixture, dir], {
+    stdio: ["ignore", "ignore", "ignore", fd],
+  });
+  const exited = new Promise(resolve => child.once("exit", resolve));
+  const pidFile = path.join(dir, "pid");
+  for (let i = 0; i < 100 && !fs.existsSync(pidFile); i += 1) await new Promise(resolve => setTimeout(resolve, 50));
+  const client = Number(fs.readFileSync(pidFile, "utf8"));
+  t.after(() => { try { process.kill(client, "SIGKILL"); } catch {} });
+  child.kill("SIGHUP");
+  await new Promise(resolve => setTimeout(resolve, 300)); // The checker is now waiting for the client to stop.
+  child.kill("SIGTERM");
+  await exited;
+  assert.throws(() => process.kill(client, 0), { code: "ESRCH" });
+});
+
 test("reads only the enrolled account's welcome-card plan without sending a command or accepting setup", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-plan-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

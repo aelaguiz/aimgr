@@ -19,6 +19,8 @@ CSI = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]')
 SETTING = re.compile(rb'Enable Telemetry[ \t]+(off|on)\b', re.I)
 SETUP_KEYS = {b'\r', b'\n', b'\t', b' ', b'\x1b', b'\x1b[A', b'\x1b[B', b'\x1b[C', b'\x1b[D'}
 FAILURES = (b'failed to read telemetry setting from server', b'failed to propagate telemetry setting', b'failed to persist disabled telemetry setting')
+# A hangup is a closed tab. The client ignores it, so the checker has to end the client.
+CANCEL_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 class Unverified(Exception):
@@ -185,9 +187,8 @@ def check(command, log, console, plan_screen=False, api_key=False):
             raise Unverified("The signed-in account plan was unavailable.")
         raise Unverified("Google’s client did not confirm that interaction sharing is off.")
     finally:
-        if saved_tty:
-            termios.tcsetattr(0, termios.TCSADRAIN, saved_tty)
-            os.write(2, b'\x1b[?2004l\x1b[?1049l\x1b[?25h')
+        # A closing tab can signal twice. The second must not interrupt this cleanup.
+        signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)
         # A Darwin session leader can stay in ttywait during exit while the
         # unread master is open. Release it before waiting for the child.
         os.close(master)
@@ -211,14 +212,18 @@ def check(command, log, console, plan_screen=False, api_key=False):
                 os.kill(pid, signal.SIGKILL)
             try: os.waitpid(pid, 0)
             except ChildProcessError: pass
+        if saved_tty:  # Last, because a closed tab makes this fail and the client must already be gone.
+            termios.tcsetattr(0, termios.TCSADRAIN, saved_tty)
+            os.write(2, b'\x1b[?2004l\x1b[?1049l\x1b[?25h')
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, CANCEL_SIGNALS)
 
 
 if __name__ == '__main__':
     log = Path(sys.argv[1]) / 'privacy.log'
     def cancel(_signum, _frame):
         raise Unverified("Antigravity privacy check was interrupted.")
-    signal.signal(signal.SIGTERM, cancel)
-    signal.signal(signal.SIGINT, cancel)
+    for number in CANCEL_SIGNALS:
+        signal.signal(number, cancel)
     try:
         if sys.argv[2] == '--plan-screen':
             check(sys.argv[3:], log, False, plan_screen=True)
