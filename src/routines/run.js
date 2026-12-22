@@ -1090,6 +1090,27 @@ export async function executeRoutineWorker(context) {
       context.stderr?.write?.(`AIM routine ${routineId} could not record its notice: ${safeError(error)}\n`);
     }
   };
+  // Runs inside the signal handler: when a Space closes, Herdr force-kills this
+  // worker half a second later, so the notice can't wait for the agent to stop.
+  let killRecorded = false;
+  const recordKill = (name) => {
+    // Closing a Space sends several signals; the first is the reason.
+    if (killRecorded) return;
+    killRecorded = true;
+    try {
+      receipt = writeReceipt(receiptPath, {
+        ...receipt,
+        outcome: promptSubmissionStarted ? "needs_attention" : "failed_before_prompt",
+        needsAttention: promptSubmissionStarted,
+        exitCode: 1,
+        completedAt: new Date().toISOString(),
+        error: `${routine.agent === "claude" ? "Claude" : "Codex"} routine interrupted by ${name}.`,
+      });
+    } catch (error) {
+      context.stderr?.write?.(`AIM routine ${routineId} could not record ${name}: ${safeError(error)}\n`);
+    }
+    ownerTold ??= tellOwner({ stopped: true });
+  };
   const releaseRoutineOwnership = () => {
     if (ownershipReleased) return;
     releaseOwnership(lockPath, token);
@@ -1136,10 +1157,6 @@ export async function executeRoutineWorker(context) {
         const parkController = new AbortController();
         const killController = new AbortController();
         let killedBy = null;
-        stopSurviving = surviveTermination((name) => {
-          killedBy ??= name;
-          killController.abort();
-        });
         const claudeSignal = AbortSignal.any([launch.signal, parkController.signal, killController.signal].filter(Boolean));
         const interactiveExit = Promise.resolve().then(() => (context.runClaudeCliImpl ?? runClaudeCli)({
           ...interactiveLaunch,
@@ -1160,6 +1177,15 @@ export async function executeRoutineWorker(context) {
         let personJoined = false;
         let lastEventMs = Date.now();
         let parked = null;
+        // An idle turn isn't the end: only a job that said it was done, with
+        // nothing still running, lost nothing when it was killed.
+        const finished = () => settled && claudeParkReason(lastTurnEnd, personJoined, turnOpen) === "done";
+        stopSurviving = surviveTermination((name) => {
+          if (killedBy || parked) return;
+          killedBy = name;
+          killController.abort();
+          if (!personJoined && !finished()) recordKill(name);
+        });
         try {
           receipt = writeReceipt(receiptPath, {
             ...receipt, interactiveTui: { ...receipt.interactiveTui, status: "live" },
@@ -1254,6 +1280,7 @@ export async function executeRoutineWorker(context) {
         // it exits: the job parks it above, or the user closes it.
         const ended = await interactiveExit;
         const failedExit = !parked && (ended?.status !== 0 || Boolean(ended?.signal));
+        const cutOff = Boolean(killedBy) && !personJoined && !finished();
         const needsAttention = !settled || receipt.needsAttention || failedExit;
         receipt = writeReceipt(receiptPath, {
           ...receipt,
@@ -1265,6 +1292,9 @@ export async function executeRoutineWorker(context) {
               : "Claude exited before the scheduled turn settled.")),
             completedAt: new Date().toISOString(),
           }),
+          ...(settled && cutOff ? {
+            outcome: "needs_attention", error: `Claude routine interrupted by ${killedBy}.`,
+          } : {}),
           needsAttention, exitCode: needsAttention ? 1 : 0,
           interactiveTui: {
             ...receipt.interactiveTui, status: "exited", exitedAt: new Date().toISOString(),
@@ -1324,6 +1354,7 @@ export async function executeRoutineWorker(context) {
         codex: { sessionId: null, eventsPath, codexHome: account.codexHome },
         outcome: "starting_codex",
       });
+      stopSurviving = surviveTermination(recordKill);
       nativeTurn = startCodexRoutineTurn({
         command: codexInvocation.command,
         args: codexInvocation.args,
@@ -1360,6 +1391,8 @@ export async function executeRoutineWorker(context) {
       bootstrapLease = null;
       const result = await nativeTurn.result;
       if (ready.error || result.error) throw ready.error ?? result.error;
+      stopSurviving();
+      stopSurviving = null;
       receipt = writeReceipt(receiptPath, {
         ...receipt,
         codex: { ...receipt.codex, usage: result.usage },

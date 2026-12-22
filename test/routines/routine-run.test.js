@@ -1183,6 +1183,62 @@ for (const signal of ["SIGTERM", "SIGHUP"]) {
   });
 }
 
+test("a killed run sends its notice before the agent has finished stopping", async () => {
+  for (const agent of ["codex", "claude"]) {
+    const home = mkTempHome();
+    const notice = notifyFixture(home);
+    const definition = (agent === "codex" ? codexDefinition : claudeDefinition)(home, { notifyCommand: notice.notifyCommand });
+    const { receipt } = await prepareQueuedWorker(home, definition);
+    const runtime = agent === "codex" ? makeCodexRuntime(home, { ...CODEX_HANG, ignoreTerm: true }) : makeClaudeRuntime(home);
+    const context = (agent === "codex" ? workerContext : claudeWorkerContext)(home, receipt, runtime);
+    Object.assign(context.routineTimeouts, { initialTurnMs: 5_000, killGraceMs: 600 });
+    if (agent === "claude") {
+      context.runClaudeCliImpl = ({ signal, ...launch }) => runtime.runClaudeCliImpl({ ...launch, signal: new AbortController().signal });
+    }
+    const worker = executeRoutineWorker(context);
+    const ended = agent === "codex" ? assert.rejects(worker, /interrupted by SIGTERM/) : worker;
+    if (agent === "claude") {
+      await waitUntil(() => runtime.active, "Claude UI did not start");
+      runtime.emit("UserPromptSubmit", { promptSha256: receipt.prompt.effectiveSha256 });
+    }
+    await waitUntil(() => readReceipt(receipt).outcome === "prompt_admitted", "prompt was not admitted");
+    let over = false;
+    ended.then(() => { over = true; });
+    process.emit("SIGTERM");
+    process.emit("SIGHUP");
+    assert.match(readReceipt(receipt).error, /interrupted by SIGTERM/);
+    await waitUntil(() => fs.existsSync(notice.file) && fs.readFileSync(notice.file, "utf8").includes("Receipt on"), "owner was not told");
+    assert.equal(over, false);
+    if (agent === "claude") runtime.closeTui(1);
+    await ended;
+    assert.equal(fs.readFileSync(notice.count, "utf8").trim(), "1");
+  }
+});
+
+for (const [name, stop, told] of [
+  ["with background work still running", { backgroundTasks: 2, sessionCrons: 0 }, true],
+  ["without saying it was done", { backgroundTasks: 0, sessionCrons: 0 }, true],
+  ["after it said it was done", { backgroundTasks: 0, sessionCrons: 0, jobStatus: { state: "done", detail: null } }, false],
+]) {
+  test(`a Claude run killed ${name} ${told ? "tells its owner" : "stays quiet"}`, async () => {
+    const home = mkTempHome();
+    const notice = notifyFixture(home);
+    const { receipt } = await prepareQueuedWorker(home, claudeDefinition(home, { notifyCommand: notice.notifyCommand }));
+    const runtime = makeClaudeRuntime(home);
+    const context = claudeWorkerContext(home, receipt, runtime);
+    context.routineTimeouts.initialTurnMs = 5_000;
+    const worker = executeRoutineWorker(context);
+    await waitUntil(() => runtime.active, "Claude UI did not start");
+    runtime.emit("UserPromptSubmit", { promptSha256: receipt.prompt.effectiveSha256 });
+    runtime.emit("Stop", stop);
+    await waitUntil(() => readReceipt(receipt).outcome === "completed", "turn not settled");
+    process.emit("SIGTERM");
+    await worker;
+    assert.equal(fs.existsSync(notice.count), told);
+    assert.equal(readReceipt(receipt).outcome, told ? "needs_attention" : "completed");
+  });
+}
+
 test("Codex resume failure preserves the completed job and records the TUI error", async () => {
   const home = mkTempHome();
   const { receipt } = await prepareQueuedWorker(home, codexDefinition(home));

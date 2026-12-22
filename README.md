@@ -935,8 +935,9 @@ AIM gives each try a minute, tries up to three times and records the outcome as
 `ownerNotice` in the receipt. A command that delivered but exited non-zero or ran
 over is tried again, so the owner can hear twice; the receipt path in the message
 is the same each time. A run stopped with Ctrl-C, or a Claude session someone
-typed into, sends nothing. A run killed any other way or whose terminal is closed
-does tell its owner, because a stray `pkill` can end a run nobody meant to stop.
+typed into, sends nothing. A Codex or Claude run ended by SIGTERM, or by SIGHUP when its
+terminal closes, does tell its owner, because a stray `pkill` can end a run nobody
+meant to stop. SIGKILL and a power loss tell nobody.
 
 For an installed DeepSeek Codex profile, set `provider: deepseek`,
 `profile: dsflash`, `model: deepseek-flash`, and `thinking: high`. This lane
