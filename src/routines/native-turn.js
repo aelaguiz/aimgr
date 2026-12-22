@@ -2,6 +2,10 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 
+// Herdr force-kills what is left of a closed Space after half a second, so the
+// agent has to be gone before that or nothing is left to stop it.
+const HANGUP_GRACE_MS = 250;
+
 // Shared process lifecycle for native CLI JSONL protocols. Keep the full stream
 // on disk and only one pending line in memory; completion also needs exit 0.
 export function startJsonlRoutineTurn({
@@ -17,6 +21,7 @@ export function startJsonlRoutineTurn({
   eventsPath,
   stderr,
   onEvent,
+  onKill,
   spawnImpl = spawn,
   timeoutMs = 2 * 60 * 60 * 1_000,
   killGraceMs = 5_000,
@@ -66,10 +71,23 @@ export function startJsonlRoutineTurn({
   };
   const timeout = setTimeout(() => stop(new Error(`${agentName} initial turn exceeded ${timeoutMs}ms.`)), timeoutMs);
   const onInterrupt = () => stop(new Error(`${agentName} routine interrupted by SIGINT.`));
-  const onTerminate = () => stop(new Error(`${agentName} routine interrupted by SIGTERM.`));
+  // Reports the first reason the turn is ending, before waiting for it to end.
+  const kill = (name) => {
+    if (settled) return;
+    stop(new Error(`${agentName} routine interrupted by ${name}.`));
+    onKill?.(failure);
+  };
+  const onTerminate = () => kill("SIGTERM");
+  const onHangup = () => {
+    kill("SIGHUP");
+    if (settled) return;
+    clearTimeout(killTimer);
+    killTimer = setTimeout(() => signal("SIGKILL"), Math.min(HANGUP_GRACE_MS, killGraceMs));
+  };
   const onAbort = () => stop(new Error(`${agentName} account lease lost or launch aborted.`));
   process.on("SIGINT", onInterrupt);
   process.on("SIGTERM", onTerminate);
+  process.on("SIGHUP", onHangup);
   const result = new Promise((resolve) => {
     const finish = (code, error = null) => {
       if (settled) return;
@@ -79,6 +97,7 @@ export function startJsonlRoutineTurn({
       abortSignal?.removeEventListener("abort", onAbort);
       process.removeListener("SIGINT", onInterrupt);
       process.removeListener("SIGTERM", onTerminate);
+      process.removeListener("SIGHUP", onHangup);
       try {
         buffer += decoder.end();
         if (buffer.trim()) consume(buffer);

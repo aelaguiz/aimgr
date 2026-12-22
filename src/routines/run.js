@@ -707,10 +707,12 @@ function startStreaming(command, args, {
   spawnImpl = spawn,
   timeoutMs = null,
   abandonOnTimeout = false,
+  detached = false,
 } = {}) {
   const child = spawnImpl(command, args, {
     cwd,
     env,
+    detached,
     stdio: ["pipe", "pipe", "pipe"],
   });
   let output = "";
@@ -856,6 +858,20 @@ function initialTurnTimeoutMs(context, routine) {
   return privateTimeout(context, "initialTurnMs", routine.timeLimitMinutes * 60_000);
 }
 
+// What kills a run often takes its terminal a moment later. Until the returned
+// function is called, neither a termination signal nor output to a terminal
+// that has gone ends the worker.
+function surviveTermination(onSignal = () => {}) {
+  const ignoreLostTerminal = () => {};
+  const handlers = ["SIGTERM", "SIGHUP"].map((name) => [name, () => onSignal(name)]);
+  for (const [name, handler] of handlers) process.on(name, handler);
+  for (const stream of [process.stdout, process.stderr]) stream.on("error", ignoreLostTerminal);
+  return () => {
+    for (const [name, handler] of handlers) process.removeListener(name, handler);
+    for (const stream of [process.stdout, process.stderr]) stream.removeListener("error", ignoreLostTerminal);
+  };
+}
+
 // Nobody watches a scheduled run's terminal, so a run that stops short tells
 // its owner through the routine's own command, which gets the message on stdin.
 // Returns what happened for the receipt; a failed notice never changes the run.
@@ -884,6 +900,8 @@ async function notifyRoutineOwner({ context, routine, receipt, stopped }) {
         stderr: context.stderr ?? process.stderr,
         timeoutMs,
         abandonOnTimeout: true,
+        // Its own session, so losing the run's terminal can't take it down too.
+        detached: true,
       });
       if (result.status === 0 && !result.timedOut) return { status: "sent", attempts: attempt, at: new Date().toISOString() };
       error = result.timedOut
@@ -1063,6 +1081,7 @@ export async function executeRoutineWorker(context) {
   // Runs alongside the session, so a slow notice never delays reading or
   // closing it. The receipt gets the outcome as soon as it is known.
   let ownerTold = null;
+  let stopSurviving = null;
   const tellOwner = async ({ stopped }) => {
     try {
       const ownerNotice = await notifyRoutineOwner({ context, routine, receipt, stopped });
@@ -1070,6 +1089,23 @@ export async function executeRoutineWorker(context) {
     } catch (error) {
       context.stderr?.write?.(`AIM routine ${routineId} could not record its notice: ${safeError(error)}\n`);
     }
+  };
+  // Runs inside the signal handler: when a Space closes, Herdr force-kills this
+  // worker half a second later, so the notice can't wait for the agent to stop.
+  const recordKill = (reason) => {
+    try {
+      receipt = writeReceipt(receiptPath, {
+        ...receipt,
+        outcome: promptSubmissionStarted ? "needs_attention" : "failed_before_prompt",
+        needsAttention: promptSubmissionStarted,
+        exitCode: 1,
+        completedAt: new Date().toISOString(),
+        error: safeError(reason),
+      });
+    } catch (error) {
+      context.stderr?.write?.(`AIM routine ${routineId} could not record its end: ${safeError(error)}\n`);
+    }
+    ownerTold ??= tellOwner({ stopped: true });
   };
   const releaseRoutineOwnership = () => {
     if (ownershipReleased) return;
@@ -1115,7 +1151,9 @@ export async function executeRoutineWorker(context) {
         // AIM stops a finished or abandoned session through the same cancellation
         // path as a lost lease, so the supervisor saves and the account is released.
         const parkController = new AbortController();
-        const claudeSignal = launch.signal ? AbortSignal.any([launch.signal, parkController.signal]) : parkController.signal;
+        const killController = new AbortController();
+        let killedBy = null;
+        const claudeSignal = AbortSignal.any([launch.signal, parkController.signal, killController.signal].filter(Boolean));
         const interactiveExit = Promise.resolve().then(() => (context.runClaudeCliImpl ?? runClaudeCli)({
           ...interactiveLaunch,
           launchKind: receipt.manual ? "manual_routine" : "scheduled_job",
@@ -1135,53 +1173,74 @@ export async function executeRoutineWorker(context) {
         let personJoined = false;
         let lastEventMs = Date.now();
         let parked = null;
+        const readLatestEvents = () => {
+          for (const event of readNewEvents()) {
+            if (event.sessionId !== sessionId) continue;
+            lastEventMs = Date.now();
+            if (event.type === "SessionStart") {
+              receipt = writeReceipt(receiptPath, {
+                ...receipt,
+                claude: { ...receipt.claude, transcriptPath: event.transcriptPath, model: event.model ?? routine.model },
+                interactiveTui: { ...receipt.interactiveTui, readyAt: event.at },
+              });
+            } else if (event.type === "UserPromptSubmit" && !promptSubmissionStarted
+              && event.promptSha256 === receipt.prompt.effectiveSha256) {
+              promptSubmissionStarted = true;
+              receipt = writeReceipt(receiptPath, {
+                ...receipt,
+                claude: { ...receipt.claude, transcriptPath: event.transcriptPath },
+                prompt: { ...receipt.prompt, admittedAt: event.at, submittedSha256: event.promptSha256 },
+                outcome: "prompt_admitted",
+              });
+            } else if (event.type === "UserPromptSubmit" && settled) {
+              // Later user messages and background notifications are normal
+              // and never invalidate the original prompt. They open a turn.
+              turnOpen = true;
+              if (event.promptSource === "user" && !personJoined) {
+                personJoined = true;
+                receipt = writeReceipt(receiptPath, { ...receipt, personJoinedAt: event.at });
+              }
+            } else if (promptSubmissionStarted && ["Stop", "StopFailure"].includes(event.type)) {
+              if (!settled) {
+                settled = true;
+                receipt = writeReceipt(receiptPath, {
+                  ...receipt,
+                  initialTurn: { status: event.type === "StopFailure" ? "error" : "idle", stopReason: event.type, settledAt: event.at },
+                });
+                releaseRoutineOwnership();
+              }
+              turnOpen = false;
+              lastTurnEnd = event;
+              receipt = writeReceipt(receiptPath, { ...receipt, ...claudeTurnEndReceipt(event) });
+            }
+          }
+        };
+        // An idle turn isn't the end: only a job that said it was done, with
+        // nothing still running, lost nothing when it was killed.
+        const finished = () => settled && claudeParkReason(lastTurnEnd, personJoined, turnOpen) === "done";
+        stopSurviving = surviveTermination((name) => {
+          if (exited || killedBy) return;
+          try {
+            readLatestEvents();
+          } catch (error) {
+            context.stderr?.write?.(`AIM routine observation failed: ${safeError(error)}.\n`);
+          }
+          killedBy = name;
+          killController.abort();
+          if (personJoined) return;
+          // AIM was already closing the session, so its own reason stands.
+          if (parked) {
+            if (receipt.outcome !== "completed") ownerTold ??= tellOwner({ stopped: true });
+          } else if (!finished()) recordKill(new Error(`Claude routine interrupted by ${name}.`));
+        });
         try {
           receipt = writeReceipt(receiptPath, {
             ...receipt, interactiveTui: { ...receipt.interactiveTui, status: "live" },
           });
           for (;;) {
-            for (const event of readNewEvents()) {
-              if (event.sessionId !== sessionId) continue;
-              lastEventMs = Date.now();
-              if (event.type === "SessionStart") {
-                receipt = writeReceipt(receiptPath, {
-                  ...receipt,
-                  claude: { ...receipt.claude, transcriptPath: event.transcriptPath, model: event.model ?? routine.model },
-                  interactiveTui: { ...receipt.interactiveTui, readyAt: event.at },
-                });
-              } else if (event.type === "UserPromptSubmit" && !promptSubmissionStarted
-                && event.promptSha256 === receipt.prompt.effectiveSha256) {
-                promptSubmissionStarted = true;
-                receipt = writeReceipt(receiptPath, {
-                  ...receipt,
-                  claude: { ...receipt.claude, transcriptPath: event.transcriptPath },
-                  prompt: { ...receipt.prompt, admittedAt: event.at, submittedSha256: event.promptSha256 },
-                  outcome: "prompt_admitted",
-                });
-              } else if (event.type === "UserPromptSubmit" && settled) {
-                // Later user messages and background notifications are normal
-                // and never invalidate the original prompt. They open a turn.
-                turnOpen = true;
-                if (event.promptSource === "user" && !personJoined) {
-                  personJoined = true;
-                  receipt = writeReceipt(receiptPath, { ...receipt, personJoinedAt: event.at });
-                }
-              } else if (promptSubmissionStarted && ["Stop", "StopFailure"].includes(event.type)) {
-                if (!settled) {
-                  settled = true;
-                  receipt = writeReceipt(receiptPath, {
-                    ...receipt,
-                    initialTurn: { status: event.type === "StopFailure" ? "error" : "idle", stopReason: event.type, settledAt: event.at },
-                  });
-                  releaseRoutineOwnership();
-                }
-                turnOpen = false;
-                lastTurnEnd = event;
-                receipt = writeReceipt(receiptPath, { ...receipt, ...claudeTurnEndReceipt(event) });
-              }
-            }
+            readLatestEvents();
             if (exited) break;
-            if (!settled && !timedOut && Date.now() >= deadline) {
+            if (!killedBy && !settled && !timedOut && Date.now() >= deadline) {
               timedOut = true;
               receipt = writeReceipt(receiptPath, {
                 ...receipt, outcome: "needs_attention", needsAttention: true,
@@ -1189,7 +1248,7 @@ export async function executeRoutineWorker(context) {
               });
               ownerTold = tellOwner({ stopped: false });
             }
-            if (settled && !parked && lastTurnEnd) {
+            if (!killedBy && settled && !parked && lastTurnEnd) {
               const reason = claudeParkReason(lastTurnEnd, personJoined, turnOpen);
               const limitMs = claudeParkLimitMs(context, reason, personJoined);
               const idleMs = Date.now() - Math.max(lastEventMs, transcriptModifiedMs(receipt.claude.transcriptPath));
@@ -1229,15 +1288,23 @@ export async function executeRoutineWorker(context) {
         // it exits: the job parks it above, or the user closes it.
         const ended = await interactiveExit;
         const failedExit = !parked && (ended?.status !== 0 || Boolean(ended?.signal));
+        // The session can be killed without this worker being signalled.
+        killedBy ??= !parked && !launch.signal?.aborted && ended?.signal !== "SIGINT" ? ended?.signal ?? null : null;
+        const cutOff = Boolean(killedBy) && !parked && !personJoined && !finished();
         const needsAttention = !settled || receipt.needsAttention || failedExit;
         receipt = writeReceipt(receiptPath, {
           ...receipt,
           ...(settled ? {} : {
             outcome: promptSubmissionStarted ? "needs_attention" : "failed_before_prompt",
             initialTurn: { status: promptSubmissionStarted ? "uncertain" : "not_started", settledAt: new Date().toISOString() },
-            error: safeError(observerError ?? ended?.error ?? new Error("Claude exited before the scheduled turn settled.")),
+            error: safeError(observerError ?? ended?.error ?? new Error(killedBy
+              ? `Claude routine interrupted by ${killedBy}.`
+              : "Claude exited before the scheduled turn settled.")),
             completedAt: new Date().toISOString(),
           }),
+          ...(settled && cutOff ? {
+            outcome: "needs_attention", error: `Claude routine interrupted by ${killedBy}.`,
+          } : {}),
           needsAttention, exitCode: needsAttention ? 1 : 0,
           interactiveTui: {
             ...receipt.interactiveTui, status: "exited", exitedAt: new Date().toISOString(),
@@ -1247,8 +1314,8 @@ export async function executeRoutineWorker(context) {
           },
         });
         releaseRoutineOwnership();
-        // Someone who typed into the session or signalled it already knows.
-        const stoppedByPerson = !parked && !launch.signal?.aborted && ["SIGINT", "SIGTERM"].includes(ended?.signal);
+        // Someone who typed into the session or pressed Ctrl-C already knows.
+        const stoppedByPerson = !parked && !launch.signal?.aborted && !killedBy && ended?.signal === "SIGINT";
         if (receipt.outcome !== "completed" && !ownerTold && !personJoined && !stoppedByPerson) {
           ownerTold = tellOwner({ stopped: true });
         }
@@ -1297,7 +1364,11 @@ export async function executeRoutineWorker(context) {
         codex: { sessionId: null, eventsPath, codexHome: account.codexHome },
         outcome: "starting_codex",
       });
+      let killedBy = null;
+      stopSurviving = surviveTermination((name) => { killedBy ??= name; });
       nativeTurn = startCodexRoutineTurn({
+        // Ctrl-C comes from someone who already knows.
+        onKill: (reason) => { if (!/interrupted by SIGINT/.test(reason.message)) recordKill(reason); },
         command: codexInvocation.command,
         args: codexInvocation.args,
         cwd: codexInvocation.cwd,
@@ -1341,9 +1412,13 @@ export async function executeRoutineWorker(context) {
         completedAt: new Date().toISOString(),
         exitCode: 0,
         needsAttention: false,
-        interactiveTui: { status: "starting", startedAt: new Date().toISOString(), sessionId: result.sessionId },
+        interactiveTui: killedBy ? null : { status: "starting", startedAt: new Date().toISOString(), sessionId: result.sessionId },
       });
       releaseRoutineOwnership();
+      // Killed just after the job finished: nothing was lost, so just end.
+      if (killedBy) return receipt;
+      stopSurviving();
+      stopSurviving = null;
       // Read the thread from its current end, so only turns after the job count.
       const readNewRolloutEvents = openCodexRolloutTail(account.codexHome, result.sessionId);
       // Resume by exact ID with no prompt, so opening the TUI never executes
@@ -1617,6 +1692,7 @@ export async function executeRoutineWorker(context) {
     });
     return receipt;
   } catch (error) {
+    if (!tui?.isRunning()) stopSurviving ??= surviveTermination();
     if (nativeTurn) {
       nativeTurn.stop(error);
       await nativeTurn.result;
@@ -1644,9 +1720,10 @@ export async function executeRoutineWorker(context) {
       }
     }
     releaseRoutineOwnership();
-    // A signal means someone stopped the run on purpose. A finished job whose
-    // follow-up terminal failed did its work.
-    if (receipt.outcome !== "completed" && !/interrupted by SIG(INT|TERM)/.test(receipt.error)) {
+    // Ctrl-C comes from someone at the run's own terminal, who already knows. Any
+    // other signal can come from something that never meant to stop this run. A
+    // finished job whose follow-up terminal failed did its work.
+    if (receipt.outcome !== "completed" && !/interrupted by SIGINT/.test(receipt.error)) {
       ownerTold ??= tellOwner({ stopped: !tui?.isRunning() });
     }
     if (tui) {
@@ -1682,6 +1759,7 @@ export async function executeRoutineWorker(context) {
     releaseRoutineOwnership();
     // Last, so a slow notice holds nothing another run needs.
     await ownerTold;
+    stopSurviving?.();
     }
   }
 }
