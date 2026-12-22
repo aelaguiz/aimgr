@@ -510,7 +510,7 @@ function releaseOwnership(lockPath, token) {
   }
 }
 
-function markParentFailure({ receiptPath, receipt, error, lockPath, token }) {
+async function markParentFailure({ context, routine, receiptPath, receipt, error, lockPath, token }) {
   const failed = writeReceipt(receiptPath, {
     ...receipt,
     outcome: "failed_before_prompt",
@@ -520,7 +520,8 @@ function markParentFailure({ receiptPath, receipt, error, lockPath, token }) {
     needsAttention: false,
   });
   releaseOwnership(lockPath, token);
-  return failed;
+  const ownerNotice = await notifyRoutineOwner({ context, routine, receipt: failed, stopped: true });
+  return ownerNotice ? writeReceipt(receiptPath, { ...failed, ownerNotice }) : failed;
 }
 
 export async function launchRoutineOccurrence(context) {
@@ -657,7 +658,7 @@ export async function launchRoutineOccurrence(context) {
       outcome: "space_created",
     });
   } catch (error) {
-    const failed = markParentFailure({ receiptPath, receipt: currentReceipt, error, lockPath, token });
+    const failed = await markParentFailure({ context, routine, receiptPath, receipt: currentReceipt, error, lockPath, token });
     emitReceipt(context, failed);
     context.setExitCode(1);
     return;
@@ -689,7 +690,7 @@ export async function launchRoutineOccurrence(context) {
       workerCommand,
     ], { cwd: routine.cwd, env: context.env }, context.spawnSyncImpl);
   } catch (error) {
-    const failed = markParentFailure({ receiptPath, receipt: currentReceipt, error, lockPath, token });
+    const failed = await markParentFailure({ context, routine, receiptPath, receipt: currentReceipt, error, lockPath, token });
     emitReceipt(context, failed);
     context.setExitCode(1);
     return;
@@ -705,6 +706,7 @@ function startStreaming(command, args, {
   stderr = process.stderr,
   spawnImpl = spawn,
   timeoutMs = null,
+  abandonOnTimeout = false,
 } = {}) {
   const child = spawnImpl(command, args, {
     cwd,
@@ -735,7 +737,14 @@ function startStreaming(command, args, {
     const timer = Number.isFinite(timeoutMs) && timeoutMs > 0
       ? setTimeout(() => {
           timedOut = true;
-          child.kill?.("SIGTERM");
+          if (!abandonOnTimeout) {
+            child.kill?.("SIGTERM");
+            return;
+          }
+          // Its own children can hold these pipes open, so don't wait for close.
+          child.kill?.("SIGKILL");
+          for (const stream of [child.stdin, child.stdout, child.stderr]) stream?.destroy?.();
+          finish({ status: 1, stdout: output, stderr: errorOutput, timedOut, error: null });
         }, timeoutMs)
       : null;
     child.once("error", (error) => finish({
@@ -857,11 +866,12 @@ async function notifyRoutineOwner({ context, routine, receipt, stopped }) {
     `AI Manager: the scheduled agent ${routine.id} ${stopped
       ? "stopped before it finished"
       : "needs attention and is still open"}.`,
-    `Reason: ${receipt.error}`,
+    `Reason: ${receipt.error ?? receipt.parked?.detail ?? receipt.outcome}`,
     `Started: ${receipt.actualStart}. Terminal: ${receipt.herdr?.title ?? "none"}.`,
     `Receipt on ${os.hostname()}: ${receipt.receiptPath}`,
     ...(stopped ? ["Work it started elsewhere, such as a build, may still be going. Check what it left unfinished."] : []),
   ].join("\n");
+  const timeoutMs = privateTimeout(context, "notifyMs", NOTIFY_TIMEOUT_MS);
   let error = null;
   for (let attempt = 1; attempt <= NOTIFY_ATTEMPTS; attempt += 1) {
     try {
@@ -869,13 +879,15 @@ async function notifyRoutineOwner({ context, routine, receipt, stopped }) {
         cwd: routine.cwd,
         env: context.env,
         stdinText: `${message}\n`,
-        stdout: context.stdout,
+        // `aim routine run --json` keeps stdout for its receipt.
+        stdout: context.stderr ?? process.stderr,
         stderr: context.stderr ?? process.stderr,
-        timeoutMs: NOTIFY_TIMEOUT_MS,
+        timeoutMs,
+        abandonOnTimeout: true,
       });
       if (result.status === 0 && !result.timedOut) return { status: "sent", attempts: attempt, at: new Date().toISOString() };
       error = result.timedOut
-        ? `${command} took longer than ${NOTIFY_TIMEOUT_MS}ms.`
+        ? `${command} took longer than ${timeoutMs}ms.`
         : `${command} exited ${result.status}: ${(result.stderr || result.stdout).trim()}`;
     } catch (caught) {
       error = caught;
@@ -1050,6 +1062,7 @@ export async function executeRoutineWorker(context) {
   let ownershipReleased = false;
   // Runs alongside the session, so a slow notice never delays reading or
   // closing it. The receipt gets the outcome as soon as it is known.
+  let ownerTold = null;
   const tellOwner = async ({ stopped }) => {
     try {
       const ownerNotice = await notifyRoutineOwner({ context, routine, receipt, stopped });
@@ -1058,7 +1071,6 @@ export async function executeRoutineWorker(context) {
       context.stderr?.write?.(`AIM routine ${routineId} could not record its notice: ${safeError(error)}\n`);
     }
   };
-  let ownerTold = null;
   const releaseRoutineOwnership = () => {
     if (ownershipReleased) return;
     releaseOwnership(lockPath, token);
@@ -1235,6 +1247,11 @@ export async function executeRoutineWorker(context) {
           },
         });
         releaseRoutineOwnership();
+        // Someone who typed into the session or signalled it already knows.
+        const stoppedByPerson = !parked && !launch.signal?.aborted && ["SIGINT", "SIGTERM"].includes(ended?.signal);
+        if (receipt.outcome !== "completed" && !ownerTold && !personJoined && !stoppedByPerson) {
+          ownerTold = tellOwner({ stopped: true });
+        }
         if (parked) {
           context.stdout?.write?.(formatClaudeRoutineParkNotice({
             routineId: receipt.routineId, reason: parked.reason, detail: parked.detail,
@@ -1630,7 +1647,7 @@ export async function executeRoutineWorker(context) {
     // A signal means someone stopped the run on purpose. A finished job whose
     // follow-up terminal failed did its work.
     if (receipt.outcome !== "completed" && !/interrupted by SIG(INT|TERM)/.test(receipt.error)) {
-      ownerTold = tellOwner({ stopped: !tui?.isRunning() });
+      ownerTold ??= tellOwner({ stopped: !tui?.isRunning() });
     }
     if (tui) {
       const promptAdmitted = Boolean(receipt.prompt?.admittedAt);
@@ -1651,7 +1668,6 @@ export async function executeRoutineWorker(context) {
         },
       });
     }
-    await ownerTold;
     throw error;
   } finally {
     try { if (codexInvocation) await codexInvocation.close(); }
@@ -1664,6 +1680,8 @@ export async function executeRoutineWorker(context) {
       }
     }
     releaseRoutineOwnership();
+    // Last, so a slow notice holds nothing another run needs.
+    await ownerTold;
     }
   }
 }

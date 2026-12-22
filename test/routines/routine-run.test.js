@@ -10,7 +10,7 @@ import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { writeAimgrConfig } from "../../src/config/aimgr-config.js";
 import { executeRoutineWorker } from "../../src/routines/run.js";
-import { runCli } from "../helpers/cli-runner.js";
+import { runCli, runCliWithExitCode } from "../helpers/cli-runner.js";
 import { mkTempHome } from "../helpers/files.js";
 
 function routineDefinition(home, overrides = {}) {
@@ -1365,6 +1365,78 @@ test("a Claude run past its limit tells its owner while the session stays open",
   assert.equal(fs.readFileSync(notice.count, "utf8").trim(), "1");
 });
 
+for (const [name, options, play, reason] of [
+  ["an API failure", {}, (runtime, hash) => { runtime.emit("UserPromptSubmit", { promptSha256: hash }); runtime.emit("StopFailure", { error: "rate_limit" }); }, /rate_limit/],
+  ["an unanswered question", {}, (runtime, hash) => {
+    runtime.emit("UserPromptSubmit", { promptSha256: hash });
+    runtime.emit("Stop", { jobStatus: { state: "needs-input", detail: "Which build?" }, backgroundTasks: 0, sessionCrons: 0 });
+  }, /Which build\?/],
+  ["a launch that never starts", { spawnError: true }, null, /spawn claude ENOENT/],
+]) {
+  test(`a Claude run that ends on ${name} tells its owner once`, async () => {
+    const home = mkTempHome();
+    const notice = notifyFixture(home);
+    const { receipt } = await prepareQueuedWorker(home, claudeDefinition(home, { notifyCommand: notice.notifyCommand }));
+    const runtime = makeClaudeRuntime(home, options);
+    const context = claudeWorkerContext(home, receipt, runtime);
+    Object.assign(context.routineTimeouts, { initialTurnMs: 5_000, "claudePark.failed": 5, "claudePark.needs-input": 5 });
+    const worker = executeRoutineWorker(context);
+    if (play) {
+      await waitUntil(() => runtime.active, "Claude UI did not start");
+      play(runtime, receipt.prompt.effectiveSha256);
+    }
+    assert.equal((await worker).ownerNotice.status, "sent");
+    assert.match(fs.readFileSync(notice.file, "utf8"), reason);
+    assert.equal(fs.readFileSync(notice.count, "utf8").trim(), "1");
+  });
+}
+
+test("a Claude session a person typed into or closed after finishing sends no notice", async () => {
+  for (const joined of [true, false]) {
+    const home = mkTempHome();
+    const notice = notifyFixture(home);
+    const { receipt } = await prepareQueuedWorker(home, claudeDefinition(home, { notifyCommand: notice.notifyCommand }));
+    const runtime = makeClaudeRuntime(home);
+    const context = claudeWorkerContext(home, receipt, runtime);
+    context.routineTimeouts.initialTurnMs = 5_000;
+    const worker = executeRoutineWorker(context);
+    await waitUntil(() => runtime.active, "Claude UI did not start");
+    runtime.emit("UserPromptSubmit", { promptSha256: receipt.prompt.effectiveSha256 });
+    runtime.emit("Stop");
+    await waitUntil(() => JSON.parse(fs.readFileSync(receipt.receiptPath)).outcome === "completed", "turn not settled");
+    if (joined) {
+      runtime.emit("UserPromptSubmit", { promptSource: "user", promptSha256: "reply" });
+      runtime.emit("StopFailure", { error: "rate_limit" });
+      await waitUntil(() => JSON.parse(fs.readFileSync(receipt.receiptPath)).outcome === "needs_attention", "failure not recorded");
+    }
+    runtime.closeTui(1);
+    await worker;
+    assert.equal(fs.existsSync(notice.count), false);
+  }
+});
+
+test("a notice command that hangs is given up on after the run's own cleanup", async () => {
+  const home = mkTempHome();
+  // Ignores SIGTERM and leaves a child holding its pipes open.
+  const notifyCommand = ["/bin/sh", "-c", "trap '' TERM; sleep 5 & wait"];
+  const { receipt } = await prepareQueuedWorker(home, codexDefinition(home, { notifyCommand }));
+  const runtime = makeCodexRuntime(home, CODEX_HANG);
+  const context = workerContext(home, receipt, runtime);
+  context.routineTimeouts.notifyMs = 150;
+  let invocation;
+  const prepare = context.prepareCodexNativeInvocationImpl;
+  context.prepareCodexNativeInvocationImpl = async (request) => (invocation = await prepare(request));
+  const started = Date.now();
+  const rejected = assert.rejects(executeRoutineWorker(context), /exceeded/);
+  await waitUntil(() => invocation?.closed, "invocation was not cleaned up");
+  assert.equal(JSON.parse(fs.readFileSync(receipt.receiptPath)).ownerNotice, undefined, "cleanup must not wait for the notice");
+  await rejected;
+  assert.ok(Date.now() - started < 4_000);
+  const saved = JSON.parse(fs.readFileSync(receipt.receiptPath));
+  assert.equal(saved.ownerNotice.status, "failed");
+  assert.match(saved.ownerNotice.error, /took longer than 150ms/);
+});
+
 test("Claude observer read errors do not close the interactive process or release its account", async () => {
   const home = mkTempHome();
   const { receipt } = await prepareQueuedWorker(home, claudeDefinition(home));
@@ -1637,4 +1709,20 @@ test("Codex maintenance refuses a queued routine before account selection and pr
   } finally { fs.unlinkSync(pending); }
   // The failed occurrence remains consumed; recovery cannot replay it.
   assert.equal(JSON.parse(fs.readFileSync(receipt.receiptPath)).exitCode, 1);
+});
+
+test("a routine whose Space cannot be opened tells its owner", async () => {
+  const home = mkTempHome();
+  const notice = notifyFixture(home);
+  notice.notifyCommand[2] = `echo delivered; ${notice.notifyCommand[2]}`;
+  configure(home, codexDefinition(home, { notifyCommand: notice.notifyCommand }));
+  const result = await runCliWithExitCode(["routine", "run", "demo", "--manual", "--json", "--home", home], {
+    env: { HOME: home },
+    spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "herdr is not running" }),
+    routineWorkspaceMoveImpl: fakeWorkspaceMove,
+  });
+  const saved = JSON.parse(result.stdout);
+  assert.match(fs.readFileSync(notice.file, "utf8"), /herdr is not running/);
+  assert.equal(saved.outcome, "failed_before_prompt");
+  assert.equal(saved.ownerNotice.status, "sent");
 });
