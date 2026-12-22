@@ -189,3 +189,31 @@ test("key-backed Prime routines pin a catalog model without a Codex or Claude ag
     assert.throws(() => readRoutineDefinition({ homeDir: home, id: "cleanup" }), error);
   }
 });
+
+test("a routine's own time limit and notify command survive config writes, and others keep two hours", () => {
+  const home = mkTempHome();
+  const definition = {
+    agent: "codex", calendar: [{ hour: 6, minute: 0 }], cwd: "/tmp/work", promptFile: "/tmp/prompt.md",
+    herdrSession: "pods", spaceTitleFormat: "Build · {scheduled_local}",
+  };
+  const notifyCommand = ["/tmp/tell", "owner", "-"];
+  const write = (long) => writeAimgrConfig({ homeDir: home, config: { routines: { long, plain: definition } } });
+  write({ ...definition, timeLimitMinutes: 240, notifyCommand });
+  writeAimgrConfig({ homeDir: home, config: readAimgrConfig({ homeDir: home }).config });
+
+  const { routine: long } = readRoutineDefinition({ homeDir: home, id: "long" });
+  assert.equal(long.timeLimitMinutes, 240);
+  assert.deepEqual(long.notifyCommand, notifyCommand);
+  const { routine: plain } = readRoutineDefinition({ homeDir: home, id: "plain" });
+  assert.equal(plain.timeLimitMinutes, 120);
+  assert.equal(plain.notifyCommand, undefined);
+
+  for (const timeLimitMinutes of [0, -5, 1.5, "240", null, 40_000]) {
+    write({ ...definition, timeLimitMinutes });
+    assert.throws(() => readRoutineDefinition({ homeDir: home, id: "long" }), /timeLimitMinutes must be a whole number/);
+  }
+  for (const bad of ["tell owner", [], ["tell", ""], null]) {
+    write({ ...definition, notifyCommand: bad });
+    assert.throws(() => readRoutineDefinition({ homeDir: home, id: "long" }), /notifyCommand must be a list/);
+  }
+});

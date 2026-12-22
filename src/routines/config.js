@@ -19,6 +19,10 @@ export const ROUTINE_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium
 const CODEX_THINKING_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh"]);
 const CLAUDE_THINKING_LEVELS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
+export const DEFAULT_ROUTINE_TIME_LIMIT_MINUTES = 120;
+// Node fires a timer longer than this at once, which would cut the run off at its start.
+const MAX_ROUTINE_TIME_LIMIT_MINUTES = Math.floor((2 ** 31 - 1) / 60_000);
+
 function requiredString(value, field, id) {
   if (typeof value !== "string" || !value.trim()) {
     throw new Error(`Routine ${id} requires non-empty ${field}.`);
@@ -51,6 +55,21 @@ function validateCalendar(value, id) {
     }
     return { hour, minute, weekday };
   });
+}
+
+function validateTimeLimitMinutes(value, id) {
+  if (value === undefined) return DEFAULT_ROUTINE_TIME_LIMIT_MINUTES;
+  if (!Number.isInteger(value) || value < 1 || value > MAX_ROUTINE_TIME_LIMIT_MINUTES) {
+    throw new Error(`Routine ${id} timeLimitMinutes must be a whole number from 1 to ${MAX_ROUTINE_TIME_LIMIT_MINUTES}.`);
+  }
+  return value;
+}
+
+function validateNotifyCommand(value, id) {
+  if (!Array.isArray(value) || value.length === 0 || value.some((part) => typeof part !== "string" || !part)) {
+    throw new Error(`Routine ${id} notifyCommand must be a list of non-empty strings: a command and its arguments.`);
+  }
+  return [...value];
 }
 
 export function validateRoutineDefinition(id, value, { homeDir } = {}) {
@@ -111,6 +130,8 @@ export function validateRoutineDefinition(id, value, { homeDir } = {}) {
     thinking,
     herdrSession: requiredString(value.herdrSession, "herdrSession", id),
     spaceTitleFormat,
+    timeLimitMinutes: validateTimeLimitMinutes(value.timeLimitMinutes, id),
+    ...(value.notifyCommand === undefined ? {} : { notifyCommand: validateNotifyCommand(value.notifyCommand, id) }),
   });
 }
 
