@@ -1239,6 +1239,95 @@ for (const [name, stop, told] of [
   });
 }
 
+async function startNotifiedClaude(timeouts = {}) {
+  const home = mkTempHome();
+  const notice = notifyFixture(home);
+  const { receipt } = await prepareQueuedWorker(home, claudeDefinition(home, { notifyCommand: notice.notifyCommand }));
+  const runtime = makeClaudeRuntime(home);
+  const context = claudeWorkerContext(home, receipt, runtime);
+  Object.assign(context.routineTimeouts, { initialTurnMs: 5_000, ...timeouts });
+  // The session stays open until the test closes it, as a slow shutdown does.
+  context.runClaudeCliImpl = (launch) => runtime.runClaudeCliImpl({ ...launch, signal: new AbortController().signal });
+  const worker = executeRoutineWorker(context);
+  await waitUntil(() => runtime.active, "Claude UI did not start");
+  runtime.emit("UserPromptSubmit", { promptSha256: receipt.prompt.effectiveSha256 });
+  await waitUntil(() => readReceipt(receipt).outcome === "prompt_admitted", "prompt was not admitted");
+  return { notice, receipt, runtime, worker };
+}
+const noticeCount = (notice) => (fs.existsSync(notice.count) ? Number(fs.readFileSync(notice.count, "utf8")) : 0);
+
+test("a Claude job that reported done just before the kill stays quiet and completed", async () => {
+  const { notice, receipt, runtime, worker } = await startNotifiedClaude();
+  runtime.emit("Stop", { jobStatus: { state: "done", detail: null }, backgroundTasks: 0, sessionCrons: 0 });
+  process.emit("SIGHUP");
+  runtime.closeTui(1);
+  await worker;
+  assert.equal(noticeCount(notice), 0);
+  assert.equal(readReceipt(receipt).outcome, "completed");
+  assert.equal(readReceipt(receipt).error ?? null, null);
+});
+
+test("a Claude run still shutting down at its deadline sends one notice", async () => {
+  const { notice, receipt, runtime, worker } = await startNotifiedClaude({ initialTurnMs: 400 });
+  process.emit("SIGTERM");
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  runtime.closeTui(1);
+  await worker;
+  assert.equal(noticeCount(notice), 1);
+  assert.match(fs.readFileSync(notice.file, "utf8"), /stopped before it finished[^]*interrupted by SIGTERM/);
+  assert.match(readReceipt(receipt).error, /interrupted by SIGTERM/);
+});
+
+test("a hangup while AIM is closing a failed Claude session sends the failure at once", async () => {
+  const { notice, receipt, runtime, worker } = await startNotifiedClaude({ "claudePark.failed": 5 });
+  runtime.emit("StopFailure", { error: "rate_limit" });
+  await waitUntil(() => readReceipt(receipt).parked, "AIM did not start closing the session");
+  assert.equal(noticeCount(notice), 0);
+  process.emit("SIGHUP");
+  await waitUntil(() => fs.existsSync(notice.file) && fs.readFileSync(notice.file, "utf8").includes("Receipt on"), "owner was not told");
+  assert.equal(runtime.active, true);
+  runtime.closeTui(1);
+  await worker;
+  assert.equal(noticeCount(notice), 1);
+  assert.match(fs.readFileSync(notice.file, "utf8"), /rate_limit/);
+  assert.match(readReceipt(receipt).error, /rate_limit/);
+});
+
+test("a Claude session killed on its own with work outstanding tells its owner", async () => {
+  const { notice, receipt, runtime, worker } = await startNotifiedClaude();
+  runtime.emit("Stop", { backgroundTasks: 1, sessionCrons: 0 });
+  await waitUntil(() => readReceipt(receipt).outcome === "completed", "turn not settled");
+  runtime.closeTui(1, "SIGTERM");
+  await worker;
+  assert.equal(noticeCount(notice), 1);
+  assert.equal(readReceipt(receipt).outcome, "needs_attention");
+});
+
+test("a kill after Codex has finished stays quiet, completed, and opens no follow-up", async () => {
+  const home = mkTempHome();
+  const notice = notifyFixture(home);
+  const { receipt } = await prepareQueuedWorker(home, codexDefinition(home, { notifyCommand: notice.notifyCommand }));
+  const runtime = makeCodexRuntime(home);
+  const context = workerContext(home, receipt, runtime);
+  const lockImpl = context.routineLockfileImpl ?? (await import("proper-lockfile")).default;
+  let releasing = false;
+  context.routineLockfileImpl = { ...lockImpl, async lock(...args) {
+    const release = await lockImpl.lock(...args);
+    return async () => {
+      releasing = true;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      process.emit("SIGTERM");
+      return release();
+    };
+  } };
+  await executeRoutineWorker(context);
+  assert.equal(releasing, true);
+  assert.equal(noticeCount(notice), 0);
+  assert.equal(readReceipt(receipt).outcome, "completed");
+  assert.equal(readReceipt(receipt).error ?? null, null);
+  assert.equal(runtime.calls.length, 1);
+});
+
 test("Codex resume failure preserves the completed job and records the TUI error", async () => {
   const home = mkTempHome();
   const { receipt } = await prepareQueuedWorker(home, codexDefinition(home));
@@ -1318,7 +1407,7 @@ function makeClaudeRuntime(home, options = {}) {
     get sessionOpen() { return sessionOpen; },
     get eventsPath() { return eventsPath; },
     get sessionId() { return sessionId; },
-    closeTui(status = 0) { close({ status, signal: null }); },
+    closeTui(status = 0, signal = null) { close({ status, signal }); },
     emit(type, extra = {}) {
       fs.appendFileSync(eventsPath, `${JSON.stringify({ type, sessionId, at: new Date().toISOString(), ...extra })}\n`);
     },

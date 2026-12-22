@@ -21,6 +21,7 @@ export function startJsonlRoutineTurn({
   eventsPath,
   stderr,
   onEvent,
+  onKill,
   spawnImpl = spawn,
   timeoutMs = 2 * 60 * 60 * 1_000,
   killGraceMs = 5_000,
@@ -70,9 +71,15 @@ export function startJsonlRoutineTurn({
   };
   const timeout = setTimeout(() => stop(new Error(`${agentName} initial turn exceeded ${timeoutMs}ms.`)), timeoutMs);
   const onInterrupt = () => stop(new Error(`${agentName} routine interrupted by SIGINT.`));
-  const onTerminate = () => stop(new Error(`${agentName} routine interrupted by SIGTERM.`));
+  // Reports the first reason the turn is ending, before waiting for it to end.
+  const kill = (name) => {
+    if (settled) return;
+    stop(new Error(`${agentName} routine interrupted by ${name}.`));
+    onKill?.(failure);
+  };
+  const onTerminate = () => kill("SIGTERM");
   const onHangup = () => {
-    stop(new Error(`${agentName} routine interrupted by SIGHUP.`));
+    kill("SIGHUP");
     if (settled) return;
     clearTimeout(killTimer);
     killTimer = setTimeout(() => signal("SIGKILL"), Math.min(HANGUP_GRACE_MS, killGraceMs));
