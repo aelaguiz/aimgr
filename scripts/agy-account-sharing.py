@@ -185,9 +185,6 @@ def check(command, log, console, plan_screen=False, api_key=False):
             raise Unverified("The signed-in account plan was unavailable.")
         raise Unverified("Google’s client did not confirm that interaction sharing is off.")
     finally:
-        if saved_tty:
-            termios.tcsetattr(0, termios.TCSADRAIN, saved_tty)
-            os.write(2, b'\x1b[?2004l\x1b[?1049l\x1b[?25h')
         # A Darwin session leader can stay in ttywait during exit while the
         # unread master is open. Release it before waiting for the child.
         os.close(master)
@@ -211,6 +208,9 @@ def check(command, log, console, plan_screen=False, api_key=False):
                 os.kill(pid, signal.SIGKILL)
             try: os.waitpid(pid, 0)
             except ChildProcessError: pass
+        if saved_tty:  # Last, because a closed tab makes this fail and the client must already be gone.
+            termios.tcsetattr(0, termios.TCSADRAIN, saved_tty)
+            os.write(2, b'\x1b[?2004l\x1b[?1049l\x1b[?25h')
 
 
 if __name__ == '__main__':
