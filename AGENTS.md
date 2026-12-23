@@ -16,6 +16,10 @@ Choose a helper's model and thinking level with `$model-routing` when you start 
 
 If your change can make someone else's work stop, wait or ask, have one reader who didn't write it answer two questions before it lands: who does this stop on an ordinary day, and when did its absence last hurt someone? With no such day and no words of Amir's, leave it out. Taking a stop out needs no reader. For three days in December Claude started without one flag. Its built-in judge refused 126 ordinary steps, and a tax form Amir had already approved sat unsent for five days.
 
+## How much to test
+
+Picture this change being wrong, and live. What would it cost the people who meet it, and how many are there? Would we find out, and could we take it back? The builder tests it once as the person it could break for, then the one or two things beside it that it could upset. Ask for a second person when it could cost people money, chips, progress or their way into the app, or stop them paying, and we wouldn't see it, couldn't undo it, or it would hit everyone at once. Otherwise the builder's own look is enough. Keep a new automated test only when the mistake would really hurt and using the app before it goes out wouldn't show it. Send a change back only when shipping it would hurt or bother the people it's for, or stop them paying. The `how-much-to-test` skill has the rest. This is our own tool, so one look is enough.
+
 ## Privacy investigations and test identities
 
 The [Claude and Codex privacy inventory](docs/AI_APP_PRIVACY_INVENTORY.md) is the
