@@ -363,7 +363,9 @@ export function createArtifactAdmission({ provider, runtimeRootDefault, privacyA
         }
         const selected = fsImpl.realpathSync(selectedCommand);
         const expected = manifest.files[manifest.entrypoint];
-        const verifiedInstalledEntry = !hashInstalledFiles && selected === path.join(root, manifest.entrypoint);
+        // The inventory already verified this exact administrator-protected
+        // entry in this admission. A distinct PATH target still needs its own hash.
+        const verifiedInstalledEntry = selected === path.join(root, manifest.entrypoint);
         const fd = fsImpl.openSync(selected, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
         try {
           const stat = fsImpl.fstatSync(fd);
