@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { handleLocalClaudeAuth } from "./claude-local-auth.js";
 import { podSkillHome, runPodSkillsRenderer } from "./pod-skills.js";
-import { loadClaudeRuntime } from "../../coordination/claude-runtime.js";
+import { loadClaudeRuntime, reopenClaudeStoreIfClosed } from "../../coordination/claude-runtime.js";
 import { updateClaudeEgressMetadata, readClaudeAccountMetadata } from "../../coordination/claude-metadata.js";
 import { closeRedisRuntime, isRedisConfigured, writeRedisLocalStateFromView } from "../../coordination/runtime.js";
 import { readApiCredentialRecord } from "../../coordination/redis-store.js";
@@ -422,6 +422,7 @@ async function handleRedisClaudeRun(context, { launchCwd = context.cwd ?? proces
         // A local policy setter takes EX. Reload metadata after joining SH so
         // a snapshot read before that setter cannot restore its prior route.
         if(!runtime.offline) {
+          await reopenClaudeStoreIfClosed(runtime, { connectRedisStoreImpl: context.connectRedisStoreImpl });
           metadata=(await readClaudeAccountMetadata(runtime.store)).find(item=>item.label===label);
           if(!metadata) throw localLoginRequired(label);
           localOptions.metadata=metadata;

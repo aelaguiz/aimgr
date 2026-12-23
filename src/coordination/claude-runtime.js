@@ -49,3 +49,10 @@ export async function loadClaudeRuntime({ homeDir, connectRedisStoreImpl = conne
   const accountNotes = store ? await readAccountNotes(store).catch(() => null) : null;
   return { redis, store, snapshot, state, localState, environment, offline, accountNotes, providerScope: ANTHROPIC_PROVIDER, updatedBy: 'aimgr-cli' };
 }
+
+// The connection closes itself after 5 idle seconds. Checking Claude's settings between two reads of the account
+// list takes longer than that on a busy machine, so a launch reopens it before the second read.
+export async function reopenClaudeStoreIfClosed(runtime, { connectRedisStoreImpl = connectRedisStore } = {}) {
+  if (runtime.store.client?.isOpen !== false) return;
+  runtime.store = await connectRedisStoreImpl({ ...runtime.redis, connectionPolicy: REDIS_CONNECTION_POLICY_ONE_SHOT });
+}
