@@ -465,6 +465,10 @@ Earlier Claude acceptance preserved configured Claude OTel collectors. The per-m
 
 The Codex milestone-1 workflow review also found that built-in `view_image` cannot read unrelated `/tmp` screenshots used by existing QA workflows, on both isolated platforms. This is a compatibility defect, not a new privacy requirement or permission to restrict those workflows. The earlier full acceptance claim must be read with that later finding.
 
+### Executable selection
+
+Each Claude admission hashes the installed executable against the approved inventory. A PATH selection that resolves to that exact administrator-protected path uses the hash from the same admission and still checks execution access. A different PATH target must pass its own SHA-256 comparison before AI Manager starts the approved copy. Codex verifies installed bytes when publishing the protected bundle and also hashes any distinct PATH target during admission.
+
 ### Keeping the inventory current
 
 A change to a client version, launcher, identity store, telemetry setting, proxy path or approved exception should update the affected mechanism here. Record the exact version/source, what is read, what is stored, what is actually sent, recipient and trigger, and the strongest available evidence. Keep unresolved branches explicit. Preserve historical receipts and explain what later evidence supersedes.

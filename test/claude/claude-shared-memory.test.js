@@ -10,6 +10,7 @@ import {
   CLAUDE_SHARED_MEMORY_ENV_KEY,
   describeFoldedClaudeMemories,
   foldManagedClaudeMemories,
+  foldManagedClaudeMemoriesAtLaunch,
   summarizeClaudeSharedMemory,
 } from "../../src/targets/claude-shared-memory.js";
 import { runCli } from "../helpers/cli-runner.js";
@@ -155,6 +156,25 @@ test("a memory still being written, a linked folder, and a second mover are left
     { label: "alpha", project: PROJECT, moved: 2, identical: 0, variant: 0 },
   ]);
   assert.deepEqual(fs.readdirSync(sharedMemoryDir(home)).sort(), ["MEMORY.md", "mid-write.md", "old.md"]);
+});
+
+test("launches sweep for stragglers at most once an hour, and a busy sweep doesn't count", () => {
+  const home = mkTempHome();
+  const alpha = accountMemoryDir(home, "alpha");
+  const sweep = (nowMs) => foldManagedClaudeMemoriesAtLaunch({ userHomeDir: home, nowMs });
+  const now = Date.now();
+  saveMemory(alpha, "first.md", "one");
+  const lockPath = path.join(home, ".aimgr", "claude-memory-fold.lock");
+  fs.mkdirSync(lockPath);
+  assert.equal(sweep(now).busy, true);
+  fs.rmdirSync(lockPath);
+  assert.equal(sweep(now).folded.length, 1);
+
+  saveMemory(alpha, "second.md", "two");
+  assert.deepEqual(sweep(now + HOUR_MS / 2), { busy: false, folded: [] });
+  assert.deepEqual(fs.readdirSync(alpha), ["second.md"]);
+  assert.equal(sweep(now + HOUR_MS + 1000).folded.length, 1);
+  assert.deepEqual(fs.readdirSync(alpha), []);
 });
 
 test("a normal launch moves stragglers in and says so; login staging does not", async () => {
