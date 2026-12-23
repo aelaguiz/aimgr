@@ -133,6 +133,42 @@ test("Redis connection policies bound observations and initial leased acquisitio
   assert.equal(destroyed, true);
 });
 
+test("a lost first connection is tried again on a fresh client, and a refusal is not", async (t) => {
+  const socketLifetime = setInterval(() => {}, 1_000);
+  t.after(() => clearInterval(socketLifetime));
+  const run = async (outcomes) => {
+    const clients = [];
+    const createClientImpl = () => {
+      const outcome = outcomes[clients.length];
+      const made = {
+        destroyed: false,
+        on() {},
+        connect: () => (outcome === "stall" ? new Promise(() => {}) : outcome ? Promise.reject(outcome) : Promise.resolve()),
+        destroy() { made.destroyed = true; },
+      };
+      clients.push(made);
+      return made;
+    };
+    const store = await connectRedisStore({
+      url: "redis://example.invalid:6379", keyPrefix: "aimgr:retry-test", initialConnectTimeoutMs: 5, createClientImpl,
+    }).catch((error) => ({ error }));
+    return { store, clients };
+  };
+  const lost = Object.assign(new Error("getaddrinfo EAI_AGAIN"), { code: "EAI_AGAIN" });
+
+  const recovered = await run(["stall", lost, null]);
+  assert.equal(recovered.store.client, recovered.clients[2]);
+  assert.deepEqual(recovered.clients.map((made) => made.destroyed), [true, true, false]);
+
+  const down = await run(["stall", "stall", "stall", null]);
+  assert.match(down.store.error.message, /initial connection timed out/);
+  assert.equal(down.clients.length, 3);
+
+  const refused = await run([new Error("WRONGPASS invalid username-password pair"), null]);
+  assert.match(refused.store.error.message, /WRONGPASS/);
+  assert.equal(refused.clients.length, 1);
+});
+
 test("Redis store publishes one indexed credential record per provider and label", async () => {
   const store = await connectRedisStore({ client: new FakeRedisClient(), keyPrefix: "aimgr:test" });
 

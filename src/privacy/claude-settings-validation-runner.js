@@ -4,6 +4,9 @@ import { spawn } from "node:child_process";
 import { ClaudePrivacySettingsError } from "./claude-settings.js";
 import { assertClaudeSettingsDoctorIdentity, assertClaudeSettingsDoctorResult } from "./claude-settings-validator.js";
 
+// The check is quick on a quiet machine. On a full one it can need far longer, and
+// giving up at 12 seconds refused sessions whose settings were fine (Dec 22, 2026: M3 Max twice, Mini 5 once).
+export const SETTINGS_CHECK_TIMEOUT_MS = 60_000;
 const fail = () => { throw new ClaudePrivacySettingsError("the isolated native settings check could not complete safely"); };
 
 /** Run the already admitted build's doctor in a disposable restricted child.
@@ -22,7 +25,7 @@ const fail = () => { throw new ClaudePrivacySettingsError("the isolated native s
  */
 export async function validateClaudeSettingsSnapshot({
   snapshot, expected, nativeLauncher, scratchParent, managedPolicy,
-  spawnImpl = spawn, sourceAcceptance = false,
+  spawnImpl = spawn, sourceAcceptance = false, timeoutMs = SETTINGS_CHECK_TIMEOUT_MS,
 } = {}) {
   let scratch, environmentFd;
   try {
@@ -63,7 +66,7 @@ export async function validateClaudeSettingsSnapshot({
     const args = ["v1", managedPolicy ? "validate-managed" : "validate", scratch, settingsFile, scratch,
       "3", String(reads.length), ...reads, "0", "--"];
     const result = await new Promise(resolve => {
-      let child, timeout, failure, status = null, signal = null;
+      let child, timeout, failure, timedOut = false, status = null, signal = null;
       const chunks = { stdout: [], stderr: [] };
       const bytes = { stdout: 0, stderr: 0 };
       const stopGroup = () => {
@@ -79,7 +82,7 @@ export async function validateClaudeSettingsSnapshot({
       child = spawnImpl(command, args, { cwd: scratch, env, shell: false,
         detached: true, stdio: ["ignore", "pipe", "pipe", ...(environmentFd !== undefined ? [environmentFd] : [])] });
       if (environmentFd !== undefined) { fs.closeSync(environmentFd); environmentFd = undefined; }
-      timeout = setTimeout(() => { failure = true; stopGroup(); }, 12000);
+      timeout = setTimeout(() => { failure = true; timedOut = true; stopGroup(); }, timeoutMs);
       for (const name of ["stdout", "stderr"]) {
         child[name].on("data", chunk => {
           bytes[name] += chunk.length;
@@ -94,11 +97,14 @@ export async function validateClaudeSettingsSnapshot({
         clearTimeout(timeout);
         // Wait for stdio closure before deleting the disposable scratch. No
         // raw diagnostic output is returned to callers or attached to errors.
-        resolve({ status, signal, error: failure ? true : null,
+        resolve({ status, signal, timedOut, error: failure ? true : null,
           stdout: Buffer.concat(chunks.stdout).toString("utf8"),
           stderr: Buffer.concat(chunks.stderr).toString("utf8") });
       });
     });
+    if (result.timedOut) {
+      throw new ClaudePrivacySettingsError(`the isolated native settings check did not finish within ${Math.round(timeoutMs / 1000)} seconds, usually because this machine is too busy; try again when it is quieter`);
+    }
     const sourceAccepted = assertClaudeSettingsDoctorResult(result, expected, { managedPolicy: Boolean(managedPolicy), sourceAcceptance });
     snapshot.assertUnchanged();
     return Object.freeze(sourceAcceptance ? { sourceAccepted, settingsDigest: snapshot.digest }
