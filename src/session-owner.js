@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scopeIds } from "./launch-evidence.js";
+import { learningNamesCommand } from "./learning-names.js";
 
 const VALID_RUNTIMES = new Set(["claude", "codex", "agy"]);
 const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -309,40 +310,39 @@ export function buildSessionStartHookCommand(runtime, { scriptPath = THIS_FILE }
 }
 
 // The settings this reads can come from another machine (a synced ~/.claude/settings.json), so an
-// existing session-owner entry may name a Node or script path that does not exist here. Any entry
-// for this runtime whose command is not this machine's exact command is replaced, and other hooks
-// in the same entry are kept.
+// existing entry may name a Node or script path that does not exist here. Any entry for this runtime
+// whose command is not this machine's exact command is replaced, and other hooks in the same entry are
+// kept. The learning names hook is registered beside the session-owner hook.
 export function mergeSessionStartHook(existingHooks, runtime, { scriptPath = THIS_FILE } = {}) {
-  const command = buildSessionStartHookCommand(runtime, { scriptPath });
   const hooks = existingHooks && typeof existingHooks === "object" && !Array.isArray(existingHooks)
     ? structuredClone(existingHooks)
     : {};
-  const isOwnerHook = (h) =>
-    typeof h?.command === "string" && h.command.includes("session-owner.js") && h.command.includes(runtime);
-  let current = false;
-  const list = [];
-  for (const entry of Array.isArray(hooks.SessionStart) ? hooks.SessionStart : []) {
-    if (!Array.isArray(entry?.hooks) || !entry.hooks.some(isOwnerHook)) {
-      list.push(entry);
-      continue;
-    }
-    const kept = entry.hooks.filter((h) => {
-      if (!isOwnerHook(h)) return true;
-      if (h.command === command && !current) {
-        current = true;
-        return true;
+  for (const [script, command, timeout] of [
+    ["session-owner.js", buildSessionStartHookCommand(runtime, { scriptPath }), 5],
+    ["learning-names.js", learningNamesCommand(runtime), 10],
+  ]) {
+    const isOurs = (h) =>
+      typeof h?.command === "string" && h.command.includes(script) && h.command.endsWith(` ${runtime}`);
+    let current = false;
+    const list = [];
+    for (const entry of Array.isArray(hooks.SessionStart) ? hooks.SessionStart : []) {
+      if (!Array.isArray(entry?.hooks) || !entry.hooks.some(isOurs)) {
+        list.push(entry);
+        continue;
       }
-      return false;
-    });
-    if (kept.length > 0) list.push({ ...entry, hooks: kept });
+      const kept = entry.hooks.filter((h) => {
+        if (!isOurs(h)) return true;
+        if (h.command === command && !current) {
+          current = true;
+          return true;
+        }
+        return false;
+      });
+      if (kept.length > 0) list.push({ ...entry, hooks: kept });
+    }
+    if (!current) list.push({ matcher: "*", hooks: [{ type: "command", command, timeout }] });
+    hooks.SessionStart = list;
   }
-  if (!current) {
-    list.push({
-      matcher: "*",
-      hooks: [{ type: "command", command, timeout: 5 }],
-    });
-  }
-  hooks.SessionStart = list;
   return hooks;
 }
 
