@@ -114,3 +114,18 @@ test("native spawn failure and excessive output refuse and remove scratch", asyn
     assert.equal(fs.existsSync(scratch), false);
   }
 });
+
+test("a check cut off by its time limit says so, and never validates even with a complete report", async t => {
+  const f = fixture(t); let scratch;
+  await assert.rejects(validateClaudeSettingsSnapshot({ ...f.args, timeoutMs: 20,
+    spawnImpl(command, args, options) {
+      scratch = options.cwd;
+      const child = new EventEmitter(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+      setTimeout(() => {
+        child.stdout.emit("data", Buffer.from(f.output));
+        child.emit("exit", 0, null); child.emit("close", 0, null);
+      }, 80);
+      return child;
+    } }), error => error.code === "AIMGR_CLAUDE_PRIVACY_SETTINGS" && /did not finish within .* too busy/.test(error.message));
+  assert.equal(fs.existsSync(scratch), false);
+});

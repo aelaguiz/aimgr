@@ -126,6 +126,16 @@ async function connectWithInitialDeadline(client, timeoutMs) {
   }
 }
 
+// One lost packet can use up a whole attempt: a Linux resolver waits 5 seconds before it asks again.
+// A fresh attempt usually connects at once. A refusal from the server itself is an answer, so it isn't retried.
+const INITIAL_CONNECT_ATTEMPTS = 3;
+const RETRYABLE_CONNECT_CODES = new Set(["EAI_AGAIN", "ENOTFOUND", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EPIPE"]);
+
+function isLostConnection(error) {
+  return RETRYABLE_CONNECT_CODES.has(error?.code)
+    || /initial connection timed out|connection timeout|socket closed unexpectedly/i.test(String(error?.message ?? ""));
+}
+
 export async function connectRedisStore({
   url,
   keyPrefix,
@@ -141,21 +151,30 @@ export async function connectRedisStore({
   const policy = buildRedisConnectionPolicy(connectionPolicy, {
     timeoutMs: initialConnectTimeoutMs,
   });
-  const redisClient = client ?? createClientImpl({
-    ...policy.clientOptions,
-    ...clientOptions,
-    socket: {
-      ...policy.clientOptions.socket,
-      ...(clientOptions.socket ?? {}),
-    },
-    url,
-  });
-  if (!client) {
-    redisClient.on("error", () => {});
+  const connect = async () => {
+    const candidate = createClientImpl({
+      ...policy.clientOptions,
+      ...clientOptions,
+      socket: {
+        ...policy.clientOptions.socket,
+        ...(clientOptions.socket ?? {}),
+      },
+      url,
+    });
+    candidate.on("error", () => {});
     await connectWithInitialDeadline(
-      redisClient,
+      candidate,
       normalizeTimeoutMs(initialConnectTimeoutMs, policy.initialConnectTimeoutMs),
     );
+    return candidate;
+  };
+  let redisClient = client;
+  for (let attempt = 1; !redisClient; attempt += 1) {
+    try {
+      redisClient = await connect();
+    } catch (error) {
+      if (attempt >= INITIAL_CONNECT_ATTEMPTS || !isLostConnection(error)) throw error;
+    }
   }
   return {
     client: redisClient,
