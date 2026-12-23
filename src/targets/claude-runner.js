@@ -21,7 +21,7 @@ import {
 import {
   CLAUDE_SHARED_MEMORY_ENV_KEY,
   describeFoldedClaudeMemories,
-  foldManagedClaudeMemories,
+  foldManagedClaudeMemoriesAtLaunch,
   resolveClaudeSharedMemoryBase,
 } from "./claude-shared-memory.js";
 
@@ -585,7 +585,7 @@ export async function prepareClaudeCliLaunch({
       fsImpl,
     }), null, warn);
     optionalCustomization("shared memory", () => {
-      const { folded } = foldManagedClaudeMemories({ userHomeDir: resolvedUserHome, fsImpl });
+      const { folded } = foldManagedClaudeMemoriesAtLaunch({ userHomeDir: resolvedUserHome, fsImpl });
       const notice = describeFoldedClaudeMemories(folded);
       if (notice) warn?.(notice);
     }, null, warn);
