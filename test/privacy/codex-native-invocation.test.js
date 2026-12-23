@@ -412,11 +412,16 @@ test("default approval_policy=never applies across profiles, resume, modelOnly a
   // modelOnly keeps read-only sandbox and includes default approval_policy="never".
   const modelOnlyRun = await runCase({ args: ["exec", "hi"], modelOnly: true });
   assert.ok(modelOnlyRun.nativeArgs.includes('approval_policy="never"'));
+  // The learning names hook goes with every managed launch except one that switches hooks off.
+  const hasNames = run => run.nativeArgs.some(value => value.startsWith("hooks.SessionStart=") && value.includes("learning-names.js"));
+  assert.equal(hasNames(await runCase({ args: ["exec", "hi"] })), true);
+  assert.equal(hasNames(await runCase({ args: ["--disable", "hooks", "exec", "hi"] })), false);
+  assert.equal(hasNames(modelOnlyRun), false);
   assert.ok(modelOnlyRun.nativeArgs.includes("-s") && modelOnlyRun.nativeArgs.includes("read-only"));
 
   // Explicit policy flags and config overrides (string or structured) are preserved without prepending -c approval_policy="never".
   const explicitOverride = await runCase({ args: ["-c", 'approval_policy="on-request"'] });
-  assert.deepEqual(explicitOverride.seenConfig, [
+  assert.deepEqual(explicitOverride.seenConfig.filter(value => !value.startsWith("hooks.")), [
     'mcp_oauth_credentials_store="file"',
     'approval_policy="on-request"',
   ]);

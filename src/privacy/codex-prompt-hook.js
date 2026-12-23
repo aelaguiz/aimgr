@@ -24,6 +24,8 @@ export const CODEX_PROMPT_HOOK_MARKER = "POD_RUNTIME_DELIVERY";
 // Codex 0.177.1 discovery keys a hook passed with -c by this synthetic source.
 export const CODEX_PROMPT_HOOK_KEY = "/<session-flags>/config.toml:user_prompt_submit:0:0";
 const TIMEOUT_SECONDS = 25;
+export const CODEX_SESSION_HOOK_KEY = "/<session-flags>/config.toml:session_start:0:0";
+const SESSION_TIMEOUT_SECONDS = 10;
 const ADHD_PLUGIN = "i-have-adhd@i-have-adhd";
 const SKILL_REFERENCE_PREFIX = "pod-base-i-have-adhd-";
 const SKILL_REFERENCE = /^pod-base-i-have-adhd-([1-9]\d*)-[\da-f-]{36}$/;
@@ -44,10 +46,34 @@ function sortedKeys(value) {
 
 /** Codex's trust hash: SHA-256 of the sorted JSON of the normalized handler
  * group (hooks/src/engine/discovery.rs hook_hash, config fingerprint.rs). */
-export function codexPromptHookHash(command) {
-  const identity = { event_name: "user_prompt_submit", hooks: [{ type: "command", command,
-    timeout: TIMEOUT_SECONDS, async: false, additionalContextLimit: 0 }] };
+export function codexPromptHookHash(command, event = "user_prompt_submit", timeout = TIMEOUT_SECONDS) {
+  const identity = { event_name: event, hooks: [{ type: "command", command,
+    timeout, async: false, additionalContextLimit: 0 }] };
   return `sha256:${createHash("sha256").update(JSON.stringify(sortedKeys(identity))).digest("hex")}`;
+}
+
+/** The SessionStart hook a launch passes as session flags, and the state entry that trusts it. */
+function sessionStartHook(command) {
+  return {
+    override: `hooks.SessionStart=[{hooks=[{type="command",command=${JSON.stringify(command)},timeout=${SESSION_TIMEOUT_SECONDS},additionalContextLimit=0}]}]`,
+    state: `${JSON.stringify(CODEX_SESSION_HOOK_KEY)}={trusted_hash=${JSON.stringify(
+      codexPromptHookHash(command, "session_start", SESSION_TIMEOUT_SECONDS))},enabled=true}`,
+  };
+}
+
+function hookDisables(parsed) {
+  const end = parsed.originalArgs.indexOf("--");
+  return parsed.optionSpans.filter(span => span.key === "--disable" && (end === -1 || span.start < end)
+    && (parsed.originalArgs[span.start] === "--disable=hooks"
+      || (parsed.originalArgs[span.start] === "--disable" && parsed.originalArgs[span.start + 1] === "hooks")));
+}
+
+/** Arguments that add the SessionStart hook to a launch without a Pod Base prompt hook. A launch that
+ * switches hooks off keeps them off, and an unverified Codex would ask the person to review the hook. */
+export function codexSessionStartArgs(command, parsed, { version }) {
+  if (!CODEX_PROMPT_HOOK_VERSIONS.has(version) || hookDisables(parsed).length) return [];
+  const { override, state } = sessionStartHook(command);
+  return ["-c", override, "-c", `hooks.state={${state}}`];
 }
 
 function isFile(file) {
@@ -190,15 +216,12 @@ function projectDefinesHooks(cwd, codexHome) {
  * admitted native Codex version; `managed` holds the managed policy documents
  * (inspectCodexManagedPolicy), including the macOS managed preferences. */
 export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHome = settingsHome, cwd, version, systemDir = "/etc/codex",
-  managed = [] }) {
+  managed = [], sessionStartCommand }) {
   if (typeof command !== "string" || !command.trim() || command.length > 8192 || /[\u0000-\u001f\u007f]/.test(command)) {
     throw new Error(`${CODEX_PROMPT_HOOK_ENV} must be one printable command line.`);
   }
   const parsed = codexArguments(launchArgs, { cwd });
-  const end = parsed.originalArgs.indexOf("--");
-  const disables = parsed.optionSpans.filter(span => span.key === "--disable" && (end === -1 || span.start < end)
-    && (parsed.originalArgs[span.start] === "--disable=hooks"
-      || (parsed.originalArgs[span.start] === "--disable" && parsed.originalArgs[span.start + 1] === "hooks")));
+  const disables = hookDisables(parsed);
   if (!disables.length) throw new Error(`${CODEX_PROMPT_HOOK_ENV} needs the launch's own --disable hooks.`);
   const removed = new Set(disables.flatMap(span => Array.from({ length: span.end - span.start }, (_, i) => span.start + i)));
   const rest = launchArgs.filter((_, i) => !removed.has(i));
@@ -216,14 +239,14 @@ export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHo
     if (!CODEX_PROMPT_HOOK_VERSIONS.has(version)) throw new Skip(`Codex ${version} is not a version this hook was verified on`);
     const policy = managed.find(document => document.value && ["hooks", "plugins"].some(key => Object.hasOwn(document.value, key)));
     if (policy) throw new Skip(`${policy.source} configures hooks or plugins`);
-    return hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir, skills });
+    return hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir, skills, sessionStartCommand });
   } catch (error) {
     if (error instanceof Skip) return { args: launchArgs, skipped: error.message };
     throw error;
   }
 }
 
-function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir, skills }) {
+function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir, skills, sessionStartCommand }) {
   // Machine-wide and managed hooks need no trust, so --enable hooks would run them.
   if (isFile(path.join(systemDir, "hooks.json")) || ["config.toml", "managed_config.toml", "requirements.toml"]
     .some(name => { const value = settingsValue(path.join(systemDir, name)); return Object.hasOwn(value, "hooks") || Object.hasOwn(value, "plugins"); })) {
@@ -240,7 +263,10 @@ function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir
   if (project) throw new Skip(`${project} defines project hooks or plugins`);
   const keys = new Set(settings.flatMap(hooks => hooks.state && typeof hooks.state === "object" ? Object.keys(hooks.state) : []));
   keys.delete(CODEX_PROMPT_HOOK_KEY);
+  const start = sessionStartCommand ? sessionStartHook(sessionStartCommand) : null;
+  if (start) keys.delete(CODEX_SESSION_HOOK_KEY);
   const state = [`${JSON.stringify(CODEX_PROMPT_HOOK_KEY)}={trusted_hash=${JSON.stringify(codexPromptHookHash(command))},enabled=true}`,
+    ...(start ? [start.state] : []),
     ...[...keys].sort().map(key => `${JSON.stringify(key)}={enabled=false}`)];
   // Last setting wins: the user's config.toml, its profile file, then the launch's own -c.
   const enabled = new Map();
@@ -259,6 +285,7 @@ function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir
   return { skipped: null, releaseSkill, args: [
     "--enable", "hooks",
     "-c", `hooks.UserPromptSubmit=[{hooks=[{type="command",command=${JSON.stringify(command)},timeout=${TIMEOUT_SECONDS},additionalContextLimit=0}]}]`,
+    ...(start ? ["-c", start.override] : []),
     "-c", `hooks.state={${state.join(",")}}`,
     ...withSkillOverride(rest, remaining, releaseSkill),
   ] };
