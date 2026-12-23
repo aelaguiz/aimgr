@@ -20,6 +20,7 @@ const MEMORY_INDEX_FILE = "MEMORY.md";
 const SAFE_LABEL = /^[A-Za-z0-9_.-]+$/;
 const INDEX_LINK_TARGET = /\]\(([^)\s]+)\)/;
 const FOLD_LOCK_STALE_MS = 60_000;
+const FOLD_EVERY_MS = 60 * 60 * 1000;
 // A file this fresh may still be mid-write by a live session.
 const FOLD_SETTLE_MS = 2_000;
 
@@ -310,7 +311,8 @@ function foldProject({ destDir, sources, fsImpl }) {
 
 // Moves memories that a session saved in its own account home into the shared
 // store. Sessions started before this existed, or by a Claude build that stops
-// honoring the memory base, keep writing there; each launch sweeps them up.
+// honoring the memory base, keep writing there; a launch sweeps them
+// up, at most once an hour (foldManagedClaudeMemoriesAtLaunch).
 // Nothing in the shared store is overwritten: a same-named memory with
 // different text is kept beside it as `<name>--<label>.md`.
 export function foldManagedClaudeMemories({
@@ -352,6 +354,18 @@ export function foldManagedClaudeMemories({
       // A stale-lock reclaim already removed it.
     }
   }
+}
+
+// The sweep looks in every project folder of every account home (23,000 on
+// Amir's M5), and a busy Mac starts more than a thousand sessions an hour, so
+// a launch sweeps only when none has in the last hour.
+export function foldManagedClaudeMemoriesAtLaunch({ userHomeDir, fsImpl = fs, nowMs = Date.now() } = {}) {
+  const marker = path.join(requireAbsoluteHome(userHomeDir), ".aimgr", "claude-memory-fold.last");
+  const last = fsImpl.statSync(marker, { throwIfNoEntry: false });
+  if (last && nowMs - last.mtimeMs < FOLD_EVERY_MS) return { busy: false, folded: [] };
+  const result = foldManagedClaudeMemories({ userHomeDir, fsImpl, nowMs });
+  if (!result.busy) fsImpl.writeFileSync(marker, "");
+  return result;
 }
 
 export function describeFoldedClaudeMemories(folded) {

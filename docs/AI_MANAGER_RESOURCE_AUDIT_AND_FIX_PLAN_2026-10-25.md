@@ -118,9 +118,10 @@ change does not introduce a new central daemon to do that.
 2. **Old account-specific memories still need discovery.** The measured
    half-second walk found no pending memory content and read no transcript
    bodies. Older running Claude builds can still write memories into account
-   homes, so removing the sweep could hide those memories. If this becomes a
-   measured bottleneck, coalesce concurrent discovery under the existing lock
-   before considering a cache or a longer migration interval.
+   homes, so removing the sweep could hide those memories. On December 23 it
+   cost 0.4 CPU-seconds on each of about 1,200 launches an hour on the M5, over
+   22,966 project folders holding none, so launches now sweep at most once an
+   hour.
 3. **Prime reads changed branch history.** Unchanged polling now does no
    transcript I/O. If long active Prime sessions remain expensive, build a
    branch-aware append observer that invalidates on rewrites. A tail-only read
