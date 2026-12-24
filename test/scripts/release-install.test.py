@@ -531,15 +531,16 @@ printf fresh > node_modules/sample
     def test_install_removes_only_old_releases_nothing_uses(self):
         shutil.copy(REPO / 'scripts/retire-releases.py', self.release / 'scripts')
         releases = self.data / 'releases'
-        unused, resumed, running, recent = (releases / (letter * 40) for letter in 'bcde')
+        unused, resumed, running, recent, prime = (releases / (letter * 40) for letter in 'bcde9')
         leftover = releases / ('.incomplete-' + 'f' * 40 + '-123')
-        for path in (unused, resumed, running, recent, leftover):
+        for path in (unused, resumed, running, recent, prime, leftover):
             path.mkdir()
             (path / 'program.py').write_text('import time; print("up", flush=True); time.sleep(60)')
             if path != recent:
                 os.utime(path, (time.time() - 8 * 86400,) * 2)
         settings = self.home / '.aimgr/claude-homes/account/.claude/.aimgr-user-hooks.json'
         write_json(settings, dict(command=str(resumed / 'program.py')))
+        write_json(self.home / '.prime/agent/sessions/project/one.jsonl', dict(aim=str(prime / 'bin/aimgr.js')))
         session = subprocess.Popen([sys.executable, str(running / 'program.py')], stdout=subprocess.PIPE)
         self.addCleanup(session.communicate)
         self.addCleanup(session.kill)
@@ -550,13 +551,13 @@ printf fresh > node_modules/sample
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Old releases kept', result.stderr)
-        self.assertEqual(len(list(releases.iterdir())), 6)
+        self.assertEqual(len(list(releases.iterdir())), 7)
 
         settings.chmod(0o600)
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Removed 2 releases', result.stdout)
-        self.assertEqual(set(releases.iterdir()), {self.release, resumed, running, recent})
+        self.assertEqual(set(releases.iterdir()), {self.release, resumed, running, recent, prime})
 
     def test_codex_install_failure_never_replaces_wrappers(self):
         self.env['FAIL_PROVIDER'] = 'codex'

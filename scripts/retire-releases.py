@@ -2,7 +2,8 @@
 
 Arguments: the releases folder and the release just installed. A release is in use while a running
 program or a saved setting names it. Claude's per-account settings name the release that wrote them,
-and a resumed session reads them again. If any of that can't be read, every release stays.
+and a resumed session reads them again. Prime names it in each session's journal. If any of that
+can't be read, every release stays.
 """
 import fcntl
 import os
@@ -18,12 +19,12 @@ NAMED = re.compile(rb"/releases/([a-f0-9]{40})")
 FOLDER = re.compile(r"(?:\.(?:building|incomplete)-)?([a-f0-9]{40})(?:-\d+)?")
 # Folders that hold settings, and how many levels below each one to read.
 SETTINGS = [
-    (".aimgr", 5), (".claude", 0), (".codex", 1), (".pi", 2), (".prime", 2), (".hermes", 1),
+    (".aimgr", 5), (".claude", 0), (".codex", 1), (".pi", 2), (".prime", 5), (".hermes", 1),
     (".config/herdr", 4), (".local/state/herdr", 4), (".config/pod-dashboard", 2), (".config/systemd", 3),
     (".local/bin", 0), (".", 0), ("Library/LaunchAgents", 0), ("/Library/LaunchAgents", 0),
     ("/Library/LaunchDaemons", 0), ("/etc/systemd/system", 1), ("/etc/cron.d", 0),
 ]
-SUFFIXES = {"", ".json", ".toml", ".yaml", ".yml", ".plist", ".service", ".timer", ".conf", ".sh", ".js", ".mjs", ".py"}
+SUFFIXES = {"", ".json", ".jsonl", ".toml", ".yaml", ".yml", ".plist", ".service", ".timer", ".conf", ".sh", ".js", ".mjs", ".py"}
 # What sessions wrote or downloaded under an account's folder. None of it starts a program.
 CONTENT = {"projects", "sessions", "conversations", "brain", "plugins", "skills", "pod-skill-projects", "cache",
            "node_modules", ".git", "file-history", "shell-snapshots", "tasks", "todos", "telemetry", "Library"}
