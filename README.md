@@ -43,6 +43,10 @@ last commit that passed if either fails. The installer:
 4. Copies only the `aimgr` skill into `~/.agents/skills/aimgr`, linked from `~/.claude/skills`.
 5. Runs AI Manager's launchd services through `aim`, restarts the long-running ones, and links
    the plain `claude` command to the active reviewed Claude.
+6. Sets non-prompting permissions as the default for the plain `claude` and `codex` commands.
+7. Removes releases over a week old, unless a running program or a saved setting names them. Claude's
+   per-account settings do, and a resumed session reads them again. If it can't read some of that,
+   it keeps every release.
 
 A newly approved runtime reaches a machine when its bundle is copied into
 `~/.local/share/aimgr/runtime-bundles/`; the next install activates it.
