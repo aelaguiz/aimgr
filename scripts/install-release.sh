@@ -19,8 +19,9 @@
 #      point the plain `claude` command at the active reviewed Claude.
 #   6. Ensure native default non-prompting permissions in ~/.claude/settings.json and
 #      ~/.codex/config.toml (preserving existing permissions, sandbox and managed restrictions).
+#   7. Remove releases over a week old that no running program or saved setting names.
 #
-# scripts/check-install.sh checks the result. Old releases are kept: running sessions use them.
+# scripts/check-install.sh checks the result.
 set -euo pipefail
 
 repo="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -125,3 +126,6 @@ else
 fi
 
 say "AI Manager ${commit:0:12} installed from $repo"
+
+# 7. Old releases. The install has already succeeded, so trouble here never fails it.
+/usr/bin/python3 -I "$release/scripts/retire-releases.py" "$data/releases" "$commit" || true
