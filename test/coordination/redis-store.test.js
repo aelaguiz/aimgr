@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import net from "node:net";
 import {
   buildRedisConnectionPolicy,
+  closeRedisStore,
   connectRedisStore,
   importCredentialsSnapshot,
   publishCredential,
@@ -267,4 +269,26 @@ test("Redis store imports credential snapshots into an empty namespace", async (
   assert.equal(snapshot.meta.migration.id, "import-1");
   assert.equal(snapshot.credentials[0].label, "boss");
   assert.deepEqual(snapshot.credentials[0].credential, { ok: true });
+});
+
+test("closing the store finishes when the server hangs up without answering", async (t) => {
+  const server = net.createServer((socket) => {
+    socket.on("error", () => {});
+    socket.on("data", (data) => {
+      const text = data.toString().toUpperCase();
+      if (/\r\nQUIT\r\n/.test(text)) return socket.end();
+      const commands = text.match(/(^|\r\n)\*\d+\r\n/g)?.length ?? 1;
+      return socket.write((/\r\nGET\r\n/.test(text) ? "$2\r\nhi\r\n" : "+OK\r\n").repeat(commands));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const store = await connectRedisStore({ url: `redis://127.0.0.1:${server.address().port}`, keyPrefix: "t" });
+  t.after(() => { if (store.client.isOpen) store.client.destroy(); });
+  assert.equal(await store.client.get("k"), "hi");
+  const closed = await Promise.race([
+    closeRedisStore(store).then(() => "closed"),
+    new Promise((resolve) => setTimeout(resolve, 1_000, "still waiting")),
+  ]);
+  assert.equal(closed, "closed");
 });

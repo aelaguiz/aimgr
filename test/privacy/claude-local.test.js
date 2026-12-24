@@ -134,7 +134,7 @@ test('abandoned native staging is never adopted; retry closes and reconnects coo
  fs.mkdirSync(abandoned,{recursive:true,mode:0o700});
  fs.writeFileSync(path.join(abandoned,'.credentials.json'),JSON.stringify({claudeAiOauth:bundle('orphan').claudeAiOauth}),{mode:0o600});
  let connections=0,closes=0,launched=false;
- const connect=async()=>{connections++;return {...store,ownsClient:true,client:{...client,eval:client.eval.bind(client),isOpen:true,quit:async()=>{closes++;},destroy:()=>{closes++;}}};};
+ const connect=async()=>{connections++;return {...store,ownsClient:true,client:{...client,eval:client.eval.bind(client),isOpen:true,close:async()=>{closes++;},destroy:()=>{closes++;}}};};
  const resolve=()=>process.execPath;
  resolve.prepareClaudeCliLaunchImpl=async input=>({...input});
  const output=new PassThrough();output.resume();
