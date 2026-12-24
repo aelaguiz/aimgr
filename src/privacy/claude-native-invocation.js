@@ -234,6 +234,9 @@ export async function prepareClaudeNativeInvocation({
     if (helperLaunch) environment.AIMGR_CLAUDE_LAUNCH_SCOPE = JSON.stringify(helperLaunch);
     const parsed = inspectClaudeArguments(effectiveArgs);
     const headless = parsed.eagerPrint || parsed.options.includes("-p") || parsed.options.includes("--print");
+    // On a subscription Claude stores a -p run's text for an hour, at 1.6 times the five-minute price.
+    // These runs almost never pause five minutes. One that does can set CLAUDE_CODE_PROMPT_CACHE_TTL=1h.
+    if (headless) environment.CLAUDE_CODE_PROMPT_CACHE_TTL ??= "5m";
     const terminal = Boolean(stdoutIsTTY && process.stdin.isTTY && !headless);
     const operation = parsed.options.includes("--fork-session") ? "fork"
       : parsed.options.some(option => ["-c", "--continue", "-r", "--resume"].includes(option)) ? "resume" : "start";

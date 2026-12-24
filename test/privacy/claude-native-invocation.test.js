@@ -161,6 +161,23 @@ test("a native headless JSON invocation keeps the exact Codex parent in supervis
   }
 });
 
+test("a -p run stores its text for five minutes unless its starter chose otherwise", async t => {
+  const f = fixture(t);
+  for (const [args, chosen, expected] of [
+    [["-p", "task"], undefined, "5m"],
+    [["-p", "task"], "1h", "1h"],
+    [["task"], undefined, undefined],
+  ]) {
+    const env = { ...f.options.env, ...(chosen && { CLAUDE_CODE_PROMPT_CACHE_TTL: chosen }) };
+    const prepared = await prepareClaudeNativeInvocation({ ...f.options, env, args });
+    try {
+      assert.equal(prepared.environment.CLAUDE_CODE_PROMPT_CACHE_TTL, expected);
+    } finally {
+      prepared.disposeBeforeStart();
+    }
+  }
+});
+
 test("Claude defaults to Opus 5.6 for every owner and standalone launch", async t => {
   const f = fixture(t);
   f.options.preparedLaunch.userHomeDir = f.root;
