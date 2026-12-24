@@ -129,7 +129,7 @@ for (const provider of ['claude', 'codex']) for (const existing of [true, false]
       const writes = wire.commands.filter(command => command[0] === 'EVAL' && command[1].includes(
         provider === 'claude' ? 'AIMGR_CLAUDE_METADATA_ENSURE_V1' : 'AIMGR_CODEX_METADATA_CREATE_V1'));
       assert.equal(writes.length, 1, 'must exercise the actual login metadata publication');
-      assert.equal(wire.commands.filter(command => command[0] === 'QUIT').length, 2, 'capture both login connections');
+      assert.equal(wire.commands.filter(command => command[0] === 'HELLO').length, 2, 'capture both login connections');
       assertNoRedisSecrets(wire.commands, secrets);
       const after = JSON.parse(await wire.database.get(key));
       assert.deepEqual(after.credential, existing ? legacy : {});

@@ -186,7 +186,9 @@ export async function connectRedisStore({
 
 export async function closeRedisStore(store) {
   if (store?.ownsClient && store.client?.isOpen) {
-    await store.client.quit();
+    // quit() waits for the server's goodbye. If the connection ends first, the redis client never
+    // settles that wait and Node exits 13 with no output (issue 130). close() asks for no reply.
+    await store.client.close();
   }
 }
 

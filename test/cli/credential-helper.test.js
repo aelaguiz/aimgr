@@ -396,9 +396,9 @@ test("credential-helper advance can use approved credits but never stays on the 
 test("credential-helper closes a connected Redis store when local runtime loading fails", async () => {
   const fixture = await helperFixture();
   fs.writeFileSync(path.join(fixture.homeDir, ".aimgr", "local-state.json"), "{broken-json");
-  let quits = 0;
-  fixture.client.quit = async () => {
-    quits += 1;
+  let closes = 0;
+  fixture.client.close = async () => {
+    closes += 1;
     fixture.client.isOpen = false;
   };
   const ownedStore = { ...fixture.store, ownsClient: true };
@@ -411,7 +411,7 @@ test("credential-helper closes a connected Redis store when local runtime loadin
   });
   assert.equal(result.exitCode, 1);
   assert.equal(JSON.parse(result.stdout).code, "coordination_unavailable");
-  assert.equal(quits, 1);
+  assert.equal(closes, 1);
   assert.equal(fixture.client.isOpen, false);
   assert.equal(signalEmitter.listenerCount("SIGTERM"), 0);
 });
