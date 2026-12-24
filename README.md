@@ -588,6 +588,11 @@ that member's spend. Enroll the launch key and the organization admin key from s
 input. AIM uses the admin key to read cost reports and price Anthropic usage
 for UTC days the cost report has yet to cover.
 
+OpenAI refuses Codex on the Fun Country organization's API keys while that organization
+is linked to the ChatGPT Business plan for its $500 of free API credit a month (since
+December 24, 2026). An OpenAI account here needs a key from another organization, or the
+CFO to unlink the credit first. Pod Base page PG-5463 has the details.
+
 ```bash
 aim keys admin anthropic < /path/to/admin-key
 aim keys add anthropic atlas --workspace wrkspc_… --start-date 2026-12-04 < /path/to/workspace-key
