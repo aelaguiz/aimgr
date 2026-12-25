@@ -19,6 +19,7 @@ import {
 import {
   CLAUDE_MANAGED_FILE_STORAGE_MODE,
   ensureSafeManagedClaudeStorage,
+  ownedFileProblem,
   readManagedClaudeNativeBundleFromFiles,
 } from "../credentials/claude-native-storage.js";
 import { writeJsonFileIfChanged, writeTextFileIfChanged } from "../io/json-store.js";
@@ -31,7 +32,6 @@ import { parseTimestampLikeToMs } from "../state/demand.js";
 import { ensureStateShape } from "../state/schema.js";
 import { buildWarningsFromClaudeTargetStatus, clearManagedClaudeCliActivation, getAnthropicCredentialMatchLabel, readClaudeCliTargetStatus } from "./claude-status.js";
 
-const MANAGED_CLAUDE_JSON_MAX_BYTES = 256 * 1024;
 export function currentRedisClaudeRecord(runtime, label) {
   return (runtime?.snapshot?.credentials ?? []).find(
     (record) => record.provider === ANTHROPIC_PROVIDER && record.label === label,
@@ -113,17 +113,8 @@ function snapshotProjectionFile(filePath, { fsImpl = fs } = {}) {
     if (error?.code === "ENOENT") return { exists: false, filePath };
     throw new Error("Could not inspect Claude projection target.");
   }
-  if (
-    !stat.isFile()
-    || stat.isSymbolicLink()
-    || stat.nlink !== 1
-    || !Number.isFinite(stat.size)
-    || stat.size < 0
-    || stat.size > MANAGED_CLAUDE_JSON_MAX_BYTES
-    || (typeof process.getuid === "function" && Number.isInteger(stat.uid) && stat.uid !== process.getuid())
-  ) {
-    throw new Error("Refusing to overwrite an unsafe Claude projection target.");
-  }
+  const problem = ownedFileProblem(stat);
+  if (problem) throw new Error(`Refusing to overwrite Claude's ${path.basename(filePath)}: ${problem}.`);
   fsImpl.chmodSync(filePath, 0o600);
   return {
     exists: true,

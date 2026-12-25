@@ -13,7 +13,9 @@ import {
   normalizeNonEmptyStringArray,
 } from "./claude-bundle.js";
 
-const LOCAL_JSON_MAX_BYTES = 256 * 1024;
+// Claude keeps feature-flag caches of over 100 KB each in .claude.json and writes
+// them again when they are removed, so a busy account's file keeps growing.
+export const LOCAL_JSON_MAX_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MIN_REMAINING_MS = 60_000;
 const SECURITY_INTERACTIVE_MAX_LINE_BYTES = 4000;
 const HEX_DIGITS = Buffer.from("0123456789abcdef", "ascii");
@@ -531,6 +533,20 @@ function assertOwnedDirectory(stat) {
     && (typeof process.getuid !== "function" || !Number.isInteger(stat.uid) || stat.uid === process.getuid());
 }
 
+// Says why AI Manager won't use one of an account's own files, or null when it can.
+export function ownedFileProblem(stat) {
+  if (stat.isSymbolicLink()) return "it is a symbolic link";
+  if (!stat.isFile()) return "it is not a regular file";
+  if (stat.nlink !== 1) return "it has more than one hard link";
+  if (typeof process.getuid === "function" && Number.isInteger(stat.uid) && stat.uid !== process.getuid()) {
+    return "it belongs to another user";
+  }
+  if (!(stat.size <= LOCAL_JSON_MAX_BYTES)) {
+    return `it is ${stat.size} bytes, over the ${LOCAL_JSON_MAX_BYTES} byte limit`;
+  }
+  return null;
+}
+
 function assertOwnedRegularFile(stat) {
   return stat.isFile()
     && !stat.isSymbolicLink()
@@ -592,8 +608,10 @@ export function ensureSafeManagedClaudeStorage({ descriptor, fsImpl = fs } = {})
       if (error?.code === "ENOENT") continue;
       throw new Error("Could not inspect a managed Claude credential file.");
     }
-    if (!assertOwnedRegularFile(stat) || !Number.isFinite(stat.size) || stat.size > LOCAL_JSON_MAX_BYTES) {
-      throw new Error("Refusing an unsafe managed Claude credential file.");
+    const problem = ownedFileProblem(stat);
+    if (problem) {
+      throw Object.assign(new Error(`Can't use this account's ${path.basename(filePath)}: ${problem}.`),
+        { code: "AIMGR_CLAUDE_LOCAL_FILE_REFUSED" });
     }
     fsImpl.chmodSync(filePath, 0o600);
     const verified = fsImpl.lstatSync(filePath);
