@@ -1,4 +1,4 @@
-import { HOUR_MS, PACE_WINDOWS, SAMPLE_SPACING_MS } from "../../src/status/pool-pace.js";
+import { HOUR_MS, PACE_WINDOWS, REFILL_DROP_POINTS, SAMPLE_SPACING_MS } from "../../src/status/pool-pace.js";
 export class FakeRedisClient {
   constructor({ nowMs = 0 } = {}) {
     this.values = new Map();
@@ -135,7 +135,7 @@ export class FakeRedisClient {
             partial = resetGap = false;
             joined = entry.verifiedOpening === true && at >= from;
             peak = entry.weekUsedPercent;
-          } else if (shift > HOUR_MS) {
+          } else if (shift > HOUR_MS || previous.weekUsedPercent - entry.weekUsedPercent >= REFILL_DROP_POINTS) {
             if (at > from) resetGap = true;
             peak = entry.weekUsedPercent;
           } else {
