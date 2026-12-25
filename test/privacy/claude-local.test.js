@@ -217,3 +217,13 @@ test('owner inventory failure keeps its verification error instead of claiming a
  // The failed check must still release EX so a corrected check can proceed.
  await assertLocalClaudeLoginTransitionAllowed(options);
 });
+test('an account whose .claude.json has grown past 256 KiB stays signed in and can sign in again; a refused file says why',async t=>{
+ const options=fixture(t);let local=await saveLocalClaudeLogin({...options,nativeClaudeBundle:bundle('first')});
+ const file=path.join(local.configDir,'.claude.json');
+ fs.writeFileSync(file,JSON.stringify({...JSON.parse(fs.readFileSync(file)),cachedFeatureFlags:'f'.repeat(3*1024*1024)}),{mode:0o600});
+ assert.equal(readLocalClaudeCredential(options).status,'ready');
+ local=await saveLocalClaudeLogin({...options,nativeClaudeBundle:bundle('second')});
+ assert.equal(local.status,'ready');assert.equal(JSON.parse(fs.readFileSync(file)).cachedFeatureFlags.length,3*1024*1024);
+ fs.linkSync(file,path.join(options.homeDir,'second-name'));
+ await assert.rejects(saveLocalClaudeLogin({...options,nativeClaudeBundle:bundle('third')}),/\.claude\.json: it has more than one hard link/);
+});

@@ -1,14 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
+import { LOCAL_JSON_MAX_BYTES } from "../credentials/claude-native-storage.js";
 import { writeJsonFileIfChanged } from "../io/json-store.js";
 import { claudeNativeProjectRoot } from "../privacy/claude-session-headers.js";
 
-const MAX_APP_STATE_BYTES = 2 * 1024 * 1024;
 
 function readAppState(filePath, { required = false } = {}) {
   try {
     const stat = fs.lstatSync(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_APP_STATE_BYTES) {
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > LOCAL_JSON_MAX_BYTES) {
       throw new Error("Claude app state is not a safe regular file.");
     }
     const value = JSON.parse(fs.readFileSync(filePath, "utf8"));

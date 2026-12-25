@@ -203,7 +203,8 @@ export async function handleLocalClaudeAuth(context) {
     if (!jsonl) throw error;
     const stoppedOwner = error.code === 'AIMGR_CLAUDE_LOCAL_LOGIN_REQUIRES_STOPPED_OWNER';
     emit({ type: 'error', ok: false, label, provider: 'anthropic',
-      ...(stoppedOwner ? {code:error.code,error:`Stop this account's Claude sessions and background work on this machine, then run aim claude login ${label} again.`} : {error:'Claude local login failed.'}) });
+      ...(stoppedOwner ? {code:error.code,error:`Stop this account's Claude sessions and background work on this machine, then run aim claude login ${label} again.`}
+        : error.code === 'AIMGR_CLAUDE_LOCAL_FILE_REFUSED' ? {code:error.code,error:error.message} : {error:'Claude local login failed.'}) });
     context.setExitCode(1);
   } finally {
     if (timeout) clearTimeout(timeout);
