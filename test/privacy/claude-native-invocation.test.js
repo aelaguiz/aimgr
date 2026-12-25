@@ -161,6 +161,38 @@ test("a native headless JSON invocation keeps the exact Codex parent in supervis
   }
 });
 
+test("a model-only run is saved under its caller, unless the caller asked to keep nothing", async t => {
+  const f = fixture(t);
+  f.options.preparedLaunch.userHomeDir = f.root;
+  const parent = "52282d73-dba9-4048-9214-6bb638f63116";
+  Object.assign(f.options.env, { PD_OWNER_COMPANY: "example", PD_OWNER_SEAT: "example-seat", PD_OWNER_MEMBER: "M-10",
+    PD_LAUNCH_KIND: "pod_seat", CLAUDE_CODE_SESSION_ID: parent });
+  const own = "019a0000-0000-4000-8000-000000000001";
+  const owners = path.join(f.root, ".aimgr", "session-owners", "claude");
+  const recorded = () => fs.existsSync(owners) ? fs.readdirSync(owners).filter(name => name.endsWith(".json")) : [];
+  const folders = new Set();
+  for (const [extra, saved] of [[[], true], [["--session-id", own], true], [["--no-session-persistence"], false], [["--resume", own], false]]) {
+    fs.rmSync(owners, { recursive: true, force: true });
+    const run = await prepareClaudeNativeInvocation({ ...f.options, modelOnly: true, args: [...extra, "-p", "task"] });
+    const id = run.args[run.args.indexOf("--session-id") + 1];
+    folders.add(run.cwd);
+    assert.deepEqual(recorded(), []);
+    run.markStarted();
+    run.closeEnvironment();
+    assert.equal(run.args.includes("--no-session-persistence"), extra.includes("--no-session-persistence"));
+    assert.equal(run.args.filter(arg => arg === "--session-id").length, saved ? 1 : 0);
+    assert.deepEqual(recorded(), saved ? [id + ".json"] : []);
+    if (!saved) continue;
+    if (extra.length) assert.equal(id, own);
+    const owner = JSON.parse(fs.readFileSync(path.join(owners, id + ".json")));
+    assert.equal(owner.owner_member, "M-10");
+    assert.equal(owner.owner_company, "example");
+    assert.equal(owner.parent_session_id, parent);
+  }
+  assert.equal(folders.size, 1);
+  assert.deepEqual(fs.readdirSync([...folders][0]), []);
+});
+
 test("a -p run stores its text for five minutes unless its starter chose otherwise", async t => {
   const f = fixture(t);
   for (const [args, chosen, expected] of [
