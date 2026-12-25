@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { openRowCopy } from "../../src/io/shared-copy.js";
 import { mkTempHome } from "../helpers/files.js";
 import {
   rekeyClaudeTranscript,
@@ -46,6 +48,71 @@ test("file rekey streams large history, forward references, thinking removal and
   assert.equal(copied[0].message.content, `Read ${copied.at(-1).message.content[0].id}`);
   assert.equal(copied[0].sessionId, result.stagedSessionId);
   for (const old of [SESSION, ENTRY, TOOL, "account-bound", "unfinished"]) assert.equal(text.includes(old), false);
+});
+
+test("a block-sharing rekey keeps every record and holds big rows at their source offset", (t) => {
+  const home = mkTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const sourcePath = path.join(home, "source.jsonl");
+  const targetPath = path.join(home, "target.jsonl");
+  const pictures = Array.from({ length: 4 }, () => randomBytes(200_000).toString("base64"));
+  const picture = (index) => ({ type: "user", sessionId: SESSION, parentUuid: ENTRY, message: { content: pictures[index] } });
+  const thought = { type: "assistant", sessionId: SESSION, uuid: ENTRY, message: { content: [
+    { type: "thinking", signature: "account-bound" }, { type: "tool_use", id: TOOL, name: "Read", input: {} }] } };
+  // A new ID has at least 12 characters after its prefix, so this row grows by 4.
+  const longer = { type: "progress", sessionId: SESSION, taskId: "task_12345678" };
+  const records = [picture(0), thought, picture(1), longer, picture(2), thought, picture(3)];
+  const snapshot = records.map(JSON.stringify).join("\n") + "\n";
+  fs.writeFileSync(sourcePath, snapshot);
+  const statSync = fs.statSync;
+  t.mock.method(fs, "statSync", (...args) => {
+    const stat = statSync(...args);
+    if (args[0] === sourcePath) fs.appendFileSync(sourcePath, `${JSON.stringify({ sessionId: SESSION, late: "x".repeat(9000) })}\n`);
+    return stat;
+  });
+
+  const result = rekeyClaudeTranscriptFile({ sourcePath, targetPath, expectedSessionId: SESSION, shareBlocks: true });
+
+  const text = fs.readFileSync(targetPath, "latin1");
+  assert.deepEqual(pictures.map((data) => text.indexOf(data) - snapshot.indexOf(data)), [0, 0, 4, 0]);
+  assert.equal(text.length, snapshot.length, "rows added after the snapshot stay out");
+  assert.equal(result.copiedOffset, text.length);
+  assert.equal(text.includes("account-bound"), false);
+  assert.equal(statSync(targetPath).mode & 0o777, 0o600);
+  const originalIds = new Map([...result.mapping].map(([before, after]) => [after, before]));
+  const withoutThinking = { ...thought, message: { content: thought.message.content.slice(1) } };
+  assert.deepEqual(
+    replaceClaudeTranscriptIdentifiers(text, originalIds).trimEnd().split("\n").map(JSON.parse),
+    records.map((record) => (record === thought ? withoutThinking : record)),
+  );
+});
+
+test("a row copy has the same bytes whether or not its source could be cloned", (t) => {
+  const home = mkTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const sourcePath = path.join(home, "source");
+  const rows = [10, 5000, 4096, 40, 20_000, 9000].map((size) => Buffer.from(`${randomBytes(size).toString("hex")}\n`));
+  fs.writeFileSync(sourcePath, Buffer.concat([...rows, Buffer.from("past the snapshot".repeat(1000))]), { mode: 0o440 });
+  const write = (name) => {
+    const targetPath = path.join(home, name);
+    const copy = openRowCopy(targetPath, { mode: 0o640, shareWith: sourcePath });
+    let sourceEnd = 0;
+    for (const [index, row] of rows.entries()) {
+      sourceEnd += row.length;
+      copy.write(index % 2 ? Buffer.from("short\n") : row, sourceEnd);
+    }
+    copy.finish();
+    copy.close();
+    assert.equal(fs.statSync(targetPath).mode & 0o777, 0o640);
+    return fs.readFileSync(targetPath);
+  };
+  const expected = Buffer.concat(rows.map((row, index) => (
+    index % 2 ? Buffer.from(`${"short".padEnd(row.length - 1)}\n`) : row
+  )));
+  assert.deepEqual(write("shared"), expected);
+  const statSync = fs.statSync;
+  t.mock.method(fs, "statSync", (file) => (file === home ? { dev: -1 } : statSync(file)));
+  assert.deepEqual(write("another-volume"), expected);
 });
 
 test("file rekey rejects corrupt or mixed-account history without leaving output", () => {

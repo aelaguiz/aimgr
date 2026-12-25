@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { readFileLines } from "../io/file-lines.js";
+import { openRowCopy } from "../io/shared-copy.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const GENERATED_ID_PATTERN = /^(?:toolu|msg|req)_[A-Za-z0-9_-]{8,}$/;
@@ -164,8 +165,9 @@ function rewriteEntry(entry, mapping) {
 // A first pass validates the history and collects identifiers, including forward
 // references. A second pass rewrites one record at a time. Keep only the mapping,
 // never the source, parsed history and rewritten history together in memory.
+// shareBlocks pads short rows and shares the source's unchanged disk blocks.
 export function rekeyClaudeTranscriptFile({
-  sourcePath, targetPath, expectedSessionId = null, stagedSessionId = randomUUID(), sourcePrefix = null,
+  sourcePath, targetPath, expectedSessionId = null, stagedSessionId = randomUUID(), sourcePrefix = null, shareBlocks = false,
 }) {
   if (!UUID_PATTERN.test(stagedSessionId)) throw new Error("Cannot rekey an invalid Claude transcript.");
   const observedSessionIds = new Set();
@@ -187,7 +189,7 @@ export function rekeyClaudeTranscriptFile({
   }
   for (const value of observedSessionIds) mapping.set(value, stagedSessionId);
   mapping.set(sourceSessionId, stagedSessionId);
-  const fd = fs.openSync(targetPath, "wx", 0o600);
+  const copy = openRowCopy(targetPath, { mode: 0o600, shareWith: shareBlocks ? sourcePath : null });
   let complete = false;
   let sourceOffset = 0;
   let copiedOffset = 0;
@@ -196,8 +198,7 @@ export function rekeyClaudeTranscriptFile({
   const prefixDigest = sourcePrefix && createHash("sha256");
   try {
     for (const { entry, offset, bytes } of readTranscriptEntries(sourcePath, sourceSize)) {
-      const row = Buffer.from(`${rewriteEntry(entry, mapping)}\n`);
-      fs.writeFileSync(fd, row);
+      const row = copy.write(Buffer.from(`${rewriteEntry(entry, mapping)}\n`), shareBlocks ? offset : 0);
       outputDigest.update(row);
       sourceOffset = offset;
       copiedOffset += row.length;
@@ -208,9 +209,10 @@ export function rekeyClaudeTranscriptFile({
         }
       }
     }
+    copy.finish();
     complete = true;
   } finally {
-    fs.closeSync(fd);
+    copy.close();
     if (!complete) fs.unlinkSync(targetPath);
   }
   return Object.freeze({
