@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { CLAUDE_PLANNING_END_AT_MS } from "../../src/status/pool-pace.js";
 import { PLAN_WEEK_WEIGHTS, claudePlanWeekWeights, formatPoolCapacityLines, summarizePoolCapacity } from "../../src/status/table.js";
 
 const HOUR = 3_600_000;
@@ -23,6 +24,8 @@ test("current planning weights keep the historic Claude scale and the existing C
     codex: { promax: 1, pro: 0.46, team: 0.09, self_serve_business_prolite: 0.2 },
   });
   assert.deepEqual(claudePlanWeekWeights(NOW), { max_20x: 1, team: 0.46 });
+  assert.deepEqual(claudePlanWeekWeights(CLAUDE_PLANNING_END_AT_MS - 1), { max_20x: 2, team: 0.92 });
+  assert.deepEqual(claudePlanWeekWeights(CLAUDE_PLANNING_END_AT_MS), { max_20x: 1, team: 0.46 });
 });
 
 test("pool capacity weights usage, separates room by limits, and counts resets and stale readings", () => {

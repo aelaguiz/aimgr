@@ -1,7 +1,7 @@
 import { CLAUDE_MODEL_PRESETS, isClaudeModelPreset } from "../core/constants.js";
 import { CLAUDE_ROUTE_ERROR_CODES } from "../network/claude-egress-policy.js";
 import { CLAUDE_ADMITTED_PLANS } from "../privacy/claude-provider-admission.js";
-import { CLAUDE_PLANNING_BASELINE_AT_MS, CLAUDE_PLANNING_MULTIPLIER } from "../status/pool-pace.js";
+import { claudePlanningMultiplier } from "../status/pool-pace.js";
 import { claudePlanWeekWeights } from "../status/table.js";
 
 const SWITCH_USAGE_FRESH_MS = 2 * 60_000;
@@ -61,7 +61,7 @@ function assessAccount(account, { preset, nowMs, localSessions }) {
   const weights = claudePlanWeekWeights(nowMs);
   const knownPlan = Object.hasOwn(weights, plan);
   const weekWeight = knownPlan ? weights[plan] : 1;
-  const sessionWeight = knownPlan && nowMs >= CLAUDE_PLANNING_BASELINE_AT_MS ? CLAUDE_PLANNING_MULTIPLIER : 1;
+  const sessionWeight = knownPlan ? claudePlanningMultiplier(nowMs) : 1;
   const windows = account.usage?.ok === true ? account.usage.windows : [];
   const blockingResets = [];
   let remaining = Number.POSITIVE_INFINITY;
