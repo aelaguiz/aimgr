@@ -15,6 +15,10 @@ export const PACE_WINDOWS = {
   pace24h: { windowMs: DAY_MS },
 };
 
+// On December 24, 2026, 120 Claude accounts took a free reset. Stale readings
+// in the same day's history dipped by 1 or 2 points and came back.
+export const REFILL_DROP_POINTS = 5;
+
 // Keep the same Redis keys and timestamped samples across fleet upgrades.
 // Append and trim atomically. A recent sample that is too close to persist
 // still belongs in this snapshot: in the Dec 15 audit the saved 13% → 44%
@@ -100,9 +104,10 @@ local function measure(window)
       resetGap = false
       joined = entry.verifiedOpening == true and at >= from
       peak = entry.weekUsedPercent
-    elseif shift > ${HOUR_MS} then
+    elseif shift > ${HOUR_MS} or previous.weekUsedPercent - entry.weekUsedPercent >= ${REFILL_DROP_POINTS} then
       -- The last pre-reset counter and first post-reset counter are not
       -- observations of the boundary. Keep both segments, never debit a jump.
+      -- A free Claude reset empties the meter and leaves its reset date alone.
       if at > from then resetGap = true end
       peak = entry.weekUsedPercent
     else

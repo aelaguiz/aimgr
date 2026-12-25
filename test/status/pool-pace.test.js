@@ -109,6 +109,20 @@ test("cumulative peaks and resets count once, without interpolating a reset jump
   assert.equal(crossing.pace.resetGapAccounts, 1);
 });
 
+test("a free reset that keeps its reset date counts use on both sides, and a stale dip doesn't", async () => {
+  const { seed, report } = await reporter();
+  await seed([reading(3.9, 60), reading(3, 64), reading(2.8, 0), reading(1, 7)]);
+  const refilled = await report([seat(reading(0, 9))]);
+  near(refilled.pace.used, .02);
+  near(refilled.pace4h.used, .13);
+  assert.equal(refilled.pace4h.resetGapAccounts, 1);
+
+  await seed([reading(3.9, 60), reading(3, 64), reading(2.8, 62), reading(1, 64)]);
+  const dipped = await report([seat(reading(0, 65))]);
+  near(dipped.pace4h.used, .05);
+  assert.equal(dipped.pace4h.resetGapAccounts, 0);
+});
+
 test("idle is an observed zero; stale, short, invalid and excluded meters have explicit coverage", async () => {
   const { seed, report } = await reporter();
   await seed([reading(24, 50), reading(4, 50), reading(1, 50)]);
