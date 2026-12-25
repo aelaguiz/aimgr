@@ -28,6 +28,17 @@ const EXPECTED = {
   ],
 };
 
+// neo 0.0.116 has one tool, run: a script over Playwright's context and neo, answered as JSON text and then neo's own notes.
+async function answerRun({ name, arguments: args }, { context, neo }) {
+  assert.equal(name, "run");
+  try {
+    const value = await new Function("context", "neo", "return (async () => {" + args.code + "\n})()")(context, neo);
+    return { content: [{ type: "text", text: JSON.stringify(value, null, 2) + "\nconsole:\nTip: a note from neo" }] };
+  } catch (error) {
+    return { isError: true, content: [{ type: "text", text: error.message }] };
+  }
+}
+
 async function fixture({ page = PAGE, sse = true, runResult, organizationId = ORG_ID, failDelete = false } = {}) {
   const store = { client: new FakeRedisClient(), keys: buildRedisKeys("aimgr:test:console") };
   await createApiCredential(store, { provider: ANTHROPIC_ADMIN_PROVIDER, apiKey: ADMIN_KEY });
@@ -70,10 +81,20 @@ async function fixture({ page = PAGE, sse = true, runResult, organizationId = OR
       return new Response(null, { status: 202 });
     }
     assert.equal(message.method, "tools/call");
-    assert.deepEqual(message.params, { name: "run", arguments: {
-      code: `const p = await browser.open("https://platform.claude.com/api/organizations/${ORG_ID}/prepaid/credits"); try { return await p.read(); } finally { await p.close(); }`,
-    } });
-    return rpc(2, runResult ?? { structuredContent: { ok: true, value: page }, isError: false });
+    let closed = false;
+    const context = { async newPage() {
+      return {
+        async goto(url) { assert.equal(url, `https://platform.claude.com/api/organizations/${ORG_ID}/prepaid/credits`); },
+        async evaluate(fn) {
+          assert.equal(fn.toString(), "() => document.body.innerText");
+          return page;
+        },
+        async close() { closed = true; },
+      };
+    } };
+    const result = await answerRun(message.params, { context });
+    assert.ok(closed);
+    return rpc(2, runResult ?? result);
   };
   return { store, fetchImpl, calls,
     read: (nowMs = NOW) => readAnthropicConsoleBalance(store, { fetchImpl, mcpUrl: MCP_URL, nowMs, hostname: HOST }) };
@@ -91,7 +112,7 @@ test("reads the captured Console page over MCP SSE and stores only the balance r
 });
 
 test("accepts JSON-RPC responses and maps purchased grants even when DELETE fails", async () => {
-  const page = '```\n{"amount":0,"currency":"USD","tranches":[{"name":null,"remaining_amount_minor_units":0,"granted_amount_minor_units":500,"expires_at":null}]}\n```';
+  const page = '{"amount":0,"currency":"USD","tranches":[{"name":null,"remaining_amount_minor_units":0,"granted_amount_minor_units":500,"expires_at":null}]}';
   const { read, calls } = await fixture({ sse: false, page, failDelete: true });
   const reading = await read();
   assert.equal(reading.balance, 0);
@@ -104,9 +125,9 @@ test("signed-out pages, invalid balances and unsuccessful runs preserve the last
   const neoError = /BrowserOS neo could not read the Anthropic Console/;
   for (const [options, error] of [
     [{ page: "Sign in to see PRIVATE_PAGE" }, balanceError],
-    [{ page: '```\n{"amount":"100","currency":"USD","error":"PRIVATE_PAGE"}\n```' }, balanceError],
-    [{ runResult: { isError: true, structuredContent: { ok: true, value: "PRIVATE_PAGE" } } }, neoError],
-    [{ runResult: { structuredContent: { ok: false, value: "PRIVATE_PAGE" } } }, neoError],
+    [{ page: '{"amount":"100","currency":"USD","error":"PRIVATE_PAGE"}' }, balanceError],
+    [{ runResult: { isError: true, content: [{ type: "text", text: "PRIVATE_PAGE" }] } }, neoError],
+    [{ runResult: { content: [{ type: "text", text: "PRIVATE_PAGE" }] } }, neoError],
   ]) {
     const { store, read, calls } = await fixture(options);
     await store.client.set(store.keys.apiConsoleBalance(), JSON.stringify(EXPECTED));
@@ -158,7 +179,7 @@ const geminiReading = (nowMs, monthSpent, tierCap = 500, eligibleCredits = 1234.
   readAt: new Date(nowMs).toISOString(), readOn: "fixture-machine",
 });
 
-async function geminiFixture(t, keys, { failedProfile, closedProfile } = {}) {
+async function geminiFixture(t, keys, { failedProfile, closedProfile, movedProfile } = {}) {
   const store = { client: new FakeRedisClient(), keys: buildRedisKeys("aimgr:test:gemini-console") };
   const homeDir = mkTempHome();
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
@@ -178,18 +199,17 @@ async function geminiFixture(t, keys, { failedProfile, closedProfile } = {}) {
         current = url;
         opened.push([profile, url]);
       },
-      async info() { return { windowId: 9 }; },
-      async evaluateInPage(fn) {
+      async evaluate(fn) {
         assert.equal(fn.toString(), "() => document.body.innerText");
         const url = new URL(current);
         if (url.pathname === "/billing") {
-          return { value: url.searchParams.get("billing") === "billing-two"
+          return url.searchParams.get("billing") === "billing-two"
             ? "$75 eligible GCP credits\nPaid 1 · $250 Billing Account Tier Cap"
-            : "$1,234.56 eligible GCP credits\nPaid 1 · $500 Billing Account Tier Cap" };
+            : "$1,234.56 eligible GCP credits\nPaid 1 · $500 Billing Account Tier Cap";
         }
         const first = url.searchParams.get("project") === "fixture-one";
         const spent = first ? 10 : 20;
-        return { value: "Monthly spend capExperimental\nSet spend cap\n$" + (spent + (nowMs > GEMINI_NOW ? 4 : 0)) + "\n/\n-" };
+        return "Monthly spend capExperimental\nSet spend cap\n$" + (spent + (nowMs > GEMINI_NOW ? 4 : 0)) + "\n/\n-";
       },
       async close() { closed.push(profile); },
     };
@@ -217,51 +237,45 @@ async function geminiFixture(t, keys, { failedProfile, closedProfile } = {}) {
       calls.push([sessionId, rpc.method]);
       return new Response(null, { status: 202 });
     }
-    const { name, arguments: args } = rpc.params;
-    calls.push([sessionId, name, args.action ?? null, args.name ?? null]);
-    const structured = value => reply({ structuredContent: value });
-    if (name === "browser_target" && args.action === "set") {
-      if (args.name === failedProfile) return reply({ isError: true });
-      session.binding = { name: args.name, browserProfileId: "profile-" + args.name };
-      session.windowId = args.name === closedProfile ? null : 7;
-      return structured({ action: "set", binding: session.binding });
-    }
-    assert.ok(session.binding);
-    if (name === "browser_target") {
-      assert.equal(args.action, "get");
-      return structured({ action: "get", bound: true, binding: session.binding,
-        status: { profile: session.binding, windows: session.windowId === null ? [] : [session.windowId],
-          placementWindowId: session.windowId, error: null } });
-    }
-    if (name === "browser_profiles") {
-      assert.deepEqual(args, { action: "load" });
-      session.loaded = true;
-      return structured({ action: "load", profile: session.binding, loaded: true });
-    }
-    if (name === "windows") {
-      assert.deepEqual(args, { action: "create" });
-      assert.equal(session.loaded, true);
-      assert.equal(session.windowId, null);
-      session.windowId = 9;
-      return structured({ windowId: session.windowId });
-    }
-    assert.equal(name, "run");
-    const { name: profile } = session.binding;
-    const browser = {
-      async open(url) {
-        assert.notEqual(profile, closedProfile);
-        const tab = page(profile);
-        await tab.goto(url);
-        return tab;
-      },
-      pages: { async list() { return [{ pageId: 10, url: "chrome://newtab/" }]; } },
-      page(id) {
-        assert.equal(id, 10);
-        return page(profile);
-      },
+    const log = (what, detail = null) => calls.push([sessionId, what, detail]);
+    // A selection takes effect from the next run.
+    session.binding = session.selected;
+    const placed = () => {
+      if (!session.loaded) throw new Error("profile_not_loaded");
     };
-    const execute = new Function("browser", "return (async () => {" + args.code + "})()");
-    return structured({ ok: true, value: await execute(browser) });
+    const neo = {
+      async selectProfile({ name }) {
+        log("selectProfile", name);
+        if (name === failedProfile) throw new Error("profile_not_found: PRIVATE_NAME");
+        session.selected = { name, browserProfileId: "profile-" + name };
+        session.loaded = name !== closedProfile;
+      },
+      async getProfile() {
+        return movedProfile && session.windowsChecked ? { bound: true, binding: { name: "Work", browserProfileId: "profile-Work" } }
+          : { bound: !!session.binding, binding: session.binding, status: { error: null } };
+      },
+      async listWindows() {
+        session.windowsChecked = true;
+        placed();
+        return { windows: [{ windowId: 7 }] };
+      },
+      async loadProfile(id) {
+        assert.equal(id, session.binding.browserProfileId);
+        log("loadProfile", session.binding.name);
+        session.loaded = true;
+      },
+      async openWindow() {
+        placed();
+        log("openWindow");
+        return { window: { windowId: 9 } };
+      },
+      async closeWindow(id) { log("closeWindow", id); },
+    };
+    const context = { async newPage() {
+      placed();
+      return page(session.binding.name);
+    } };
+    return reply(await answerRun(rpc.params, { context, neo }));
   };
   return { store, calls, opened, closed,
     read: (time = GEMINI_NOW) => {
@@ -282,17 +296,12 @@ test("Gemini reads two billing accounts in their own BrowserOS profiles", async 
   const one = geminiReading(GEMINI_NOW, 10);
   const two = geminiReading(GEMINI_NOW, 20, 250, 75);
   assert.deepEqual(await read(), [{ billingAccount: "billing-one", reading: one }, { billingAccount: "billing-two", reading: two }]);
-  const toolCalls = calls.filter(call => call.length === 4);
-  assert.deepEqual(toolCalls, [
-    ["0", "browser_target", "set", "Owner One"],
-    ["0", "browser_target", "get", null],
-    ["0", "run", null, null],
-    ["6", "browser_target", "set", "Owner Two"],
-    ["6", "browser_target", "get", null],
-    ["6", "browser_profiles", "load", null],
-    ["6", "windows", "create", null],
-    ["6", "browser_target", "get", null],
-    ["6", "run", null, null],
+  assert.deepEqual(calls.filter(call => call.length === 3), [
+    ["0", "selectProfile", "Owner One"],
+    ["4", "selectProfile", "Owner Two"],
+    ["4", "loadProfile", "Owner Two"],
+    ["4", "openWindow", null],
+    ["4", "closeWindow", 9],
   ]);
   assert.deepEqual(opened.map(([profile, url]) => [profile, decodeURIComponent(new URL(url).search)]), [
     ["Owner One", "?billing=billing-one&authuser=one@example.test"],
@@ -300,7 +309,7 @@ test("Gemini reads two billing accounts in their own BrowserOS profiles", async 
     ["Owner Two", "?billing=billing-two&authuser=two@example.test"],
     ["Owner Two", "?project=fixture-two&authuser=two@example.test"],
   ]);
-  assert.deepEqual(closed, ["Owner One", "Owner One", "Owner Two"]);
+  assert.deepEqual(closed, ["Owner One", "Owner Two"]);
   assert.deepEqual(JSON.parse(await store.client.get("aimgr:test:gemini-console:api-console-balance:gemini:billing-one")), one);
   assert.deepEqual(await readGeminiConsoleBalance(store, "billing-two"), two);
   for (const label of ["one", "two"]) {
@@ -325,7 +334,6 @@ test("Gemini reads one billing account's projects using a configured login and r
   ]);
   const [first] = await read();
   assert.deepEqual(first.reading, geminiReading(GEMINI_NOW, 30));
-  assert.equal(calls.filter(([, name]) => name === "run").length, 1);
   assert.equal(opened.length, 3);
   assert.ok(opened.every(([profile, url]) => profile === "Owner Two"
     && new URL(url).searchParams.get("authuser") === "two@example.test"));
@@ -359,9 +367,17 @@ test("a Gemini binding failure and a profile conflict leave other billing accoun
   assert.match(output.stdout, /Gemini \(AI Studio, billing-three\): read failed \(Keys name different BrowserOS neo profiles\.\)/);
   assert.equal(output.stdout.trim().split("\n").length, 3);
   assert.deepEqual(calls.filter(call => call[0] === "0").map(call => call[1]),
-    ["initialize", "notifications/initialized", "browser_target", "DELETE"]);
+    ["initialize", "notifications/initialized", "selectProfile", "DELETE"]);
   assert.deepEqual(opened.map(([profile]) => profile), ["Owner Two", "Owner Two"]);
   assert.equal(await readGeminiConsoleBalance(store, "billing-one"), null);
   assert.equal((await readGeminiConsoleBalance(store, "billing-two")).monthSpent, 20);
   assert.equal(await readGeminiConsoleBalance(store, "billing-three"), null);
+});
+
+test("a session that lands in another profile opens nothing", async t => {
+  const { opened, read } = await geminiFixture(t, [["one", "billing-one", "Owner One"]], { movedProfile: true });
+  const [{ reading, error }] = await read();
+  assert.equal(reading, null);
+  assert.match(error, /AI Studio did not return/);
+  assert.deepEqual(opened, []);
 });
