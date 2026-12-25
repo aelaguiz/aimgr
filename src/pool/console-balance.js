@@ -298,7 +298,10 @@ async function refreshGeminiBillingAccount(store, keys, { billingAccount, google
   ];
   const code = `
     const results = [];
-    const page = await context.newPage();
+    // A second tab beside a new window's lone starting tab has brought neo to the front of the screen.
+    const page = openedWindowId === null ? await context.newPage()
+      : context.pages()[0]; // the profile had no window, so this is its only tab
+    if (!page) throw new Error("The new BrowserOS window has no starting tab.");
     try {
       for (const [url, ready] of ${JSON.stringify(urls)}) {
         await page.goto(url);
@@ -312,7 +315,7 @@ async function refreshGeminiBillingAccount(store, keys, { billingAccount, google
         results.push(text);
       }
       return results;
-    } finally { await page.close(); }`;
+    } finally { if (openedWindowId === null) await page.close(); }`;
   const value = await runBrowserCode(mcpUrl, fetchImpl, code, GEMINI_READ_ERROR, browserProfile);
   if (!Array.isArray(value)) throw new Error(GEMINI_READ_ERROR);
   const [billingText, ...spendTexts] = value;

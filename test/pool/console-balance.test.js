@@ -267,11 +267,13 @@ async function geminiFixture(t, keys, { failedProfile, closedProfile, movedProfi
       async openWindow() {
         placed();
         log("openWindow");
+        session.opened = true;
         return { window: { windowId: 9 } };
       },
       async closeWindow(id) { log("closeWindow", id); },
     };
-    const context = { async newPage() {
+    const context = { pages: () => (session.opened ? [page(session.binding.name)] : []), async newPage() {
+      assert.ok(!session.opened, "a new window's first page goes in its starting tab");
       placed();
       return page(session.binding.name);
     } };
@@ -309,7 +311,7 @@ test("Gemini reads two billing accounts in their own BrowserOS profiles", async 
     ["Owner Two", "?billing=billing-two&authuser=two@example.test"],
     ["Owner Two", "?project=fixture-two&authuser=two@example.test"],
   ]);
-  assert.deepEqual(closed, ["Owner One", "Owner Two"]);
+  assert.deepEqual(closed, ["Owner One"]);
   assert.deepEqual(JSON.parse(await store.client.get("aimgr:test:gemini-console:api-console-balance:gemini:billing-one")), one);
   assert.deepEqual(await readGeminiConsoleBalance(store, "billing-two"), two);
   for (const label of ["one", "two"]) {
