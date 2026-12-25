@@ -349,7 +349,18 @@ test("default approval_policy=never applies across profiles, resume, modelOnly a
     });
     const nativeArgs = inv.args.slice(inv.args.indexOf("--") + 1);
     const defaultApprovalPolicy = inv.defaultApprovalPolicy;
+    if (modelOnly) {
+      // The run's own home goes when it ends; the session file it wrote stays.
+      const sessions = fs.realpathSync(path.join(prepared.sharedHome, "sessions"));
+      assert.equal(fs.realpathSync(path.join(inv.prepared.codexHome, "sessions")), sessions);
+      assert.deepEqual(inv.inputs.writes, [sessions]);
+      fs.writeFileSync(path.join(inv.prepared.codexHome, "sessions", "kept.jsonl"), "{}");
+    }
     await inv.close();
+    if (modelOnly) {
+      assert.equal(fs.existsSync(inv.prepared.codexHome), false);
+      assert.equal(fs.existsSync(path.join(prepared.sharedHome, "sessions", "kept.jsonl")), true);
+    }
     return { nativeArgs, seenConfig, parsedArgs: inv.parsedArgs, defaultApprovalPolicy };
   };
 
@@ -417,6 +428,8 @@ test("default approval_policy=never applies across profiles, resume, modelOnly a
   assert.equal(hasNames(await runCase({ args: ["exec", "hi"] })), true);
   assert.equal(hasNames(await runCase({ args: ["--disable", "hooks", "exec", "hi"] })), false);
   assert.equal(hasNames(modelOnlyRun), false);
+  assert.equal(modelOnlyRun.nativeArgs.includes("--ephemeral"), false);
+  assert.ok((await runCase({ args: ["exec", "--ephemeral", "hi"], modelOnly: true })).nativeArgs.includes("--ephemeral"));
   assert.ok(modelOnlyRun.nativeArgs.includes("-s") && modelOnlyRun.nativeArgs.includes("read-only"));
 
   // Explicit policy flags and config overrides (string or structured) are preserved without prepending -c approval_policy="never".

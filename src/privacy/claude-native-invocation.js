@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { claudeWorkingDirectories } from "./claude-working-directories.js";
-import { captureHelperLaunch } from "../session-owner.js";
+import { captureHelperLaunch, writeSessionOwner } from "../session-owner.js";
 import { captureLaunch, CLAUDE_LAUNCH_EVIDENCE, PROBE_ATTEMPT_ID, REMOTE_LAUNCH_CONTEXT } from "../launch-evidence.js";
 import { admitClaudeArtifact } from "./claude-artifacts.js";
 import { readClaudeActiveAppState } from "./claude-state-source.js";
@@ -30,7 +31,7 @@ const MODEL_ONLY_STRIP_VALUE_FLAGS = new Set([
   "--setting-sources", "--tools", "--allowedTools", "--allowed-tools",
 ]);
 const MODEL_ONLY_STRIP_BOOL_FLAGS = new Set([
-  "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
+  "--strict-mcp-config", "--disable-slash-commands",
 ]);
 
 function modelOnlyClaudeArgs(args) {
@@ -56,7 +57,6 @@ function modelOnlyClaudeArgs(args) {
     "--mcp-config", '{"mcpServers":{}}',
     "--setting-sources", "",
     "--disable-slash-commands",
-    "--no-session-persistence",
     ...cleaned,
   ];
 }
@@ -160,10 +160,23 @@ export async function prepareClaudeNativeInvocation({
     let effectiveArgs = args;
     let effectiveRequiredHooks = requiredHooks;
     let defaultFlagSettings = {};
+    let modelOnlySessionId;
     if (modelOnly) {
-      effectiveCwd = path.join(scratch, "cwd");
-      fs.mkdirSync(effectiveCwd, { mode: 0o700 });
+      // Claude files each session under its working directory's name. One empty
+      // directory per account keeps these runs together under projects/.
+      effectiveCwd = path.join(configDir, "model-only");
+      fs.mkdirSync(effectiveCwd, { recursive: true, mode: 0o700 });
       effectiveArgs = modelOnlyClaudeArgs(args);
+      // Hooks are off, so SessionStart can't record whose run this is. Choose
+      // the ID here and record the owner once the run has started.
+      const { options, optionValues } = inspectClaudeArguments(args);
+      if (!options.some(option => ["--no-session-persistence", "-c", "--continue", "-r", "--resume", "--fork-session"].includes(option))) {
+        modelOnlySessionId = optionValues["--session-id"]?.at(-1);
+        if (!modelOnlySessionId) {
+          modelOnlySessionId = randomUUID();
+          effectiveArgs = ["--session-id", modelOnlySessionId, ...effectiveArgs];
+        }
+      }
       effectiveRequiredHooks = {};
       defaultFlagSettings = {
         disableAllHooks: true,
@@ -230,7 +243,7 @@ export async function prepareClaudeNativeInvocation({
     delete environment[REMOTE_LAUNCH_CONTEXT];
     delete environment[CLAUDE_LAUNCH_EVIDENCE];
     delete environment[PROBE_ATTEMPT_ID];
-    const helperLaunch = !modelOnly && !preparedLaunch.loginStaging && captureHelperLaunch(env, Date.now());
+    const helperLaunch = !preparedLaunch.loginStaging && captureHelperLaunch(env, Date.now());
     if (helperLaunch) environment.AIMGR_CLAUDE_LAUNCH_SCOPE = JSON.stringify(helperLaunch);
     const parsed = inspectClaudeArguments(effectiveArgs);
     const headless = parsed.eagerPrint || parsed.options.includes("-p") || parsed.options.includes("--print");
@@ -244,7 +257,7 @@ export async function prepareClaudeNativeInvocation({
     const jsonResult = headless && parsed.optionValues["--output-format"]?.at(-1) === "json";
     const launchEvidence = !preparedLaunch.loginStaging && !parsed.selectedCommand &&
       !parsed.options.some(option => ["--version", "-v", "--help", "-h"].includes(option))
-      ? { configDir, persistence: !modelOnly && !noPersistence, jsonResult,
+      ? { configDir, persistence: !noPersistence, jsonResult,
         context: captureLaunch({ runtime: "claude", env, homeDir: preparedLaunch.userHomeDir, terminal,
           mode: serviceName ? "service" : terminal ? "interactive" : "headless", operation, serviceName, launchKind, continuationOf }) }
       : undefined;
@@ -275,7 +288,14 @@ export async function prepareClaudeNativeInvocation({
       // Caller closes its FD immediately after spawn; the supervisor holds
       // its inherited copy and passes it as fd3 only to the fixed native entry.
       closeEnvironment() { if (environmentFd !== undefined) { fs.closeSync(environmentFd); environmentFd = undefined; } },
-      markStarted() { started = true; },
+      markStarted() {
+        started = true;
+        if (!modelOnlySessionId) return;
+        try {
+          writeSessionOwner({ homeDir: preparedLaunch.userHomeDir, runtime: "claude", sessionId: modelOnlySessionId,
+            cwd: effectiveCwd, env: environment, helperLaunch, claudeStartup: true });
+        } catch { /* Ownership collection must not interrupt Claude. */ }
+      },
       disposeBeforeStart() {
         if (environmentFd !== undefined) { fs.closeSync(environmentFd); environmentFd = undefined; }
         if (started) return;

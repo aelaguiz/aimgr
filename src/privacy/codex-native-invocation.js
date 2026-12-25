@@ -64,7 +64,6 @@ function modelOnlyCodexArgs(args) {
   const injected = [];
   if (execIdx !== -1) {
     if (!cleaned.includes("--skip-git-repo-check")) injected.push("--skip-git-repo-check");
-    if (!cleaned.includes("--ephemeral")) injected.push("--ephemeral");
     if (!cleaned.includes("--ignore-rules")) injected.push("--ignore-rules");
     if (!cleaned.includes("-s") && !cleaned.includes("--sandbox") && !cleaned.some((a) => a.startsWith("--sandbox="))) {
       injected.push("-s", "read-only");
@@ -87,7 +86,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
   nativeInputs = prepareCodexNativeInputs,
   worktreeOperation,
 } = {}) {
-  let supervisor, skillsSupervisor, scratch, environmentFd, worktree, modelOnlyCodexHome, releaseDeliverySkill;
+  let supervisor, skillsSupervisor, scratch, environmentFd, worktree, modelOnlyCodexHome, modelOnlySessions, releaseDeliverySkill;
   try {
     if (!prepared?.accountId || prepared.environmentId !== environment.binding) throw new Error("Codex needs the selected account's authorization from this environment.");
     const budget = prepared.budgetCreatedAt !== undefined;
@@ -115,6 +114,11 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
         if (budget && name === "auth.lock") continue;
         codexStateLink(path.join(modelOnlyCodexHome, name), path.join(account.accountRoot, name));
       }
+      // This home is deleted when the run ends. Its session file is kept with
+      // the account's others, so the run's tokens are counted.
+      modelOnlySessions = path.join(account.sharedHome, "sessions");
+      fs.mkdirSync(modelOnlySessions, { recursive: true, mode: 0o700 });
+      codexStateLink(path.join(modelOnlyCodexHome, "sessions"), modelOnlySessions);
       fs.writeFileSync(path.join(modelOnlyCodexHome, "config.toml"), MODEL_ONLY_CODEX_CONFIG, { mode: 0o600 });
       effectiveCwd = path.join(scratch, "cwd");
       fs.mkdirSync(effectiveCwd, { mode: 0o700 });
@@ -229,7 +233,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     }
     const worktreeDatabases = worktree ? codexWorktreeDatabases(effectiveInputs) : null;
     const inputs = (inspectionOnly || modelOnly)
-      ? { cwd: effectiveCwd, writes: [], reads: [], databases: [] }
+      ? { cwd: effectiveCwd, writes: modelOnlySessions ? [codexCanonicalPath(modelOnlySessions)] : [], reads: [], databases: [] }
       : resolveInputs({ prepared: effectiveAccount, parsedArgs, homeDir, env: environmentValues,
         managedFiles: managed.files, effectiveInputs });
     environmentFd = stageLaunchEnvironment(environmentValues, scratch);
