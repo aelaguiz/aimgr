@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -657,6 +658,85 @@ test("managed Claude session fork staging leaves an existing destination transcr
   assert.equal(fs.readFileSync(targetPath, "utf8"), "existing destination\n");
 });
 
+test("staged copies hold rows at their source offsets and the materialized copies carry no padding", (t) => {
+  const home = mkTempHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const [sourceId, forkedId] = THREAD_IDS;
+  const thought = { type: "assistant", sessionId: sourceId, message: { content: [
+    { type: "thinking", signature: "SIGBLOB" }, { type: "text", text: "answer" }] } };
+  const last = { type: "user", sessionId: sourceId, message: { content: "LAST ROW" } };
+  const sourcePath = writeManagedSession({
+    home, account: "source", threadId: sourceId, cwd: path.join(home, "workspace"), events: [thought, last],
+  });
+  const helper = path.join("subagents", "agent-a1.jsonl");
+  const sourceHelper = path.join(path.dirname(sourcePath), sourceId, helper);
+  fs.mkdirSync(path.dirname(sourceHelper), { recursive: true });
+  fs.writeFileSync(sourceHelper, [thought, last].map((row) => JSON.stringify(row) + "\n").join(""), { mode: 0o640 });
+  const targetConfigDir = path.join(home, ".aimgr", "claude-homes", "target", ".claude");
+  const staged = stageManagedClaudeSessionFork({ session: { transcriptPath: sourcePath, threadId: sourceId }, targetConfigDir });
+  const stagedHelper = path.join(staged.targetCompanionPath, helper);
+  for (const [source, copy] of [[sourcePath, staged.targetTranscriptPath], [sourceHelper, stagedHelper]]) {
+    const before = fs.readFileSync(source, "utf8");
+    const after = fs.readFileSync(copy, "utf8");
+    assert.equal(after.length, before.length);
+    assert.equal(after.indexOf("LAST ROW"), before.indexOf("LAST ROW"));
+    assert.match(after, / \n/);
+  }
+  assert.equal(fs.statSync(stagedHelper).mode & 0o777, 0o640);
+
+  const scratchDir = path.join(targetConfigDir, "scratch");
+  fs.mkdirSync(path.join(scratchDir, "claude-501", "project", forkedId), { recursive: true });
+  assert.equal(staged.materializeIfMissing({ scratchDir }), forkedId);
+  staged.cleanup();
+  const forkedPath = path.join(targetConfigDir, "projects", "project", `${forkedId}.jsonl`);
+  const answered = { ...thought, message: { content: [{ type: "text", text: "answer" }] } };
+  for (const [source, copy] of [[sourcePath, forkedPath], [sourceHelper, path.join(forkedPath.slice(0, -".jsonl".length), helper)]]) {
+    const text = fs.readFileSync(copy, "utf8");
+    assert.equal(text.split("\n").slice(-3).join("\n"),
+      [answered, last].map((row) => JSON.stringify({ ...row, sessionId: forkedId }) + "\n").join(""));
+    const receipt = JSON.parse(fs.readFileSync(copy + ".usage-origin.json", "utf8"));
+    assert.equal(receipt.source_path, path.relative(home, source));
+    assert.equal(receipt.source_offset, fs.statSync(source).size);
+    assert.equal(receipt.copied_offset, Buffer.byteLength(text));
+  }
+});
+
+test("staging clears what a killed launch left and nothing a live one may use", async (t) => {
+  const home = mkTempHome();
+  const [sourceId, deadId, liveId, emptyId, namedId] = THREAD_IDS;
+  const homesRoot = path.join(home, ".aimgr", "claude-homes");
+  const sourcePath = writeManagedSession({ home, account: "source", threadId: sourceId, cwd: path.join(home, "workspace") });
+  const deadPid = String(spawnSync(process.execPath, ["--version"]).pid);
+  const orphan = spawn(process.execPath, ["-e", "console.log(1); setTimeout(() => {}, 60000)", namedId]);
+  t.after(() => {
+    orphan.kill();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  await new Promise((resolve) => orphan.stdout.once("data", resolve));
+  const projectsRoot = path.join(homesRoot, "other", ".claude", "projects");
+  const leave = (id, marker) => {
+    const base = path.join(projectsRoot, "some-project", id);
+    fs.mkdirSync(path.join(base, "subagents"), { recursive: true });
+    fs.writeFileSync(path.join(base, "subagents", "agent-1.jsonl"), "{}\n");
+    const files = [`${base}.jsonl`, `${base}.jsonl.usage-origin.json`, `${base}.aimgr-staged-fork`,
+      path.join(projectsRoot, `${id}.aimgr-staged-fork`)];
+    for (const file of files) fs.writeFileSync(file, file.endsWith("fork") ? marker : "{}\n");
+    return [base, ...files];
+  };
+  const dead = leave(deadId, deadPid);
+  const kept = [...leave(liveId, String(process.pid)), ...leave(emptyId, ""), ...leave(namedId, deadPid)];
+
+  const staged = stageManagedClaudeSessionFork({
+    session: { transcriptPath: sourcePath, threadId: sourceId }, targetConfigDir: path.join(homesRoot, "target", ".claude"),
+  });
+  assert.equal(fs.readFileSync(staged.targetMarkerPath, "utf8"), String(process.pid));
+  assert.equal(fs.readFileSync(path.join(path.dirname(path.dirname(staged.targetMarkerPath)),
+    path.basename(staged.targetMarkerPath)), "utf8"), String(process.pid));
+  staged.cleanup();
+  assert.deepEqual(dead.filter((file) => fs.existsSync(file)), []);
+  assert.deepEqual(kept.filter((file) => !fs.existsSync(file)), []);
+});
+
 test("managed Claude session keeps starting seat cwd even after later Bash cd into pod-work (B-602)", () => {
   const home = mkTempHome();
   const threadId = THREAD_IDS[1];
@@ -1210,6 +1290,7 @@ test("a log moved to the archive drive lists, resolves and forks through its lin
   };
   archive(sourcePath);
   archive(subagentPath);
+  const archived = [sourcePath, subagentPath].map((file) => fs.readFileSync(file));
 
   const session = resolveManagedClaudeSession({ homeDir: home, selector: threadId });
   assert.equal(session.threadId, threadId);
@@ -1224,6 +1305,7 @@ test("a log moved to the archive drive lists, resolves and forks through its lin
   assert.equal(fs.readFileSync(copiedSubagent, "utf8").includes(threadId), false);
   staged.cleanup();
   assert.equal(fs.lstatSync(sourcePath).isSymbolicLink(), true, "the archived link is left as it was");
+  assert.deepEqual([sourcePath, subagentPath].map((file) => fs.readFileSync(file)), archived);
 
   // A companion link to anything but its own mirrored path is refused.
   const secret = path.join(home, "secret.txt");
