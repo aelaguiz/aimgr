@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -699,42 +698,6 @@ test("staged copies hold rows at their source offsets and the materialized copie
     assert.equal(receipt.source_offset, fs.statSync(source).size);
     assert.equal(receipt.copied_offset, Buffer.byteLength(text));
   }
-});
-
-test("staging clears what a killed launch left and nothing a live one may use", async (t) => {
-  const home = mkTempHome();
-  const [sourceId, deadId, liveId, emptyId, namedId] = THREAD_IDS;
-  const homesRoot = path.join(home, ".aimgr", "claude-homes");
-  const sourcePath = writeManagedSession({ home, account: "source", threadId: sourceId, cwd: path.join(home, "workspace") });
-  const deadPid = String(spawnSync(process.execPath, ["--version"]).pid);
-  const orphan = spawn(process.execPath, ["-e", "console.log(1); setTimeout(() => {}, 60000)", namedId]);
-  t.after(() => {
-    orphan.kill();
-    fs.rmSync(home, { recursive: true, force: true });
-  });
-  await new Promise((resolve) => orphan.stdout.once("data", resolve));
-  const projectsRoot = path.join(homesRoot, "other", ".claude", "projects");
-  const leave = (id, marker) => {
-    const base = path.join(projectsRoot, "some-project", id);
-    fs.mkdirSync(path.join(base, "subagents"), { recursive: true });
-    fs.writeFileSync(path.join(base, "subagents", "agent-1.jsonl"), "{}\n");
-    const files = [`${base}.jsonl`, `${base}.jsonl.usage-origin.json`, `${base}.aimgr-staged-fork`,
-      path.join(projectsRoot, `${id}.aimgr-staged-fork`)];
-    for (const file of files) fs.writeFileSync(file, file.endsWith("fork") ? marker : "{}\n");
-    return [base, ...files];
-  };
-  const dead = leave(deadId, deadPid);
-  const kept = [...leave(liveId, String(process.pid)), ...leave(emptyId, ""), ...leave(namedId, deadPid)];
-
-  const staged = stageManagedClaudeSessionFork({
-    session: { transcriptPath: sourcePath, threadId: sourceId }, targetConfigDir: path.join(homesRoot, "target", ".claude"),
-  });
-  assert.equal(fs.readFileSync(staged.targetMarkerPath, "utf8"), String(process.pid));
-  assert.equal(fs.readFileSync(path.join(path.dirname(path.dirname(staged.targetMarkerPath)),
-    path.basename(staged.targetMarkerPath)), "utf8"), String(process.pid));
-  staged.cleanup();
-  assert.deepEqual(dead.filter((file) => fs.existsSync(file)), []);
-  assert.deepEqual(kept.filter((file) => !fs.existsSync(file)), []);
 });
 
 test("managed Claude session keeps starting seat cwd even after later Bash cd into pod-work (B-602)", () => {

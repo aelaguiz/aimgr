@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileLines } from "../io/file-lines.js";
 import { openRowCopy } from "../io/shared-copy.js";
@@ -411,54 +410,6 @@ function copyRekeyedClaudeCompanion(sourceDir, targetDir, mapping, receipts, { s
   }
 }
 
-function launcherIsGone(markerPath) {
-  try {
-    const pid = fs.readFileSync(markerPath, "utf8");
-    if (!/^[1-9][0-9]*$/.test(pid)) return false;
-    process.kill(Number(pid), 0);
-    return false;
-  } catch (error) {
-    return error?.code === "ESRCH";
-  }
-}
-
-// A killed launch never reaches its cleanup, so the next one to stage a fork
-// removes what it left. Anything that cannot be read or removed stays.
-function clearAbandonedStagedForks(homesRoot) {
-  const abandoned = [];
-  for (const home of readDirectory(homesRoot, { missingIsEmpty: true })) {
-    const projectsRoot = path.join(homesRoot, home.name, ".claude", "projects");
-    try {
-      for (const { name } of home.isDirectory() ? readDirectory(projectsRoot, { missingIsEmpty: true }) : []) {
-        const stagedId = path.basename(name, STAGED_FORK_MARKER_SUFFIX);
-        if (!name.endsWith(STAGED_FORK_MARKER_SUFFIX) || !SESSION_ID_PATTERN.test(stagedId)) continue;
-        if (launcherIsGone(path.join(projectsRoot, name))) abandoned.push({ projectsRoot, stagedId });
-      }
-    } catch {}
-  }
-  if (!abandoned.length) return;
-  // Claude can outlive its launcher and still be reading the staged copy.
-  const commands = execFileSync("ps", ["-axww", "-o", "command="], {
-    encoding: "utf8", maxBuffer: Infinity, stdio: ["ignore", "pipe", "ignore"],
-  });
-  for (const { projectsRoot, stagedId } of abandoned) {
-    if (commands.includes(stagedId)) continue;
-    const marker = `${stagedId}${STAGED_FORK_MARKER_SUFFIX}`;
-    try {
-      for (const project of readDirectory(projectsRoot)) {
-        const projectDir = path.join(projectsRoot, project.name);
-        if (!project.isDirectory() || !fs.existsSync(path.join(projectDir, marker))) continue;
-        const transcriptPath = path.join(projectDir, `${stagedId}.jsonl`);
-        fs.rmSync(path.join(projectDir, stagedId), { recursive: true, force: true });
-        fs.rmSync(transcriptPath, { force: true });
-        fs.rmSync(usageOriginPath(transcriptPath), { force: true });
-        fs.rmSync(path.join(projectDir, marker), { force: true });
-      }
-      fs.rmSync(path.join(projectsRoot, marker), { force: true });
-    } catch {}
-  }
-}
-
 function discoverForkedSessionId({ scratchDir, projectName, stagedSessionId }) {
   if (typeof scratchDir !== "string" || !scratchDir) return null;
   let rootEntries;
@@ -576,12 +527,6 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
     );
   }
 
-  try {
-    clearAbandonedStagedForks(path.join(resolveAimgrStateDir({ homeDir: receiptHome }), "claude-homes"));
-  } catch {
-    // A leftover must never stop a session from starting.
-  }
-
   let projectDirectoryCreated = false;
   let markerCreated = false;
   let projectsMarkerCreated = false;
@@ -643,11 +588,11 @@ export function stageManagedClaudeSessionFork({ session, targetConfigDir, homeDi
       fs.mkdirSync(targetProjectDir, { recursive: true });
       projectDirectoryCreated = true;
     }
-    fs.writeFileSync(targetMarkerPath, String(process.pid), { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(targetMarkerPath, "", { flag: "wx", mode: 0o600 });
     markerCreated = true;
     // Native Claude can use a different project directory when called from a
     // new working directory. Keep the pending marker visible to all projects.
-    fs.writeFileSync(projectsMarkerPath, String(process.pid), { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(projectsMarkerPath, "", { flag: "wx", mode: 0o600 });
     projectsMarkerCreated = true;
     startedAtMs = fs.lstatSync(projectsMarkerPath).mtimeMs;
     const rekeyed = publishStagedCopy({

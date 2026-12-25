@@ -1,15 +1,18 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 
 const BLOCK_BYTES = 4096;
 
 // Write a rewritten copy of a JSONL file row by row. With shareWith, the copy
 // starts as an APFS clone of that file and only the blocks that differ are
 // written, so the rest take no disk. Node refuses to clone on macOS (ENOSYS),
-// but cp can. Where cp -c is refused, every block is written; the bytes of the
+// but cp can. Across volumes cp -c would write a full copy first, so there, and
+// where there is no cloning, the rows are written plainly. The bytes of the
 // copy are the same either way.
 export function openRowCopy(targetPath, { mode, shareWith = null }) {
-  const cloned = Boolean(shareWith)
+  const cloned = Boolean(shareWith) && process.platform === "darwin"
+    && fs.statSync(shareWith).dev === fs.statSync(path.dirname(targetPath)).dev
     && spawnSync("/bin/cp", ["-c", shareWith, targetPath], { stdio: "ignore" }).status === 0;
   if (cloned) fs.chmodSync(targetPath, 0o600);
   const fd = fs.openSync(targetPath, cloned ? "r+" : "wx", mode);

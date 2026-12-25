@@ -93,9 +93,9 @@ test("a row copy has the same bytes whether or not its source could be cloned", 
   const sourcePath = path.join(home, "source");
   const rows = [10, 5000, 4096, 40, 20_000, 9000].map((size) => Buffer.from(`${randomBytes(size).toString("hex")}\n`));
   fs.writeFileSync(sourcePath, Buffer.concat([...rows, Buffer.from("past the snapshot".repeat(1000))]), { mode: 0o440 });
-  const write = (name, shareWith) => {
+  const write = (name) => {
     const targetPath = path.join(home, name);
-    const copy = openRowCopy(targetPath, { mode: 0o640, shareWith });
+    const copy = openRowCopy(targetPath, { mode: 0o640, shareWith: sourcePath });
     let sourceEnd = 0;
     for (const [index, row] of rows.entries()) {
       sourceEnd += row.length;
@@ -109,8 +109,10 @@ test("a row copy has the same bytes whether or not its source could be cloned", 
   const expected = Buffer.concat(rows.map((row, index) => (
     index % 2 ? Buffer.from(`${"short".padEnd(row.length - 1)}\n`) : row
   )));
-  assert.deepEqual(write("shared", sourcePath), expected);
-  assert.deepEqual(write("full", path.join(home, "missing")), expected);
+  assert.deepEqual(write("shared"), expected);
+  const statSync = fs.statSync;
+  t.mock.method(fs, "statSync", (file) => (file === home ? { dev: -1 } : statSync(file)));
+  assert.deepEqual(write("another-volume"), expected);
 });
 
 test("file rekey rejects corrupt or mixed-account history without leaving output", () => {
