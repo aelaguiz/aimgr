@@ -103,23 +103,29 @@ async function runBrowserCode(mcpUrl, fetchImpl, code, errorMessage = NEO_ERROR,
     await readRpcResult(initialized, 1);
     await post({ method: "notifications/initialized" });
     let id = 1;
-    const callTool = async (name, args, timeoutMs) => {
+    // neo's one tool, run, answers with JSON text followed by its own notes, so the value travels as base64.
+    const run = async (script, timeoutMs = 15_000) => {
       const toolId = ++id;
-      const response = await post({ id: toolId, method: "tools/call", params: { name, arguments: args } }, timeoutMs);
-      const { isError, structuredContent } = await readRpcResult(response, toolId);
-      if (isError === true) throw new Error(NEO_ERROR);
-      return structuredContent;
+      const response = await post({ id: toolId, method: "tools/call", params: { name: "run", arguments: {
+        code: `const read = async () => {${script}\n};\nreturn { aimgrValue: Buffer.from(JSON.stringify((await read()) ?? null)).toString("base64") };`,
+        timeout: timeoutMs,
+      } } }, timeoutMs + 5_000);
+      const { isError, content } = await readRpcResult(response, toolId);
+      const value = /"aimgrValue":\s*"([A-Za-z0-9+/=]+)"/.exec(content?.[0]?.text ?? "");
+      if (isError === true || !value) throw new Error(NEO_ERROR);
+      return JSON.parse(Buffer.from(value[1], "base64").toString("utf8"));
     };
     if (browserProfile !== undefined) {
       failureMessage = `Could not prepare BrowserOS neo profile "${browserProfile}".`;
-      const windowId = await prepareBrowserProfile(callTool, browserProfile);
+      const { profileId, openedWindowId } = await prepareBrowserProfile(run, browserProfile);
       failureMessage = errorMessage;
-      code = `const startingWindowId = ${JSON.stringify(windowId)};\n${code}`;
+      code = `${requireProfile(profileId)}
+        const openedWindowId = ${JSON.stringify(openedWindowId)};
+        try {${code}
+        } finally { if (openedWindowId !== null) await neo.closeWindow(openedWindowId); }`;
     }
-    // Opening and reading the page took about 10 seconds on the M5; neo allows a run 60.
-    const structuredContent = await callTool("run", { code }, 60_000);
-    if (structuredContent?.ok !== true) throw new Error(NEO_ERROR);
-    return structuredContent.value;
+    // Opening and reading the page took about 10 seconds on the M5; the run gets 60.
+    return await run(code, 60_000);
   } catch {
     throw new Error(failureMessage);
   } finally {
@@ -129,31 +135,30 @@ async function runBrowserCode(mcpUrl, fetchImpl, code, errorMessage = NEO_ERROR,
   }
 }
 
-async function prepareBrowserProfile(callTool, name) {
-  const set = await callTool("browser_target", { action: "set", name });
-  if (set?.action !== "set" || set.binding?.name !== name) throw new Error(NEO_ERROR);
-  const readStatus = async () => {
-    const target = await callTool("browser_target", { action: "get" });
-    if (target?.bound !== true || target.binding?.name !== name || target.status?.error
-      || target.status?.profile?.browserProfileId !== set.binding.browserProfileId
-      || !Array.isArray(target.status?.windows)) throw new Error(NEO_ERROR);
-    return target.status;
-  };
-  if ((await readStatus()).windows.length) return null;
-  await callTool("browser_profiles", { action: "load" });
-  await callTool("windows", { action: "create" });
-  const { placementWindowId } = await readStatus();
-  if (!Number.isInteger(placementWindowId)) throw new Error(NEO_ERROR);
-  return placementWindowId;
+// Each run proves its own profile before it opens anything.
+function requireProfile(profileId) {
+  return `const selected = await neo.getProfile();
+    if (selected.bound !== true || selected.binding.browserProfileId !== ${JSON.stringify(profileId)}) throw new Error("wrong_profile");`;
+}
+
+async function prepareBrowserProfile(run, name) {
+  // A selection takes effect from the next run, so it is read back in one of its own.
+  await run(`await neo.selectProfile({ name: ${JSON.stringify(name)} });`);
+  const { bound, binding, status } = await run("return await neo.getProfile();");
+  if (bound !== true || binding?.name !== name || !binding.browserProfileId || status?.error) throw new Error(NEO_ERROR);
+  const openedWindowId = await run(`${requireProfile(binding.browserProfileId)}
+    let windows = [];
+    try { ({ windows } = await neo.listWindows()); }
+    catch (error) { if (!/profile_not_loaded/.test(error.message)) throw error; }
+    if (windows.length) return null;
+    await neo.loadProfile(selected.binding.browserProfileId);
+    return (await neo.openWindow()).window.windowId;`);
+  return { profileId: binding.browserProfileId, openedWindowId };
 }
 
 function parseConsoleCredits(text) {
   try {
-    const lines = text.split(/\r?\n/);
-    const start = lines.indexOf("```");
-    const end = lines.indexOf("```", start + 1);
-    if (start < 0 || end < 0) throw new Error(BALANCE_ERROR);
-    const { amount, currency, promo_tranches = [], tranches = [] } = JSON.parse(lines.slice(start + 1, end).join("\n"));
+    const { amount, currency, promo_tranches = [], tranches = [] } = JSON.parse(text);
     if (!isCents(amount) || currency !== "USD") throw new Error(BALANCE_ERROR);
     const grants = [
       ...promo_tranches.map((tranche) => readGrant(tranche, "Promotional credit")),
@@ -182,7 +187,7 @@ export async function readAnthropicConsoleBalance(store, {
 } = {}) {
   const organization = await readOrganization(store, fetchImpl);
   const url = `https://platform.claude.com/api/organizations/${organization.organizationId}/prepaid/credits`;
-  const code = `const p = await browser.open(${JSON.stringify(url)}); try { return await p.read(); } finally { await p.close(); }`;
+  const code = `const p = await context.newPage(); try { await p.goto(${JSON.stringify(url)}); return await p.evaluate(() => document.body.innerText); } finally { await p.close(); }`;
   const text = await runBrowserCode(mcpUrl, fetchImpl, code);
   const credits = parseConsoleCredits(text);
   const reading = projectConsoleBalance({
@@ -292,36 +297,22 @@ async function refreshGeminiBillingAccount(store, keys, { billingAccount, google
       gemini.browserProfile === browserProfile ? gemini.googleAccount : googleAccount), SPEND_READY.source]),
   ];
   const code = `
-    let startingPage;
-    if (startingWindowId !== null) {
-      for (const { pageId, url } of await browser.pages.list()) {
-        if (url !== "chrome://newtab/") continue;
-        const page = browser.page(pageId);
-        if ((await page.info()).windowId === startingWindowId) {
-          startingPage = page;
-          break;
-        }
-      }
-      if (!startingPage) throw new Error("The new BrowserOS window has no starting tab.");
-    }
     const results = [];
+    const page = await context.newPage();
     try {
       for (const [url, ready] of ${JSON.stringify(urls)}) {
-        const page = startingPage ?? await browser.open(url);
-        try {
-          if (startingPage) await page.goto(url);
-          const deadline = Date.now() + 20000;
-          let text;
-          do {
-            text = (await page.evaluateInPage(() => document.body.innerText)).value;
-            if (new RegExp(ready).test(text)) break;
-            await new Promise(resolve => setTimeout(resolve, 200));
-          } while (Date.now() < deadline);
-          results.push(text);
-        } finally { if (!startingPage) await page.close(); }
+        await page.goto(url);
+        const deadline = Date.now() + 20000;
+        let text;
+        do {
+          text = await page.evaluate(() => document.body.innerText);
+          if (new RegExp(ready).test(text)) break;
+          await new Promise(resolve => setTimeout(resolve, 200));
+        } while (Date.now() < deadline);
+        results.push(text);
       }
       return results;
-    } finally { if (startingPage) await startingPage.close(); }`;
+    } finally { await page.close(); }`;
   const value = await runBrowserCode(mcpUrl, fetchImpl, code, GEMINI_READ_ERROR, browserProfile);
   if (!Array.isArray(value)) throw new Error(GEMINI_READ_ERROR);
   const [billingText, ...spendTexts] = value;
