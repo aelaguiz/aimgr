@@ -6,6 +6,13 @@ export const HISTORY_MS = DAY_MS + HOUR_MS;
 // The effective time is for our planning estimates, independent of provider resets.
 export const CLAUDE_PLANNING_BASELINE_AT_MS = Date.parse("2026-12-21T20:06:55.685Z");
 export const CLAUDE_PLANNING_MULTIPLIER = 2;
+// Claude's holiday offer counts use at half until 4 pm Pacific on January 3, 2027. Amir asked
+// on December 24, 2026 for plans to slow down when it ends, and may change this date.
+export const CLAUDE_PLANNING_END_AT_MS = Date.parse("2027-01-04T00:00:00Z");
+
+export function claudePlanningMultiplier(atMs) {
+  return atMs >= CLAUDE_PLANNING_BASELINE_AT_MS && atMs < CLAUDE_PLANNING_END_AT_MS ? CLAUDE_PLANNING_MULTIPLIER : 1;
+}
 // The collectors retry after five minutes. Mark three missed intervals as
 // stale, but retain observed usage and never treat the unobserved tail as idle.
 export const PACE_MAX_AGE_MS = 15 * 60_000;
@@ -293,16 +300,19 @@ export async function readStatusPoolPace(store, pools, nowMs, { recordPace = fal
         return null;
       }
     }));
-    const planningMeasurements = name === "claude" && nowMs >= CLAUDE_PLANNING_BASELINE_AT_MS
+    const planningMeasurements = name === "claude"
       ? measurements.map((item, index) => {
         const row = rows[index];
         if (!item || row.estimatedWeight || !["max_20x", "team"].includes(row.plan?.split("/").at(-1))) return item;
         return Object.fromEntries(Object.entries(item).map(([field, point]) => {
-          if (point.observedAtMs - point.hours * HOUR_MS >= CLAUDE_PLANNING_BASELINE_AT_MS) return [field, point];
+          const startedAtMs = point.observedAtMs - point.hours * HOUR_MS;
+          const crossesChange = [CLAUDE_PLANNING_BASELINE_AT_MS, CLAUDE_PLANNING_END_AT_MS]
+            .some((changeAtMs) => startedAtMs < changeAtMs && point.observedAtMs > changeAtMs);
+          const scale = claudePlanningMultiplier(startedAtMs) / claudePlanningMultiplier(nowMs);
+          if (scale === 1 && !crossesChange) return [field, point];
           // Keep earlier percentage changes on their measured scale. A span
-          // across the change has no observed split, so its rate is incomplete.
-          return [field, { ...point, weight: row.weight / CLAUDE_PLANNING_MULTIPLIER,
-            complete: point.complete && point.observedAtMs <= CLAUDE_PLANNING_BASELINE_AT_MS }];
+          // across a change has no observed split, so its rate is incomplete.
+          return [field, { ...point, weight: row.weight * scale, complete: point.complete && !crossesChange }];
         }));
       })
       : measurements;

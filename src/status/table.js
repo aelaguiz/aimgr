@@ -5,7 +5,7 @@ import { formatDurationRough, parseExpiresAtToMs } from "../core/time.js";
 import { findCodexSessionWindow, findCodexWeekWindow, isCodexPlanLimitReached } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_GRANT_STATE_TEXT, AGY_STATUS_STALE_MS } from "./agy-view.js";
-import { CLAUDE_PLANNING_BASELINE_AT_MS, CLAUDE_PLANNING_MULTIPLIER, summarizePoolPaces } from "./pool-pace.js";
+import { CLAUDE_PLANNING_MULTIPLIER, claudePlanningMultiplier, summarizePoolPaces } from "./pool-pace.js";
 
 // Measured from fleet transcripts: Claude 2026-11-24 (Max 20x = 1, Team = 0.46), Codex promax/pro 2026-11-25,
 // Codex team 2026-12-04 (M5 rollout 01a24281: 66,001 weighted tok/% across 7% week
@@ -22,13 +22,13 @@ export const PLAN_WEEK_WEIGHTS = Object.freeze({
 });
 
 export function claudePlanWeekWeights(nowMs) {
-  return nowMs >= CLAUDE_PLANNING_BASELINE_AT_MS ? PLAN_WEEK_WEIGHTS.claude : CLAUDE_MEASURED_WEEK_WEIGHTS;
+  return claudePlanningMultiplier(nowMs) > 1 ? PLAN_WEEK_WEIGHTS.claude : CLAUDE_MEASURED_WEEK_WEIGHTS;
 }
 
 export function formatClaudePoolWeightNote(entries, nowMs) {
   const weights = claudePlanWeekWeights(nowMs);
   const hasPlan = (planKey) => entries.some((entry) => entry.planKey === planKey);
-  if (nowMs < CLAUDE_PLANNING_BASELINE_AT_MS) return hasPlan("team") ? `a team account counts ${weights.team}` : "";
+  if (claudePlanningMultiplier(nowMs) === 1) return hasPlan("team") ? `a team account counts ${weights.team}` : "";
   return [
     hasPlan("max_20x") && `Max 20x counts ${weights.max_20x}`,
     hasPlan("team") && `Team counts ${weights.team}`,

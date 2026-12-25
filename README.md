@@ -179,7 +179,8 @@ window. The timestamps are in Unix milliseconds. Unavailable fields are
 Claude status lists paid extra usage by seat separately from Max 20x weeks.
 Max 20x weeks use the November 24, 2026 measured scale. Since December 21,
 2026 at 20:06 UTC, the planning weights on that scale are 2 for Max 20x
-and 0.92 for Team. Account percentages and reset times come from Anthropic.
+and 0.92 for Team. They go back to 1 and 0.46 on January 4, 2027 at 00:00 UTC,
+when Claude's holiday offer ends. Account percentages and reset times come from Anthropic.
 JSON reports the last known spending and monthly limit in `usage.extraUsage`
 and `money.extraUsage`. A `null` reading means no paid usage state was reported,
 not that it was reported off. Paid extra usage does not change the weeks left,
@@ -254,9 +255,8 @@ resets over seven days, assuming work can move between eligible accounts.
 A null date with `forecastComputed: true` means no projected depletion during
 those seven days. No fresh rate, a zero rate or no current balance leaves
 `forecastComputed: false`. Mixed pools report `planPaces` in each plan's own
-weeks. Claude pace measurements wholly after the planning change use the new
-weights. Earlier measurements retain their original weights, and a measurement
-that spans the change retains its original weight and counts as incomplete.
+weeks. A Claude pace measurement uses the planning weights in force when it
+began. One that spans a change of weights counts as incomplete.
 Codex Business Premium counts as 0.2 Pro Max weeks (the $100 tier, one fifth
 of Pro Max). A plan with no listed weight counts as one week, marked by
 `estimatedWeights`.
