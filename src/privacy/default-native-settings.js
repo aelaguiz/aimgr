@@ -1033,7 +1033,8 @@ function probeBashLoginCodex({ homeDir, pathEnv, execFileSyncImpl = execFileSync
         {
           encoding: "utf8",
           env,
-          timeout: 5000,
+          // About a second on a quiet Mac. On a busy one 5 seconds ran out and undid the install.
+          timeout: 30_000,
           maxBuffer: 64 * 1024,
           stdio: ["ignore", "pipe", "pipe"],
         },
