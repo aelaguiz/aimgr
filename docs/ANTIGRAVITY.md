@@ -1,6 +1,6 @@
 # Antigravity in AI Manager
 
-Run `aim agy run` from your project to start a conversation on an available account. The Google client shows the selected account in its terminal. Each new chat picks one available account at random, including enrolled Gemini API keys. Named accounts can run several chats at once. Each conversation stays with its original account.
+Run `aim agy run` from your project to start a conversation on an available account. The Google client shows the selected account in its terminal. Each new chat picks one available account at random, including enrolled Gemini API keys. Named accounts can run several chats at once, on different models too. Each conversation stays with its original account.
 
 Use `aim agy status` to see which accounts can launch here. To select one by name, run
 

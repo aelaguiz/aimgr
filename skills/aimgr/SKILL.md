@@ -134,9 +134,6 @@ These hold on every invocation.
   the pane the session ran in, `aim … resume` gives it back the Herdr name the
   pane last carried; you do not rename it.
 
-- **One launch per request.** Do not fan out across several accounts to go
-  faster.
-
 - **`aim --help` outranks this skill.** If they disagree, the CLI is right and
   this file is stale; follow the CLI and say what differed.
 

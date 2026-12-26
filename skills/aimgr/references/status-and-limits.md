@@ -41,8 +41,9 @@ omits the line.
 
 ## Sharing an account
 
-An eligible, signed-in Codex or Claude account can serve any number of agents
-at once, including on different machines where it is signed in. Each agent
+An eligible, signed-in Codex, Claude or Antigravity account can serve any
+number of agents at once, on different models too, including on different
+machines where it is signed in. Each agent
 draws from the same provider allowance. If a busy account has ample tokens
 left and an idle account has spent its allowance, the busy account can take
 the work. If the added work would drain the first account before its reset,
