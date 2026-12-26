@@ -10,7 +10,7 @@ import { normalizeApiKey } from "../providers/api-budget.js";
 import { codexArguments } from "./codex-arguments.js";
 import { retiredSkillArgs } from "./codex-retired-skills.js";
 import { CODEX_PROMPT_HOOK_ENV, CODEX_PROMPT_HOOK_MARKER, codexPromptHookArgs, codexSessionStartArgs } from "./codex-prompt-hook.js";
-import { learningNamesCommand } from "../learning-names.js";
+import { learningNamesCommand, rolePageCommand } from "../learning-names.js";
 import { codexSettingsView, superviseCodexSettings } from "../io/codex-settings.js";
 import { codexCanonicalPath, resolveCodexLaunchInputs, codexPrivacyEnvironment } from "./codex-launch-inputs.js";
 import { codexManagedAllowsApprovalPolicy, inspectCodexManagedPolicy } from "./codex-managed-policy.js";
@@ -184,11 +184,11 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     delete effectiveEnv.POD_RETIRED_SKILLS;
     delete effectiveEnv[CODEX_PROMPT_HOOK_ENV];
     delete effectiveEnv[CODEX_PROMPT_HOOK_MARKER];
-    const sessionStartCommand = inspectionOnly || modelOnly ? undefined : learningNamesCommand("codex");
-    // A Pod Base seat's prompt hook brings it along; see below.
-    if (sessionStartCommand && promptHook === undefined) {
+    const sessionStartCommands = inspectionOnly || modelOnly ? [] : [learningNamesCommand("codex"), rolePageCommand("codex")];
+    // A Pod Base seat's prompt hook brings them along; see below.
+    if (sessionStartCommands.length && promptHook === undefined) {
       defaultConfigArgs = [...defaultConfigArgs,
-        ...codexSessionStartArgs(sessionStartCommand, parsedArgs, { version: artifact.version })];
+        ...codexSessionStartArgs(sessionStartCommands, parsedArgs, { version: artifact.version })];
     }
     if ((retired !== undefined || promptHook !== undefined) && !inspectionOnly && !modelOnly) {
       // Native CLI skill exclusions merge with user preferences. Build-home
@@ -200,7 +200,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
       let nativeArgs = launchArgs;
       if (promptHook !== undefined) {
         const hook = codexPromptHookArgs(promptHook, launchArgs, { settingsHome: budget ? account.codexHome : account.sharedHome,
-          codexHome: effectiveAccount.codexHome, cwd: effectiveCwd, version: artifact.version, managed: managed.documents ?? [], sessionStartCommand });
+          codexHome: effectiveAccount.codexHome, cwd: effectiveCwd, version: artifact.version, managed: managed.documents ?? [], sessionStartCommands });
         nativeArgs = hook.args;
         releaseDeliverySkill = hook.releaseSkill;
         if (hook.skipped) onNotice(`Pod Base prompt hook not installed (${hook.skipped}); every hook stays off for this launch.`);

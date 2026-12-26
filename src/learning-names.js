@@ -3,31 +3,37 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// The SessionStart hook that puts the names of what our leaders taught in front of a new, resumed,
-// cleared or compacted session. `pd learning names` finds the company from the folder or the seat.
-// No session may fail for this, so any failure prints nothing.
+// The SessionStart hooks that put what `pd` prints in front of a new, resumed, cleared or compacted
+// session: the names of what our leaders taught, and the page of whoever runs a part of the business.
+// `pd` finds the company from the folder or the seat. They are two hooks because Claude Code cuts one
+// hook's text at 10,000 characters. No session may fail for this, so any failure prints nothing.
 const THIS_FILE = fileURLToPath(import.meta.url);
 
 export function learningNamesCommand(runtime) {
   return `${JSON.stringify(process.execPath)} ${JSON.stringify(THIS_FILE)} ${runtime}`;
 }
 
+export function rolePageCommand(runtime) {
+  return `${learningNamesCommand(runtime)} role page`;
+}
+
 // Antigravity reads its account-wide hooks from the account's own home, which AI Manager keeps.
-export function registerAgyLearningNames(accountHome) {
+export function registerAgySessionStart(accountHome) {
   try {
     const file = path.join(accountHome, ".gemini", "config", "hooks.json");
     let hooks = {};
     try { hooks = JSON.parse(fs.readFileSync(file, "utf8")); }
     catch (error) { if (error.code !== "ENOENT") return; }
     hooks["learning-names"] = { SessionStart: [{ type: "command", command: learningNamesCommand("agy"), timeout: 10 }] };
+    hooks["role-page"] = { SessionStart: [{ type: "command", command: rolePageCommand("agy"), timeout: 10 }] };
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, `${JSON.stringify(hooks, null, 2)}\n`, { mode: 0o600 });
   } catch {
-    // The session starts without the names.
+    // The session starts without the text.
   }
 }
 
-async function main(runtime) {
+async function main(runtime, pdArgs) {
   try {
     let input = "";
     for await (const chunk of process.stdin) input += chunk;
@@ -36,7 +42,7 @@ async function main(runtime) {
     // Antigravity runs hooks with the account's HOME and keeps the caller's beside it for tool shells.
     const prefix = env.JETSKI_MCP_ENV_RESTORE_PREFIX;
     if (prefix && env[`${prefix}HOME`]) env.HOME = env[`${prefix}HOME`];
-    const text = execFileSync("pd", ["learning", "names"], {
+    const text = execFileSync("pd", pdArgs.length ? pdArgs : ["learning", "names"], {
       cwd: payload.cwd || process.cwd(),
       env,
       encoding: "utf8",
@@ -49,10 +55,10 @@ async function main(runtime) {
       ? { injectSteps: [{ systemMessage: { systemMessage: text } }] }
       : { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: text } })}\n`);
   } catch {
-    // The session starts without the names.
+    // The session starts without the text.
   }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === THIS_FILE) {
-  await main(process.argv[2]);
+  await main(process.argv[2], process.argv.slice(3));
 }

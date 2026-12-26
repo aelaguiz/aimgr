@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scopeIds } from "./launch-evidence.js";
-import { learningNamesCommand } from "./learning-names.js";
+import { learningNamesCommand, rolePageCommand } from "./learning-names.js";
 
 const VALID_RUNTIMES = new Set(["claude", "codex", "agy"]);
 const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -312,17 +312,18 @@ export function buildSessionStartHookCommand(runtime, { scriptPath = THIS_FILE }
 // The settings this reads can come from another machine (a synced ~/.claude/settings.json), so an
 // existing entry may name a Node or script path that does not exist here. Any entry for this runtime
 // whose command is not this machine's exact command is replaced, and other hooks in the same entry are
-// kept. The learning names hook is registered beside the session-owner hook.
+// kept. The learning names and role page hooks are registered beside the session-owner hook.
 export function mergeSessionStartHook(existingHooks, runtime, { scriptPath = THIS_FILE } = {}) {
   const hooks = existingHooks && typeof existingHooks === "object" && !Array.isArray(existingHooks)
     ? structuredClone(existingHooks)
     : {};
-  for (const [script, command, timeout] of [
-    ["session-owner.js", buildSessionStartHookCommand(runtime, { scriptPath }), 5],
-    ["learning-names.js", learningNamesCommand(runtime), 10],
+  for (const [script, args, command, timeout] of [
+    ["session-owner.js", runtime, buildSessionStartHookCommand(runtime, { scriptPath }), 5],
+    ["learning-names.js", runtime, learningNamesCommand(runtime), 10],
+    ["learning-names.js", `${runtime} role page`, rolePageCommand(runtime), 10],
   ]) {
     const isOurs = (h) =>
-      typeof h?.command === "string" && h.command.includes(script) && h.command.endsWith(` ${runtime}`);
+      typeof h?.command === "string" && h.command.includes(script) && h.command.endsWith(` ${args}`);
     let current = false;
     const list = [];
     for (const entry of Array.isArray(hooks.SessionStart) ? hooks.SessionStart : []) {

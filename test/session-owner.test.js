@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { learningNamesCommand } from "../src/learning-names.js";
+import { learningNamesCommand, registerAgySessionStart, rolePageCommand } from "../src/learning-names.js";
 import { spawnSync } from "node:child_process";
 import {
   captureHelperLaunch,
@@ -290,7 +290,7 @@ test("a nested Codex assignment can supply Work only for the launching company",
 test("mergeSessionStartHook is idempotent and snapshots detect AGY brains", () => {
   const once = mergeSessionStartHook(null, "claude");
   const twice = mergeSessionStartHook(once, "claude");
-  assert.equal(once.SessionStart.length, 2);
+  assert.equal(once.SessionStart.length, 3);
   assert.deepEqual(twice, once);
 
   const root = tmpDir();
@@ -309,11 +309,13 @@ test("mergeSessionStartHook replaces a session-owner command copied from another
       { hooks: [other] },
       { matcher: "*", hooks: [{ type: "command", command: stale, timeout: 5 }] },
       { matcher: "*", hooks: [codex, { type: "command", command: stale }] },
+      { matcher: "*", hooks: [{ type: "command", command: '"/no/such/node" "/old/src/learning-names.js" claude', timeout: 10 }] },
+      { matcher: "*", hooks: [{ type: "command", command: '"/no/such/node" "/old/src/learning-names.js" claude role page', timeout: 10 }] },
     ],
     Stop: [{ hooks: [other] }],
   }, "claude");
   const commands = merged.SessionStart.flatMap((entry) => entry.hooks.map((h) => h.command));
-  assert.deepEqual(commands, [other.command, codex.command, command, learningNamesCommand("claude")]);
+  assert.deepEqual(commands, [other.command, codex.command, command, learningNamesCommand("claude"), rolePageCommand("claude")]);
   assert.equal(commands.filter((c) => c === stale).length, 0);
   assert.deepEqual(merged.Stop, [{ hooks: [other] }]);
 
@@ -322,22 +324,42 @@ test("mergeSessionStartHook replaces a session-owner command copied from another
   const doubled = mergeSessionStartHook({
     SessionStart: [{ hooks: [{ type: "command", command }] }, { hooks: [{ type: "command", command }] }],
   }, "claude");
-  assert.equal(doubled.SessionStart.flatMap((entry) => entry.hooks).length, 2);
+  assert.equal(doubled.SessionStart.flatMap((entry) => entry.hooks).length, 3);
+});
+
+test("Antigravity's account hooks get both session-start entries once and keep the others", () => {
+  const home = tmpDir();
+  const file = path.join(home, ".gemini", "config", "hooks.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const other = { Stop: [{ type: "command", command: "/usr/bin/true" }] };
+  const stale = { SessionStart: [{ type: "command", command: "/old/learning-names.js agy" }] };
+  fs.writeFileSync(file, JSON.stringify({ other, "learning-names": stale }));
+  registerAgySessionStart(home);
+  registerAgySessionStart(home);
+  const entry = (command) => ({ SessionStart: [{ type: "command", command, timeout: 10 }] });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+    other, "learning-names": entry(learningNamesCommand("agy")), "role-page": entry(rolePageCommand("agy")),
+  });
 });
 
 test("learning-names.js hands pd's text to the runtime and stays silent when pd fails", () => {
   const home = tmpDir();
   const pd = path.join(home, "pd");
-  const run = (runtime) => spawnSync(process.execPath, [path.resolve("src/learning-names.js"), runtime], {
+  const run = (...args) => spawnSync(process.execPath, [path.resolve("src/learning-names.js"), ...args], {
     input: JSON.stringify({ cwd: home }), env: { HOME: home, PATH: `${home}:/usr/bin:/bin` }, encoding: "utf8",
   });
   fs.writeFileSync(pd, "#!/bin/sh\necho '- LN-1 A sample.'\n", { mode: 0o755 });
   assert.deepEqual(JSON.parse(run("codex").stdout).hookSpecificOutput,
     { hookEventName: "SessionStart", additionalContext: "- LN-1 A sample." });
   assert.equal(JSON.parse(run("agy").stdout).injectSteps[0].systemMessage.systemMessage, "- LN-1 A sample.");
+  fs.writeFileSync(pd, "#!/bin/sh\necho \"$*\"\n", { mode: 0o755 });
+  assert.equal(JSON.parse(run("claude").stdout).hookSpecificOutput.additionalContext, "learning names");
+  assert.equal(JSON.parse(run("claude", "role", "page").stdout).hookSpecificOutput.additionalContext, "role page");
   fs.writeFileSync(pd, "#!/bin/sh\necho 'not in a company folder'\nexit 1\n", { mode: 0o755 });
-  const failed = run("claude");
-  assert.deepEqual([failed.status, failed.stdout, failed.stderr], [0, "", ""]);
+  for (const args of [["claude"], ["claude", "role", "page"]]) {
+    const failed = run(...args);
+    assert.deepEqual([failed.status, failed.stdout, failed.stderr], [0, "", ""]);
+  }
 });
 
 test("resolveParentSessionId falls back across Claude/Codex/AGY env vars and excludes self-match", () => {

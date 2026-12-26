@@ -423,8 +423,8 @@ test("default approval_policy=never applies across profiles, resume, modelOnly a
   // modelOnly keeps read-only sandbox and includes default approval_policy="never".
   const modelOnlyRun = await runCase({ args: ["exec", "hi"], modelOnly: true });
   assert.ok(modelOnlyRun.nativeArgs.includes('approval_policy="never"'));
-  // The learning names hook goes with every managed launch except one that switches hooks off.
-  const hasNames = run => run.nativeArgs.some(value => value.startsWith("hooks.SessionStart=") && value.includes("learning-names.js"));
+  // The learning names and role page hooks go with every managed launch except one that switches hooks off.
+  const hasNames = run => run.nativeArgs.some(value => value.startsWith("hooks.SessionStart=") && value.includes('learning-names.js\\" codex"') && value.includes('learning-names.js\\" codex role page"'));
   assert.equal(hasNames(await runCase({ args: ["exec", "hi"] })), true);
   assert.equal(hasNames(await runCase({ args: ["--disable", "hooks", "exec", "hi"] })), false);
   assert.equal(hasNames(modelOnlyRun), false);
