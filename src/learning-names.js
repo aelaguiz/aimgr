@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 // The SessionStart hooks that put what `pd` prints in front of a new, resumed, cleared or compacted
 // session: the names of what our leaders taught, and the page of whoever runs a part of the business.
 // `pd` finds the company from the folder or the seat. They are two hooks because Claude Code cuts one
-// hook's text at 10,000 characters. No session may fail for this, so any failure prints nothing.
+// hook's text at 10,000 characters. No session may fail for this: when `pd` is too slow the session is told
+// what to run itself, and on any other failure it starts without the text.
 const THIS_FILE = fileURLToPath(import.meta.url);
 
 export function learningNamesCommand(runtime) {
@@ -42,14 +43,21 @@ async function main(runtime, pdArgs) {
     // Antigravity runs hooks with the account's HOME and keeps the caller's beside it for tool shells.
     const prefix = env.JETSKI_MCP_ENV_RESTORE_PREFIX;
     if (prefix && env[`${prefix}HOME`]) env.HOME = env[`${prefix}HOME`];
-    const text = execFileSync("pd", pdArgs.length ? pdArgs : ["learning", "names"], {
-      cwd: payload.cwd || process.cwd(),
-      env,
-      encoding: "utf8",
-      timeout: 5000,
-      killSignal: "SIGKILL",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
+    const args = pdArgs.length ? pdArgs : ["learning", "names"];
+    let text;
+    try {
+      text = execFileSync("pd", args, {
+        cwd: payload.cwd || process.cwd(),
+        env,
+        encoding: "utf8",
+        timeout: 5000,
+        killSignal: "SIGKILL",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch (error) {
+      if (error.code !== "ETIMEDOUT") throw error;
+      text = `Pod Base was slow to answer, so what "pd ${args.join(" ")}" prints is missing here. Run it yourself.`;
+    }
     if (!text) return;
     process.stdout.write(`${JSON.stringify(runtime === "agy"
       ? { injectSteps: [{ systemMessage: { systemMessage: text } }] }
