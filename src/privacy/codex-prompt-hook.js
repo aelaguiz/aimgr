@@ -24,7 +24,7 @@ export const CODEX_PROMPT_HOOK_MARKER = "POD_RUNTIME_DELIVERY";
 // Codex 0.177.1 discovery keys a hook passed with -c by this synthetic source.
 export const CODEX_PROMPT_HOOK_KEY = "/<session-flags>/config.toml:user_prompt_submit:0:0";
 const TIMEOUT_SECONDS = 25;
-export const CODEX_SESSION_HOOK_KEY = "/<session-flags>/config.toml:session_start:0:0";
+const codexSessionHookKey = index => `/<session-flags>/config.toml:session_start:0:${index}`;
 const SESSION_TIMEOUT_SECONDS = 10;
 const ADHD_PLUGIN = "i-have-adhd@i-have-adhd";
 const SKILL_REFERENCE_PREFIX = "pod-base-i-have-adhd-";
@@ -52,12 +52,13 @@ export function codexPromptHookHash(command, event = "user_prompt_submit", timeo
   return `sha256:${createHash("sha256").update(JSON.stringify(sortedKeys(identity))).digest("hex")}`;
 }
 
-/** The SessionStart hook a launch passes as session flags, and the state entry that trusts it. */
-function sessionStartHook(command) {
+/** The SessionStart hooks a launch passes as session flags, and the state entries that trust them. */
+function sessionStartHooks(commands) {
   return {
-    override: `hooks.SessionStart=[{hooks=[{type="command",command=${JSON.stringify(command)},timeout=${SESSION_TIMEOUT_SECONDS},additionalContextLimit=0}]}]`,
-    state: `${JSON.stringify(CODEX_SESSION_HOOK_KEY)}={trusted_hash=${JSON.stringify(
-      codexPromptHookHash(command, "session_start", SESSION_TIMEOUT_SECONDS))},enabled=true}`,
+    override: `hooks.SessionStart=[{hooks=[${commands.map(command =>
+      `{type="command",command=${JSON.stringify(command)},timeout=${SESSION_TIMEOUT_SECONDS},additionalContextLimit=0}`).join(",")}]}]`,
+    state: commands.map((command, index) => `${JSON.stringify(codexSessionHookKey(index))}={trusted_hash=${JSON.stringify(
+      codexPromptHookHash(command, "session_start", SESSION_TIMEOUT_SECONDS))},enabled=true}`),
   };
 }
 
@@ -68,12 +69,12 @@ function hookDisables(parsed) {
       || (parsed.originalArgs[span.start] === "--disable" && parsed.originalArgs[span.start + 1] === "hooks")));
 }
 
-/** Arguments that add the SessionStart hook to a launch without a Pod Base prompt hook. A launch that
- * switches hooks off keeps them off, and an unverified Codex would ask the person to review the hook. */
-export function codexSessionStartArgs(command, parsed, { version }) {
+/** Arguments that add the SessionStart hooks to a launch without a Pod Base prompt hook. A launch that
+ * switches hooks off keeps them off, and an unverified Codex would ask the person to review the hooks. */
+export function codexSessionStartArgs(commands, parsed, { version }) {
   if (!CODEX_PROMPT_HOOK_VERSIONS.has(version) || hookDisables(parsed).length) return [];
-  const { override, state } = sessionStartHook(command);
-  return ["-c", override, "-c", `hooks.state={${state}}`];
+  const { override, state } = sessionStartHooks(commands);
+  return ["-c", override, "-c", `hooks.state={${state.join(",")}}`];
 }
 
 function isFile(file) {
@@ -216,7 +217,7 @@ function projectDefinesHooks(cwd, codexHome) {
  * admitted native Codex version; `managed` holds the managed policy documents
  * (inspectCodexManagedPolicy), including the macOS managed preferences. */
 export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHome = settingsHome, cwd, version, systemDir = "/etc/codex",
-  managed = [], sessionStartCommand }) {
+  managed = [], sessionStartCommands = [] }) {
   if (typeof command !== "string" || !command.trim() || command.length > 8192 || /[\u0000-\u001f\u007f]/.test(command)) {
     throw new Error(`${CODEX_PROMPT_HOOK_ENV} must be one printable command line.`);
   }
@@ -239,14 +240,14 @@ export function codexPromptHookArgs(command, launchArgs, { settingsHome, codexHo
     if (!CODEX_PROMPT_HOOK_VERSIONS.has(version)) throw new Skip(`Codex ${version} is not a version this hook was verified on`);
     const policy = managed.find(document => document.value && ["hooks", "plugins"].some(key => Object.hasOwn(document.value, key)));
     if (policy) throw new Skip(`${policy.source} configures hooks or plugins`);
-    return hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir, skills, sessionStartCommand });
+    return hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir, skills, sessionStartCommands });
   } catch (error) {
     if (error instanceof Skip) return { args: launchArgs, skipped: error.message };
     throw error;
   }
 }
 
-function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir, skills, sessionStartCommand }) {
+function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir, skills, sessionStartCommands }) {
   // Machine-wide and managed hooks need no trust, so --enable hooks would run them.
   if (isFile(path.join(systemDir, "hooks.json")) || ["config.toml", "managed_config.toml", "requirements.toml"]
     .some(name => { const value = settingsValue(path.join(systemDir, name)); return Object.hasOwn(value, "hooks") || Object.hasOwn(value, "plugins"); })) {
@@ -263,10 +264,10 @@ function hookArgs(command, rest, remaining, { settingsHome, codexHome, systemDir
   if (project) throw new Skip(`${project} defines project hooks or plugins`);
   const keys = new Set(settings.flatMap(hooks => hooks.state && typeof hooks.state === "object" ? Object.keys(hooks.state) : []));
   keys.delete(CODEX_PROMPT_HOOK_KEY);
-  const start = sessionStartCommand ? sessionStartHook(sessionStartCommand) : null;
-  if (start) keys.delete(CODEX_SESSION_HOOK_KEY);
+  const start = sessionStartCommands.length ? sessionStartHooks(sessionStartCommands) : null;
+  sessionStartCommands.forEach((_, index) => keys.delete(codexSessionHookKey(index)));
   const state = [`${JSON.stringify(CODEX_PROMPT_HOOK_KEY)}={trusted_hash=${JSON.stringify(codexPromptHookHash(command))},enabled=true}`,
-    ...(start ? [start.state] : []),
+    ...(start?.state ?? []),
     ...[...keys].sort().map(key => `${JSON.stringify(key)}={enabled=false}`)];
   // Last setting wins: the user's config.toml, its profile file, then the launch's own -c.
   const enabled = new Map();

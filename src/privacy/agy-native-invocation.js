@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { readAgyPlanScreen } from "./agy-plan-screen.js";
 import { runAgyAcp } from "./agy-acp.js";
 import { captureHelperLaunch, discoverAgyProcessSessions, resolveSessionOwner, writeSessionOwner } from "../session-owner.js";
-import { registerAgyLearningNames } from "../learning-names.js";
+import { registerAgySessionStart } from "../learning-names.js";
 import { captureLaunch, createLaunchObserver, PROBE_ATTEMPT_ID, REMOTE_LAUNCH_CONTEXT } from "../launch-evidence.js";
 import { admitAgyArtifact } from "./agy-artifacts.js";
 import { agyMacosLaunch } from "./agy-macos-sandbox.js";
@@ -272,7 +272,7 @@ export async function runAgyNative({ operation, label, accountHome, cwd, homeDir
   const roots = (privateWorkspace || modelOnly) ? [] : [...new Set(resolveWorkingDirectories({ homeDir, env, platform, accountRoot: home, config,
     configKey: "agyWorkingDirectories" }).map(canonicalWorkingPath))];
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "aim-agy-"));
-  if (["run", "resume", "import"].includes(operation) && !modelOnly) registerAgyLearningNames(home);
+  if (["run", "resume", "import"].includes(operation) && !modelOnly) registerAgySessionStart(home);
   if (modelOnly) {
     const agentsDir = path.join(scratch, ".agents");
     fs.mkdirSync(agentsDir, { mode: 0o700 });

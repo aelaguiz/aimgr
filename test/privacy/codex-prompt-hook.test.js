@@ -54,6 +54,20 @@ test("swaps --disable hooks for only the named hook and switches off every hook 
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+test("a seat's session-start hooks are each trusted by their own key and hash", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-session-hooks-"));
+  try {
+    const key = index => `/<session-flags>/config.toml:session_start:0:${index}`;
+    fs.writeFileSync(path.join(home, "config.toml"), `[hooks.state.${JSON.stringify(key(1))}]\nenabled = false\n`);
+    const args = installed("/bin/true", ["--disable", "hooks"], { settingsHome: home, cwd: home, sessionStartCommands: ["/bin/a", "/bin/b"] });
+    const hook = command => `{type="command",command="${command}",timeout=10,additionalContextLimit=0}`;
+    assert.ok(args.includes(`hooks.SessionStart=[{hooks=[${hook("/bin/a")},${hook("/bin/b")}]}]`));
+    const trust = (name, command, ...rest) => `${JSON.stringify(name)}={trusted_hash=${JSON.stringify(codexPromptHookHash(command, ...rest))},enabled=true}`;
+    assert.equal(args.at(-1), `hooks.state={${[trust(CODEX_PROMPT_HOOK_KEY, "/bin/true"),
+      trust(key(0), "/bin/a", "session_start", 10), trust(key(1), "/bin/b", "session_start", 10)].join(",")}}`);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test("refuses a launcher mistake: no --disable hooks, other hook trust settings, or a bad command", () => {
   const options = { settingsHome: "/nonexistent", cwd: "/" };
   for (const args of [[], ["--", "--disable", "hooks"], ["--disable", "memories"]]) {
