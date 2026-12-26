@@ -19,7 +19,7 @@ import { agyGrantOwner, watchAgyTerminalOwner } from "../credentials/agy-local.j
 const valueFlags = new Set([
   "--print", "--model", "--effort", "--mode", "--output-format", "--print-timeout",
 ]);
-const interactiveFlags = new Set(["--model", "--effort", "--mode"]);
+const interactiveFlags = new Set(["--model", "--effort", "--mode", "--agent"]);
 const resumeFlags = new Set(["--print", "--model", "--effort", "--mode"]);
 const terminalVariables = ["TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR"];
 const emailAddress = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
