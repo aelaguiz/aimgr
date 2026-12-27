@@ -134,6 +134,7 @@ export function printHelp({ stdout = process.stdout } = {}) {
     "  --stdio                        Serve MCP over stdin/stdout instead of HTTP.",
     "  --confirm                      Required for Redis label repair commands.",
     "  --auth-file <abs-path>            Required for `aim auth write hermes`; must point at Hermes auth.json.",
+    "  --no-mcp                          For `aim codex run`, start no tool servers. The shell, web search, skills and instruction files stay. Each server is a program that waits for the whole run.",
     "  --model-only                      For `aim claude|codex|agy run`, launch only the model: no MCP servers, plugins, skills, hooks, or instruction files. The session is still saved, so its tokens are counted.",
     "  --subscription-only               For Antigravity status, run or resume, use the exact named Google sign-in on this machine.",
     "  -- <claude args...>               For `aim claude run`, arguments after -- pass unchanged to Claude.",

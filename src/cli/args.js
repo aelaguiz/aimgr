@@ -374,8 +374,8 @@ export function parseArgs(argv) {
       continue;
     }
     if (arg === "--no-mcp") {
-      if (argv[0] !== "claude" || argv[1] !== "run") {
-        throw new Error("Unknown option: --no-mcp is only valid for `aim claude run`.");
+      if (!["claude", "codex"].includes(argv[0]) || argv[1] !== "run") {
+        throw new Error("Unknown option: --no-mcp is only valid for `aim claude run` or `aim codex run`.");
       }
       opts.noMcp = true;
       continue;

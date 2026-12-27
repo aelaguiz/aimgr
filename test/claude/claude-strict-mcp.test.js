@@ -57,5 +57,6 @@ test("parseArgs supports --no-mcp on aim claude run (auto preset, explicit label
   assert.equal(b.opts.noMcp, true);
   assert.deepEqual(b.positional, ["claude", "run", "pro1"]);
 
-  assert.throws(() => parseArgs(["codex", "run", "--no-mcp", "--", "hi"]), /--no-mcp is only valid for `aim claude run`/);
+  assert.equal(parseArgs(["codex", "run", "--no-mcp", "--", "hi"]).opts.noMcp, true);
+  assert.throws(() => parseArgs(["agy", "run", "--no-mcp", "--", "hi"]), /--no-mcp is only valid for `aim claude run` or `aim codex run`/);
 });
