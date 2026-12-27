@@ -25,6 +25,7 @@ import { createManualCallbackStdioProtocol, readNonEmptyLineFromStdin, parseManu
 import { OPENAI_API_PROVIDER, OPENAI_CODEX_PROVIDER } from "../../core/constants.js";
 import { readCodexEnvironment } from "../../privacy/codex-environment.js";
 import { codexArguments } from "../../privacy/codex-arguments.js";
+import { parseCodexSettings } from "../../io/codex-settings-toml.js";
 import { resolveCodexModelArgs } from "../../core/codex-models.js";
 import { CODEX_BUDGET_THREAD_BOUNDARY, codexBudgetAccountPaths, codexBudgetHomeLabel, codexBudgetHomesDir,
   codexSharedHome, prepareCodexAccountState } from "../../privacy/codex-account-state.js";
@@ -132,7 +133,16 @@ function podSessionArgs(args, homeDir, { modelOnly = false } = {}) {
   return [...fresh, ...kept];
 }
 
-function codexRunArgs({ positional, afterDoubleDash, homeDir, budget = false, modelOnly = false }) {
+// Codex merges an empty mcp_servers with its config file, so each server there is switched off by name.
+function noMcpArgs(homeDir) {
+  let text;
+  try { text = fs.readFileSync(path.join(homeDir, ".codex", "config.toml"), "utf8"); }
+  catch (error) { if (error.code === "ENOENT") return []; throw error; }
+  return Object.keys(parseCodexSettings(text).value.mcp_servers ?? {})
+    .flatMap(name => ["-c", `mcp_servers.${/^[\w-]+$/.test(name) ? name : JSON.stringify(name)}.enabled=false`]);
+}
+
+function codexRunArgs({ positional, afterDoubleDash, homeDir, budget = false, modelOnly = false, noMcp = false }) {
   const passthrough = resolveCodexModelArgs(Array.isArray(afterDoubleDash) ? afterDoubleDash : [], { homeDir });
   const subcmd = String(positional[1] ?? "").trim().toLowerCase();
   const requestedResume = subcmd === "resume" || String(positional[2] ?? "").trim().toLowerCase() === "resume";
@@ -140,11 +150,12 @@ function codexRunArgs({ positional, afterDoubleDash, homeDir, budget = false, mo
     throw new Error("`aim codex run` accepts one account label or `resume <id>`. Pass Codex arguments after `--`.");
   }
   const defaults = budget ? ["--yolo"] : ["-p", "yolo"];
+  const off = noMcp && !modelOnly ? noMcpArgs(homeDir) : [];
   if (requestedResume) {
     const sessionId = subcmd === "resume" ? positional[2] : positional[3];
-    return withCodexServiceTier(podSessionArgs([...defaults, "resume", ...(sessionId ? [String(sessionId)] : []), ...passthrough], homeDir));
+    return [...off, ...withCodexServiceTier(podSessionArgs([...defaults, "resume", ...(sessionId ? [String(sessionId)] : []), ...passthrough], homeDir))];
   }
-  return withCodexServiceTier(podSessionArgs(passthrough.length > 0 ? passthrough : defaults, homeDir, { modelOnly }));
+  return [...off, ...withCodexServiceTier(podSessionArgs(passthrough.length > 0 ? passthrough : defaults, homeDir, { modelOnly }))];
 }
 
 // Keep the selected account's prepared home through launch and handoff.
@@ -195,7 +206,7 @@ async function prepareBudgetCodexLaunch(context, { label, continuing, selector, 
     for (const name of ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_THREAD_ID", "OPENAI_BASE_URL"]) delete launchEnv[name];
     return { prepared, env: launchEnv,
       args: codexRunArgs({ positional: context.positional, afterDoubleDash: opts.afterDoubleDash, homeDir,
-        budget: true, modelOnly: opts.modelOnly }) };
+        budget: true, modelOnly: opts.modelOnly, noMcp: opts.noMcp }) };
   } finally {
     await closeRedisStore(store);
   }
@@ -208,6 +219,7 @@ async function handleRedisCodexRun(context) {
     afterDoubleDash: opts.afterDoubleDash,
     homeDir,
     modelOnly: opts.modelOnly,
+    noMcp: opts.noMcp,
   });
   const parsed = codexArguments(args);
   const threadAction = parsed.execSubcommand ?? parsed.command;

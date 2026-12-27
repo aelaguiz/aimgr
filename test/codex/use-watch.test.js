@@ -141,6 +141,27 @@ test("codex run rotates before launching the default yolo command", async () => 
   assert.equal(JSON.parse(fs.readFileSync(activeCodexAuthFile(home), "utf8")).tokens.account_id, "acct_2");
 });
 
+test("codex run --no-mcp switches off every tool server in the settings by name", async () => {
+  const { home, connectRedisStoreImpl } = await setup();
+  fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".codex", "config.toml"),
+    '[mcp_servers.db]\nurl = "https://tools.invalid/db"\n[mcp_servers."two words"]\ncommand = "tool"\n');
+  let launch;
+  await runCli(["codex", "run", "--no-mcp", "--home", home, "--", "exec", "hi"], {
+    connectRedisStoreImpl,
+    probeUsageSnapshotsByProviderImpl: async () => ({
+      "openai-codex": { boss: usage("boss", 20), writer: usage("writer", 10) },
+      anthropic: {},
+    }),
+    runCodexInteractiveImpl: async (request) => {
+      launch = request;
+      return { code: 0, signal: null };
+    },
+  });
+  assert.deepEqual(launch.args, ["-c", "mcp_servers.db.enabled=false", "-c", 'mcp_servers."two words".enabled=false',
+    "-c", 'service_tier="default"', "exec", "hi"]);
+});
+
 test("codex run leaves the desktop app's ~/.codex login alone and launches from AIM's linked home", async () => {
   const { home, connectRedisStoreImpl } = await setup();
   const nativeHome = path.join(home, ".codex");
