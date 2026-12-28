@@ -10,7 +10,7 @@ import { normalizeApiKey } from "../providers/api-budget.js";
 import { codexArguments } from "./codex-arguments.js";
 import { retiredSkillArgs } from "./codex-retired-skills.js";
 import { CODEX_PROMPT_HOOK_ENV, CODEX_PROMPT_HOOK_MARKER, codexPromptHookArgs, codexSessionStartArgs } from "./codex-prompt-hook.js";
-import { learningNamesCommand, rolePageCommand } from "../learning-names.js";
+import { startHooks } from "../learning-names.js";
 import { codexSettingsView, superviseCodexSettings } from "../io/codex-settings.js";
 import { codexCanonicalPath, resolveCodexLaunchInputs, codexPrivacyEnvironment } from "./codex-launch-inputs.js";
 import { codexManagedAllowsApprovalPolicy, inspectCodexManagedPolicy } from "./codex-managed-policy.js";
@@ -184,7 +184,7 @@ export async function prepareCodexNativeInvocation({ prepared, command, homeDir,
     delete effectiveEnv.POD_RETIRED_SKILLS;
     delete effectiveEnv[CODEX_PROMPT_HOOK_ENV];
     delete effectiveEnv[CODEX_PROMPT_HOOK_MARKER];
-    const sessionStartCommands = inspectionOnly || modelOnly ? [] : [learningNamesCommand("codex"), rolePageCommand("codex")];
+    const sessionStartCommands = inspectionOnly || modelOnly ? [] : startHooks("codex").map((hook) => hook.command);
     // A Pod Base seat's prompt hook brings them along; see below.
     if (sessionStartCommands.length && promptHook === undefined) {
       defaultConfigArgs = [...defaultConfigArgs,

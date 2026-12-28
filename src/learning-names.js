@@ -4,18 +4,32 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // The SessionStart hooks that put what `pd` prints in front of a new, resumed, cleared or compacted
-// session: the names of what our leaders taught, and the page of whoever runs a part of the business.
-// `pd` finds the company from the folder or the seat. They are two hooks because Claude Code cuts one
-// hook's text at 10,000 characters. No session may fail for this: when `pd` is too slow the session is told
+// session: the names of what our leaders taught, the page of whoever runs a part of the business, the
+// agent's own working memory, and what the processes it runs have learned. `pd` finds the company from
+// the folder or the seat. Each is its own hook because Claude Code cuts one hook's text at 10,000
+// characters, and the last two have three each, one for each block `pd` prints them in. A block with
+// nothing in it adds nothing. No session may fail for this: when `pd` is too slow the session is told
 // what to run itself, and on any other failure it starts without the text.
 const THIS_FILE = fileURLToPath(import.meta.url);
 
-export function learningNamesCommand(runtime) {
-  return `${JSON.stringify(process.execPath)} ${JSON.stringify(THIS_FILE)} ${runtime}`;
-}
+// What each hook runs `pd` with, under the name Antigravity's hooks.json keeps it by.
+const PD_ARGS = {
+  "learning-names": "",
+  "role-page": "role page",
+  "working-memory": "memory",
+  "working-memory-2": "memory --block 2",
+  "working-memory-3": "memory --block 3",
+  "process-learnings": "learning mine",
+  "process-learnings-2": "learning mine 2",
+  "process-learnings-3": "learning mine 3",
+};
 
-export function rolePageCommand(runtime) {
-  return `${learningNamesCommand(runtime)} role page`;
+// Each start hook of this runtime: its name, what follows the script in its command, and the command.
+export function startHooks(runtime) {
+  return Object.entries(PD_ARGS).map(([name, pd]) => {
+    const args = pd ? `${runtime} ${pd}` : runtime;
+    return { name, args, command: `${JSON.stringify(process.execPath)} ${JSON.stringify(THIS_FILE)} ${args}` };
+  });
 }
 
 // Antigravity reads its account-wide hooks from the account's own home, which AI Manager keeps.
@@ -25,8 +39,9 @@ export function registerAgySessionStart(accountHome) {
     let hooks = {};
     try { hooks = JSON.parse(fs.readFileSync(file, "utf8")); }
     catch (error) { if (error.code !== "ENOENT") return; }
-    hooks["learning-names"] = { SessionStart: [{ type: "command", command: learningNamesCommand("agy"), timeout: 10 }] };
-    hooks["role-page"] = { SessionStart: [{ type: "command", command: rolePageCommand("agy"), timeout: 10 }] };
+    for (const { name, command } of startHooks("agy")) {
+      hooks[name] = { SessionStart: [{ type: "command", command, timeout: 10 }] };
+    }
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, `${JSON.stringify(hooks, null, 2)}\n`, { mode: 0o600 });
   } catch {
