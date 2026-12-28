@@ -51,6 +51,12 @@ function directory(dir, { create = false, privateMode = false } = {}) {
   return true;
 }
 
+function makePrivate(dir) {
+  const stat = lstat(dir);
+  if (!stat?.isDirectory() || stat.uid !== process.getuid()) return;
+  if ((stat.mode & 0o7777) !== 0o700) fs.chmodSync(dir, 0o700);
+}
+
 function rootDirectory(homeDir, create = false) {
   if (!path.isAbsolute(homeDir)) throw stateError();
   if (!directory(homeDir)) return null;
@@ -254,8 +260,11 @@ export function prepareAgyKeyHome(homeDir, label, { profileRef } = {}) {
   if (existing.status !== "not-enrolled" && existing.kind !== "api-key") throw stateError();
   if (existing.kind === "api-key") assertAgyRouteMatches(label, profileRef, existing.profileRef);
   const accountHome = path.join(connection, "home");
-  directory(connection, { create: true, privateMode: true });
-  directory(accountHome, { create: true, privateMode: true });
+  for (const dir of [connection, accountHome]) {
+    // A caller that wrote settings first may have used its own umask.
+    if (existing.status === "not-enrolled") makePrivate(dir);
+    directory(dir, { create: true, privateMode: true });
+  }
   if (nativeGrantExists(accountHome)) throw stateError();
   const gemini = path.join(accountHome, ".gemini");
   const cli = path.join(gemini, "antigravity-cli");

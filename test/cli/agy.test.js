@@ -755,10 +755,13 @@ test("shared Gemini keys join Antigravity status and rotation, with lazy homes a
   const settings = { model: "Gemini test", trustedWorkspaces: ["/test/workspace"] };
   fs.mkdirSync(path.dirname(settingsPath), { recursive: true, mode: 0o700 });
   fs.writeFileSync(settingsPath, JSON.stringify(settings));
+  // The caller's umask can leave a prepared home readable by others until its first launch.
+  for (const dir of [path.join(deps.root, label), accountHome]) fs.chmodSync(dir, 0o755);
   const launches = [];
   const runAgyNativeImpl = async request => {
     launches.push(request.operation);
     assert.equal(request.geminiApiKey, apiKey);
+    for (const dir of [path.join(deps.root, label), accountHome]) assert.equal(fs.statSync(dir).mode & 0o7777, 0o700);
     assert.equal(request.accountHome, accountHome);
     // A key stays ready while a session runs on it, like a sign-in.
     assert.equal((await status()).availability, "ready");
