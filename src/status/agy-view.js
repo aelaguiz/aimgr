@@ -1,4 +1,5 @@
 import { projectGeminiReading } from "../pool/console-balance.js";
+import { projectGeminiCredit } from "../pool/gemini-credit.js";
 import { GEMINI_API_PROVIDER } from "../core/constants.js";
 import { agyKeyAccountHome, isAgyLabel, listAgyConnections, readAgyConnection, validateAgyLabel } from "../credentials/agy-local.js";
 import { checkAgyNativeRouteConfiguration } from "../network/agy-native-route.js";
@@ -81,8 +82,8 @@ export function includeAgyRoster(status, roster) {
   return { ...status, connections: [...connections.values()].sort((a, b) => a.label.localeCompare(b.label)) };
 }
 
-export function geminiKeyAvailability(reading) {
-  return reading && reading.monthSpent >= reading.tierCap ? "limited" : "ready";
+export function geminiKeyAvailability(reading, credit) {
+  return (credit && credit.state !== "ok") || (reading && reading.monthSpent >= reading.tierCap) ? "limited" : "ready";
 }
 
 export function geminiKeyRoom(reading) {
@@ -95,13 +96,14 @@ export function includeAgyKeys(status, records, homeDir, label) {
     if (record.provider !== GEMINI_API_PROVIDER || (label !== undefined && record.label !== label)) continue;
     const accountHome = agyKeyAccountHome(homeDir, record.label);
     const reading = projectGeminiReading(record.reading);
+    const credit = projectGeminiCredit(record.credit);
     // A key launches through the same local runtime as a sign-in.
     const machine = status.runtime === "unsupported" ? "unsupported"
       : status.runtimeInstalled === false ? "runtime-missing" : null;
     connections.set(record.label, {
       label: record.label, kind: "api-key", provider: GEMINI_API_PROVIDER, status: "ready",
-      availability: machine ?? geminiKeyAvailability(reading),
-      room: geminiKeyRoom(reading), accountHome, reading,
+      availability: machine ?? geminiKeyAvailability(reading, credit),
+      room: geminiKeyRoom(reading), accountHome, reading, ...(credit ? { credit } : {}),
     });
   }
   return { ...status, connections: [...connections.values()].sort((a, b) => a.label.localeCompare(b.label)) };
@@ -121,9 +123,10 @@ export function parseAgyStatusReport(report) {
       if (!isAgyLabel(label) || labels.has(label) || connection.provider !== GEMINI_API_PROVIDER
         || status !== "ready" || !["ready", "limited", "runtime-missing", "unsupported"].includes(availability)) return null;
       const reading = projectGeminiReading(connection.reading);
+      const credit = projectGeminiCredit(connection.credit);
       labels.add(label);
       connections.push({ label, kind: "api-key", provider: GEMINI_API_PROVIDER, status, availability,
-        room: geminiKeyRoom(reading), reading });
+        room: geminiKeyRoom(reading), reading, ...(credit ? { credit } : {}) });
       continue;
     }
     if (!isAgyLabel(label) || labels.has(label) || typeof status !== "string" || !Object.hasOwn(AGY_GRANT_STATE_TEXT, status)

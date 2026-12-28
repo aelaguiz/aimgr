@@ -2,6 +2,7 @@ import { normalizeBrowserBindingMode, normalizeInteractiveOAuthMode } from "../b
 import { ANTHROPIC_API_PROVIDER, GEMINI_API_PROVIDER, BROWSER_MODE_AGENT_BROWSER, BROWSER_MODE_AIM_PROFILE, BROWSER_MODE_CHROME_PROFILE, OPENAI_CODEX_PROVIDER, REAUTH_MODE_BROWSER_MANAGED, REAUTH_MODE_MANUAL_CALLBACK, REAUTH_MODE_NATIVE_CLAUDE } from "../core/constants.js";
 import { normalizeLabel } from "../core/normalize.js";
 import { formatDurationRough, parseExpiresAtToMs } from "../core/time.js";
+import { GEMINI_CREDIT_TEXT } from "../pool/gemini-credit.js";
 import { findCodexSessionWindow, findCodexWeekWindow, isCodexPlanLimitReached } from "../pool/money.js";
 import { formatAccountNote } from "./account-notes.js";
 import { AGY_GRANT_STATE_TEXT, AGY_STATUS_STALE_MS } from "./agy-view.js";
@@ -495,7 +496,7 @@ export function buildApiBudgetPool(accounts, readings, consoleBalance, geminiBal
       budget,
       ...spend,
       ...(provider === GEMINI_API_PROVIDER ? { rotation: true, ...account.reading, provider,
-        billingAccount: account.billingAccount, reading: structuredClone(account.reading) } : {}),
+        billingAccount: account.billingAccount, reading: structuredClone(account.reading), ...(account.credit ? { credit: account.credit } : {}) } : {}),
       scopeType,
       scopeId,
       keyHint,
@@ -580,7 +581,7 @@ function renderApiProviderLines(pool, provider, label, consoleBalance, now) {
           usd(row.spentLast24h),
           ...(showProviderLimit ? [usd(row.providerLimit) + (row.providerLimitWarning ? " (above remaining budget)" : "")] : []),
           ...(showMayGoPast ? [row.mayGoPast ? "yes" : "no"] : []),
-          row.operatorStatus,
+          [row.operatorStatus, GEMINI_CREDIT_TEXT[row.credit?.state]].filter(Boolean).join(" · "),
           readAt === null ? "--" : `${formatDurationRough(Math.max(0, now - readAt))} ago`,
         ];
       }),
@@ -603,6 +604,7 @@ export function formatAgyAvailability(connection, { actions = false } = {}) {
     return connection.status === "ready" ? "local grant only" : AGY_GRANT_STATE_TEXT[connection.status];
   }
   const text = [AGY_AVAILABILITY_TEXT[connection.availability]];
+  if (GEMINI_CREDIT_TEXT[connection.credit?.state]) text.push(GEMINI_CREDIT_TEXT[connection.credit.state]);
   if (connection.route === "unverified") text.push("route unverified");
   if (actions) {
     if (connection.availability === "needs-sign-in" && connection.status === "needs-sign-in") text.push("managed renewal unavailable");

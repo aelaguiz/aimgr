@@ -19,6 +19,7 @@ import { GEMINI_API_PROVIDER } from "../../core/constants.js";
 import { closeRedisStore, connectRedisStore, readApiBudgetMetadata, readApiCredentialRecord } from "../../coordination/redis-store.js";
 import { agyProfileRef } from "../../network/agy-native-route.js";
 import { readGeminiConsoleBalances } from "../../pool/console-balance.js";
+import { checkGeminiCredits } from "../../pool/gemini-credit.js";
 import { includeAgyKeys, readLocalAgyStatus } from "../../status/agy-view.js";
 import { clearAgyObservation, writeAgyUsageCache } from "../../status/agy-observation.js";
 import { collectAgyUsageStatus, refreshAgyUsage } from "../../status/agy-usage.js";
@@ -92,13 +93,18 @@ export async function handleAgy(context) {
     try { return await use(store); }
     finally { await closeRedisStore(store); }
   }
+  const checkCredits = (store, keys, okMs, askedMs = nowMs) =>
+    checkGeminiCredits(store, keys, { config, okMs, nowMs: askedMs, fetchImpl: context.fetchImpl });
   let roster = [];
   const geminiKeys = !subscriptionOnly && config.redis.url
     ? await withStore(async store => {
       if (operation === "status") roster = await readAgyAccountMetadata(store).catch(() => []);
       const keys = (await readApiBudgetMetadata(store)).filter(record => record.provider === GEMINI_API_PROVIDER);
       const balances = await readGeminiConsoleBalances(store, keys);
-      return keys.map(key => ({ ...key, reading: balances[key.gemini.billingAccount] }));
+      // Starting work on an account aim chose needs a fresher answer than showing status. A named account needs none.
+      const credits = operation === "status" ? await checkCredits(store, keys.filter(key => label === undefined || key.label === label))
+        : autoSelect || (fresh && !opts.agyDestination) ? await checkCredits(store, keys, 60_000) : {};
+      return keys.map(key => ({ ...key, reading: balances[key.gemini.billingAccount], credit: credits[key.label] }));
     }).catch(() => [])
     : [];
   const keyFor = label => geminiKeys.find(record => record.label === label);
@@ -132,6 +138,13 @@ export async function handleAgy(context) {
 
   const launch = context.runAgyNativeImpl ?? runAgyNative;
   const runNative = async (request) => {
+    const result = await launchNative(request);
+    // Google may have refused the key. Ask, so every machine skips it from now on.
+    const key = result?.exitCode !== 0 && keyFor(request.label);
+    if (key) await withStore(store => checkCredits(store, [key], 0, Date.now())).catch(() => {});
+    return result;
+  };
+  const launchNative = async (request) => {
     if (keyFor(request.label)) {
       const record = await withStore(store => readApiCredentialRecord(store, { provider: GEMINI_API_PROVIDER, label: request.label }));
       if (!record?.credential?.apiKey) throw new Error("Gemini API key is no longer enrolled.");

@@ -71,8 +71,15 @@ and MCP servers.
 
 `aim agy status --json` includes a key's availability, remaining share of the
 billing tier cap, and the time and machine of the AI Studio reading. No
-`/usage` quota or plan query is needed. An active local session marks a key
-in use for auto-selection; the billing tier cap marks it limited. Nothing
+`/usage` quota or plan query is needed. The billing tier cap marks a key
+limited, and so does Google refusing it for money: no prepaid credit left, or a
+billing problem. Google has no API for the prepaid balance, and AI Studio can
+show eligible credits on a key it refuses, so AIM asks the key for one token
+and shares the answer through Redis. `aim agy status` asks again after 30
+minutes. `aim agy run` with no label asks after one minute, and any run on a key
+that fails asks at once. A refused key is asked again after 30 minutes, so it
+returns by itself. A busy or network error changes nothing, and naming a key
+always starts it. Nothing
 refreshes Google's spend and eligible credits on a schedule. `aim keys balance
 gemini` reads them, but it opens BrowserOS windows on the M5, so run it only
 when Amir asks.

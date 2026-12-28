@@ -652,7 +652,9 @@ December 11, 2026 Amir stopped the scheduled reads because those windows kept
 appearing on his screen. Run it only when Amir asks. Status shows eligible
 credits, the billing tier cap, monthly project spend and reading age per
 billing account from the last reading.
-A reading at the billing tier cap marks the key limited; missing or old
+A reading at the billing tier cap marks the key limited, and so does Google
+refusing it for lack of prepaid credit or a billing problem. AIM checks that itself
+and every machine skips the key until Google takes it again. Missing or old
 readings alone do not prevent selection. `aim keys rotate`, `list` and
 `remove` also work for Gemini keys. Status separates Claude, Gemini and Codex
 API-key dollars; Antigravity quota totals count only signed-in accounts.
