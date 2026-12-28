@@ -42,6 +42,7 @@ export function buildRedisKeys(keyPrefix) {
     workLaunch: (digest) => `${prefix}workLaunch:${digest}`,
     apiConsoleBalance: (provider = "anthropic") => `${prefix}api-console-balance:${provider}`,
     geminiConsoleBalance: (billingAccount) => `${prefix}api-console-balance:gemini:${billingAccount}`,
+    geminiKeyCredit: () => `${prefix}gemini-key-credit`,
     apiSpendRead: ({ provider, label, window }) => `${prefix}api-spend-read:${provider}:${label}:${window}`,
     apiSpendHold: ({ provider, label }) => `${prefix}api-spend-hold:${provider}:${label}`,
     agyPlanTiers: () => `${prefix}agy:planTiers`,

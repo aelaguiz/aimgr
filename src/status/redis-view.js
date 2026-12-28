@@ -35,6 +35,7 @@ import { readClaudeCliTargetStatus } from "../targets/claude-status.js";
 import { readCodexCliTargetStatus } from "../targets/codex-cli.js";
 import { collectClaudeRedisAccountUsageStatus, formatClaudePlan, recentClaudeUsageMoney } from "./claude-redis-view.js";
 import { describeClaudeEgress, projectClaudeEgress, claudeProxyHealthProblem, hasNoLocalClaudeRoute } from "./claude-egress.js";
+import { projectGeminiCredit, readGeminiCredits } from "../pool/gemini-credit.js";
 import { includeAgyKeys, includeAgyRoster, geminiKeyAvailability, parseAgyStatusReport } from "./agy-view.js";
 import { collectAgyUsageStatus } from "./agy-usage.js";
 import { supportsAgyPlatform } from "../privacy/agy-artifacts.js";
@@ -131,9 +132,10 @@ export function projectApiBudgetAccount(value, { spendReading = value?.budget?.s
 
   if (provider === GEMINI_API_PROVIDER) {
     const reading = projectGeminiReading(value.reading);
+    const credit = projectGeminiCredit(value.credit);
     const project = value.projectSpend ?? value.money?.budget;
     const amount = value => Number.isFinite(value) && value >= 0 ? value : null;
-    const state = geminiKeyAvailability(reading);
+    const state = geminiKeyAvailability(reading, credit);
     // A rate counts only with the hours it was measured over.
     const spendObservedHours = amount(project?.spendObservedHours);
     const { money } = resolveBudgetMoney({ budget: { dollars: null } }, {
@@ -143,7 +145,7 @@ export function projectApiBudgetAccount(value, { spendReading = value?.budget?.s
     money.state = state;
     money.budget.spendObservedHours = reading ? spendObservedHours : null;
     return {
-      label, provider, rotation: true, target: "agy", reading,
+      label, provider, rotation: true, target: "agy", reading, ...(credit ? { credit } : {}),
       billingAccount: safeToken(value.gemini?.billingAccount ?? value.billingAccount),
       scopeType: "project", scopeId: safeToken(value.gemini?.project ?? value.scopeId),
       keyHint: typeof value.keyHint === "string" && /^\*{3}[a-zA-Z0-9_-]{4}$/.test(value.keyHint) ? value.keyHint : null,
@@ -675,8 +677,11 @@ export async function buildRedisStatusView({
       readConsoleBalance(store).catch(() => null),
     ]);
     const geminiBalances = await readGeminiConsoleBalances(store, apiBudgetMetadata ?? []);
+    const geminiCredits = await readGeminiCredits(store, (apiBudgetMetadata ?? []).filter(record => record.provider === GEMINI_API_PROVIDER));
     for (const record of apiBudgetMetadata ?? []) {
-      if (record.provider === GEMINI_API_PROVIDER) record.reading = geminiBalances[record.gemini.billingAccount];
+      if (record.provider !== GEMINI_API_PROVIDER) continue;
+      record.reading = geminiBalances[record.gemini.billingAccount];
+      record.credit = geminiCredits[record.label];
     }
     const apiBudgetAccounts = await Promise.all((apiBudgetMetadata ?? []).map(async (record) => {
       if (record.provider === GEMINI_API_PROVIDER) return projectApiBudgetAccount(record);

@@ -116,7 +116,7 @@ These hold on every invocation.
     watcher stops running seats on it) unless `may go past` is enabled.
     Set `--budget` only when Amir names a figure. `aim keys budget <label> none` clears it, and the key runs until provider credit runs out.
     `aim keys balance anthropic` reads Console credit through BrowserOS neo's Work profile on the M5, where a scheduled reader refreshes it every 15 minutes.
-  - Gemini API keys are different: `aim agy run` picks them automatically alongside signed-in Google accounts. They need no pod seat, member flag, budget or local sign-in; `aim agy status --json` reports their billing-tier room and availability. `aim keys balance gemini` reads AI Studio on the same schedule.
+  - Gemini API keys are different: `aim agy run` picks them automatically alongside signed-in Google accounts. They need no pod seat, member flag, budget or local sign-in; `aim agy status --json` reports their billing-tier room and availability. A key Google refuses for lack of credit shows as `limited` with the reason and is skipped until it has credit. `aim keys balance gemini` opens BrowserOS windows on the M5, so run it only when Amir asks.
 
 - **Never run credential, enrollment, or Redis-admin commands.** Not
   `aim login`, `aim claude capture-native`, `aim claude import-native`,

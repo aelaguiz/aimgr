@@ -787,6 +787,64 @@ test("shared Gemini keys join Antigravity status and rotation, with lazy homes a
   await assert.rejects(runCli(["agy", "run", "--", "--print=hello"], deps), /No Antigravity account is available/);
 });
 
+test("a key Google refuses for credit is skipped on every machine until Google takes it again", async t => {
+  const keyPrefix = "aimgr:test:gemini-credit";
+  const store = await connectRedisStore({ client: new FakeRedisClient(), keyPrefix });
+  const keys = { dry: "AIza-synthetic-dry-key-1234", live: "AIza-synthetic-live-key-1234" };
+  for (const [label, apiKey] of Object.entries(keys)) {
+    await createApiCredential(store, { provider: "gemini-api", label, apiKey,
+      gemini: { project: `${label}-project`, billingAccount: `${label}-billing`, googleAccount: "owner@example.test" } });
+  }
+  let now = Date.parse("2026-12-28T15:00:00Z");
+  const answers = { dry: 402, live: 200 };
+  const asked = [];
+  // Two machines share nothing but Redis.
+  const [first, second] = [0, 1].map(() => {
+    const deps = fixture(t);
+    writeAimgrConfig({ homeDir: deps.env.HOME, config: { redis: { url: "redis://fake.invalid:6379", keyPrefix } } });
+    const readStatus = deps.readLocalAgyStatusImpl;
+    return { ...deps, nowImpl: () => now, connectRedisStoreImpl: async () => store,
+      readLocalAgyStatusImpl: (...args) => ({ ...readStatus(...args), runtimeInstalled: true }),
+      fetchImpl: async (url, { headers }) => {
+        const label = Object.keys(keys).find(name => keys[name] === headers["x-goog-api-key"]);
+        asked.push(label);
+        if (answers[label] === "offline") throw new Error("offline");
+        return new Response("{}", { status: answers[label] });
+      } };
+  });
+  const availability = async deps => Object.fromEntries(JSON.parse(await runCli(["agy", "status", "--json"], deps))
+    .connections.map(row => [row.label, row.availability]));
+  const picks = async deps => {
+    const picked = new Set();
+    for (let i = 0; i < 12; i += 1) {
+      await runCli(["agy", "run", "--", "--print=hello"], { ...deps, runAgyNativeImpl: ({ label }) => { picked.add(label); return { exitCode: 0 }; } });
+    }
+    return [...picked].sort();
+  };
+  assert.deepEqual(await picks(first), ["live"]);
+  const before = asked.length;
+  assert.deepEqual(await availability(second), { dry: "limited", live: "ready" });
+  assert.equal(asked.length, before, "the second machine reads the first one's answer");
+  assert.match(await runCli(["agy", "status"], second), /dry.*limited · no prepaid credit left/);
+  // Someone who names the key still gets it.
+  let named;
+  await runCli(["agy", "run", "dry", "--", "--print=hello"], { ...second, runAgyNativeImpl: ({ label }) => { named = label; return { exitCode: 0 }; } });
+  assert.equal(named, "dry");
+  // A busy or unreachable Google says nothing about credit.
+  now += 31 * 60_000;
+  Object.assign(answers, { dry: 503, live: 429 });
+  assert.deepEqual(await availability(first), { dry: "limited", live: "ready" });
+  answers.live = "offline";
+  assert.deepEqual(await availability(first), { dry: "limited", live: "ready" });
+  // Credit returns, and the other key runs dry during a session.
+  Object.assign(answers, { dry: 200, live: 200 });
+  assert.deepEqual(await availability(second), { dry: "ready", live: "ready" });
+  answers.live = 402;
+  await runCliWithExitCode(["agy", "run", "live", "--", "--print=hello"], { ...first, runAgyNativeImpl: () => ({ exitCode: 1 }) });
+  now = Date.now();
+  assert.deepEqual(await availability(second), { dry: "ready", live: "limited" });
+});
+
 test("resume-fresh transfers a conversation between a Gemini key and a distinct signed-in account", async t => {
   const deps = fixture(t);
   const homeDir = deps.env.HOME;
