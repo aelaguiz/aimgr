@@ -103,6 +103,10 @@ why a launch was blocked.
 
 `--fresh` makes real provider requests. Default to the cached read; use
 `--fresh` only when the cache is stale enough to matter.
+Readings trail real use. A script that starts many helpers at once and polls
+`aim status` to stop at a share of an account can see it well short after the
+account is spent, and your own session stops too if it runs on that account.
+Counting the launches tells you sooner. One or two helpers don't meet this.
 
 ## Claude coverage without any provider calls
 
@@ -140,6 +144,9 @@ pro15    blocked  free  --     6d   0%       2.6d   0       openai-codex  cache 
 **How to choose:** prefer `ready` with low `wk_used` and no `week_full`. In the
 sample, `boss` is the pick; `coder` is ready but spent, and `pro12` / `pro15`
 are blocked regardless of usage.
+A Codex tab's footer isn't this table: its "% left" or "% context left" is
+how much of the conversation still fits, and it goes back up when the
+session compacts. Read the account's week from `wk_used`.
 
 Again, `aim codex run` with no label applies this ranking itself.
 
