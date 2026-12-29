@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,24 +60,45 @@ async function main(runtime, pdArgs) {
     const prefix = env.JETSKI_MCP_ENV_RESTORE_PREFIX;
     if (prefix && env[`${prefix}HOME`]) env.HOME = env[`${prefix}HOME`];
     const args = pdArgs.length ? pdArgs : ["learning", "names"];
-    let text;
-    try {
-      text = execFileSync("pd", args, {
-        cwd: payload.cwd || process.cwd(),
-        env,
-        encoding: "utf8",
-        timeout: 5000,
-        killSignal: "SIGKILL",
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-    } catch (error) {
-      if (error.code !== "ETIMEDOUT") throw error;
-      text = `Pod Base was slow to answer, so what "pd ${args.join(" ")}" prints is missing here. Run it yourself.`;
+    const call = randomUUID();
+    env.POD_SYSTEM_LOG_STARTUP_ID = call;
+    env.POD_SYSTEM_LOG_ORIGIN_FD = "3";
+    const start = performance.now();
+    const result = spawnSync("pd", args, {
+      cwd: payload.cwd || process.cwd(),
+      env,
+      encoding: "utf8",
+      timeout: 5000,
+      killSignal: "SIGKILL",
+      stdio: ["ignore", "pipe", "ignore", "pipe"],
+    });
+    const timedOut = result.error?.code === "ETIMEDOUT";
+    const text = timedOut
+      ? `Pod Base was slow to answer, so what "pd ${args.join(" ")}" prints is missing here. Run it yourself.`
+      : result.status === 0 && !result.error ? result.stdout.trim() : "";
+    if (text) {
+      process.stdout.write(`${JSON.stringify(runtime === "agy"
+        ? { injectSteps: [{ systemMessage: { systemMessage: text } }] }
+        : { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: text } })}\n`);
     }
-    if (!text) return;
-    process.stdout.write(`${JSON.stringify(runtime === "agy"
-      ? { injectSteps: [{ systemMessage: { systemMessage: text } }] }
-      : { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: text } })}\n`);
+    // pd already chose the site for this folder. Only the current host pass
+    // consumes these counts. No files to drain or network work on startup.
+    const site = result.output?.[3];
+    if (!site || !/^[a-f0-9]{20}$/.test(site)) return;
+    const [kind, what, number] = args;
+    const emitted = !!text && !timedOut;
+    const row = {
+      at: new Date().toISOString(), call, runtime, session: payload.session_id, agent: env.PD_OWNER_MEMBER,
+      component: kind === "memory" ? "memory" : kind === "role" ? "knowledge" : "learnings",
+      route: kind === "memory" ? kind : `${kind} ${what}`, block: Number(number || 1),
+      ms: Math.round(performance.now() - start), bytes: emitted ? Buffer.byteLength(text) : 0, emitted,
+      outcome: timedOut ? "timed_out" : result.error || result.status !== 0 ? "failed" : emitted ? "ok" : "empty",
+    };
+    const fifo = path.join(env.HOME, ".config", "pod-dashboard", "delivery-v2", site, "startup.fifo");
+    const fd = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+    try {
+      if (fs.fstatSync(fd).isFIFO()) fs.writeSync(fd, JSON.stringify(row) + "\n");
+    } finally { fs.closeSync(fd); }
   } catch {
     // The session starts without the text.
   }
