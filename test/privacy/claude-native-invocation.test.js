@@ -161,6 +161,31 @@ test("a native headless JSON invocation keeps the exact Codex parent in supervis
   }
 });
 
+test("every launch keeps chats as long as the user's own settings say", async t => {
+  const f = fixture(t);
+  f.options.preparedLaunch.userHomeDir = f.root;
+  fs.mkdirSync(path.join(f.root, ".claude"));
+  const own = '{"cleanupPeriodDays":5}';
+  for (const [user, options, expected] of [
+    ['{"cleanupPeriodDays":3650}', {}, 3650],
+    ['{"cleanupPeriodDays":3650}', { args: ["-p", "task"] }, 3650],
+    ['{"cleanupPeriodDays":3650}', { args: ["-p", "task"], modelOnly: true }, 3650],
+    ['{"cleanupPeriodDays":3650}', { args: ["--settings", own, "-p", "task"] }, 5],
+    // Claude would refuse the whole settings file over a value it doesn't accept.
+    ['{"cleanupPeriodDays":0}', {}, undefined],
+    ['{"cleanupPeriodDays":"90"}', {}, undefined],
+    ["{}", {}, undefined],
+    ["{broken", {}, undefined],
+    [null, {}, undefined],
+  ]) {
+    const file = path.join(f.root, ".claude", "settings.json");
+    if (user === null) fs.rmSync(file); else fs.writeFileSync(file, user);
+    const prepared = await prepareClaudeNativeInvocation({ ...f.options, ...options });
+    prepared.disposeBeforeStart();
+    assert.equal(f.composed().cleanupPeriodDays, expected, `${user} ${JSON.stringify(options)}`);
+  }
+});
+
 test("a model-only run is saved under its caller, unless the caller asked to keep nothing", async t => {
   const f = fixture(t);
   f.options.preparedLaunch.userHomeDir = f.root;

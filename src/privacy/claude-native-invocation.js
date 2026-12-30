@@ -188,8 +188,13 @@ export async function prepareClaudeNativeInvocation({
     fs.mkdirSync(emptyProfiles, { mode: 0o500 });
     const providerEnvironment = budgetAccount ? claudeBudgetProviderEnvironment({ emptyProfiles })
       : claudeStoredOAuthEnvironment({ emptyProfiles, subscriptionType: identity?.subscriptionType });
+    // Every session, a one-answer run too, deletes the chats in its account's folder that nobody used for this
+    // many days: 30, unless told. So the user's own choice in ~/.claude/settings.json goes with every launch.
+    const chatDays = preparedLaunch.userHomeDir
+      ? readClaudeNativeSettingsSource(path.join(preparedLaunch.userHomeDir, ".claude", "settings.json"))?.cleanupPeriodDays
+      : undefined;
     const composition = composeClaudePrivacySettings({
-      args: effectiveArgs, cwd: effectiveCwd, protectedAccount,
+      args: effectiveArgs, cwd: effectiveCwd, protectedAccount, chatDays,
       defaultFlagSettings, requiredHooks: effectiveRequiredHooks, nativeTempDirectory, providerEnvironment,
     });
     if (budgetAccount) {
