@@ -357,7 +357,7 @@ test("learning-names.js hands pd's text to the runtime and stays silent when pd 
   assert.deepEqual(startHooks("claude").map((hook) => {
     const args = hook.args.split(" ");
     return JSON.parse(run(...args).stdout).hookSpecificOutput.additionalContext;
-  }), ["learning names", "role page", "memory", "memory --block 2", "memory --block 3",
+  }), ["learning names", "learning names 2", "learning names 3", "role page", "memory", "memory --block 2", "memory --block 3",
     "learning mine", "learning mine 2", "learning mine 3"]);
   fs.writeFileSync(pd, "#!/bin/sh\n", { mode: 0o755 });
   assert.equal(run("claude", "memory").stdout, "");

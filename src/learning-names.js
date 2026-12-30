@@ -8,14 +8,16 @@ import { fileURLToPath } from "node:url";
 // session: the names of what our leaders taught, the page of whoever runs a part of the business, the
 // agent's own working memory, and what the processes it runs have learned. `pd` finds the company from
 // the folder or the seat. Each is its own hook because Claude Code cuts one hook's text at 10,000
-// characters, and the last two have three each, one for each block `pd` prints them in. A block with
-// nothing in it adds nothing. No session may fail for this: when `pd` is too slow the session is told
+// characters, and all but the role's page have three each, one for each block `pd` prints them in. A
+// block with nothing in it adds nothing. No session may fail for this: when `pd` is too slow the session is told
 // what to run itself, and on any other failure it starts without the text.
 const THIS_FILE = fileURLToPath(import.meta.url);
 
 // What each hook runs `pd` with, under the name Antigravity's hooks.json keeps it by.
 const PD_ARGS = {
   "learning-names": "",
+  "learning-names-2": "learning names 2",
+  "learning-names-3": "learning names 3",
   "role-page": "role page",
   "working-memory": "memory",
   "working-memory-2": "memory --block 2",
