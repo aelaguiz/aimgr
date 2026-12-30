@@ -364,6 +364,7 @@ export function composeClaudePrivacySettings({
   defaultFlagSettings = {},
   requiredHooks = {},
   providerEnvironment = {},
+  chatDays,
   protectedAccount,
   nativeTempDirectory = path.resolve(cwd ?? ".", process.env.CLAUDE_CODE_TMPDIR || os.tmpdir(), `claude-${process.getuid?.() ?? 0}`),
   fsImpl = fs,
@@ -423,6 +424,8 @@ export function composeClaudePrivacySettings({
     ...(hasRequiredHooks ? { disableAllHooks: false } : {}),
     disableRemoteControl: critical.disableRemoteControl,
     disableAgentView: critical.disableAgentView,
+    ...(settings.cleanupPeriodDays === undefined && Number.isInteger(chatDays) && chatDays > 0
+      ? { cleanupPeriodDays: chatDays } : {}),
     // An empty higher-priority string disables a lower live API key helper.
     // Merely deleting a flag field would expose the lower helper again.
     ...(Object.keys(providerEnvironment).length ? { apiKeyHelper: "" } : {}),
