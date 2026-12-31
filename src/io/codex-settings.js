@@ -363,9 +363,13 @@ export async function superviseCodexSettings(entries, options = {}) {
     if (closed || scheduled) return;
     scheduled = true;
     const timer = setTimeout(() => {
-      timers.delete(timer); scheduled = false;
-      if (signature() === observed) return;
-      reconcile().catch(error => options.onError?.(error));
+      timers.delete(timer);
+      if (signature() === observed) { scheduled = false; return; }
+      // Stay scheduled until this check ends. It can wait half a minute for the
+      // source lock, and the poll below would queue another every second, each
+      // starting Python. On the M3 Max, 33 sessions kept that going for half an
+      // hour (Dec 31, 2026). The poll sees anything that changes meanwhile.
+      reconcile().catch(error => options.onError?.(error)).finally(() => { scheduled = false; });
     }, 25);
     timers.add(timer);
   };
