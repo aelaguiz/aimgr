@@ -112,8 +112,7 @@ These hold on every invocation.
     launcher passes `--member <pod>/<member>` for a seat bound to that account
     in its roster). Do not pass a budget account label to `aim claude run` or
     `aim codex run` by hand — `aim` will refuse it. `budget spent` means the
-    account reached its dollar budget and will refuse new launches (and the pod
-    watcher stops running seats on it) unless `may go past` is enabled.
+    account reached its dollar budget and will refuse new launches unless `may go past` is enabled.
     Set `--budget` only when Amir names a figure. `aim keys budget <label> none` clears it, and the key runs until provider credit runs out.
     `aim keys balance anthropic` reads Console credit through BrowserOS neo's Work profile on the M5, where a scheduled reader refreshes it every 15 minutes.
   - Gemini API keys are different: `aim agy run` picks them automatically alongside signed-in Google accounts. They need no pod seat, member flag, budget or local sign-in; `aim agy status --json` reports their billing-tier room and availability. A key Google refuses for lack of credit shows as `limited` with the reason and is skipped until it has credit. `aim keys balance gemini` opens BrowserOS windows on the M5, so run it only when Amir asks.
@@ -129,7 +128,8 @@ These hold on every invocation.
   nothing to give you right now. Name the provider and the exact code and let
   the user decide. Do not launch repeatedly hoping to land somewhere.
 
-- **Do not resume a session you did not start** unless the user asked. When
+- **Do not resume a session you did not start** unless the user asked. An
+  agent Pod Base runs is started with `./pod start <address>`. When
   asked: one at a time, by exact id, in that pane's own working directory. In
   the pane the session ran in, `aim … resume` gives it back the Herdr name the
   pane last carried; you do not rename it.
