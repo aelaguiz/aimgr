@@ -52,6 +52,7 @@ export async function runCodexInteractive({
   stdout = process.stdout,
   resumeFreshThreadId = null,
   ownerFlushIntervalMs = 2000,
+  growthCheckIntervalMs = 30_000,
   discoverProcessSessions = discoverCodexProcessSessions,
   beforeNativeSpawn,
   nativeSpawnDeadlineMs,
@@ -106,17 +107,30 @@ export async function runCodexInteractive({
   let nativeSessionRecorded = false;
   const managedLaunchId = nativeSpawnDeadlineMs === undefined ? null : randomUUID();
   let accountRollout;
-  const flushOwnedCodexSessions = () => {
-    if (!Number.isInteger(child.pid) || child.pid <= 0 || child.exitCode != null || child.signalCode != null) return;
+  let lastFullCheckMs = 0;
+  const lastSeen = new Map();
+  // lsof can't read a process that has ended. Its last check reads the size of each file it was seen holding.
+  const lastSeenSessions = () => ({ pending: false, sessions: [...lastSeen.values()].map(session => {
+    const stat = session.nativeFile && fs.statSync(session.nativeFile.path, { throwIfNoEntry: false });
+    return stat && `${stat.dev}:${stat.ino}` === session.nativeFile.fileId
+      ? { ...session, nativeFile: { ...session.nativeFile, bytes: stat.size } } : session;
+  }) });
+  const flushOwnedCodexSessions = ({ ended = false } = {}) => {
+    if (ended ? !nativeSessionRecorded
+      : !Number.isInteger(child.pid) || child.pid <= 0 || child.exitCode != null || child.signalCode != null) return;
     try {
       const currentSig = codexSessionsDirSignature(codexHomeForOwner);
       const awaitingFreshCopy = resumeFreshThreadId && !seenCodexSessions.has(resumeFreshThreadId);
       const observedSize = accountRollout && fs.statSync(accountRollout.path, { throwIfNoEntry: false })?.size;
-      if (seenCodexSessions.size > 0 && !awaitingFreshCopy && (!onNativeSession || nativeSessionRecorded) &&
-          !(observedSize > accountRollout?.bytes) && currentSig === lastSessionsSig &&
-          ![...workThreads].some(([id, file]) => id !== workRoot?.sessionId &&
-            fs.statSync(file.path, { throwIfNoEntry: false })?.size > file.bytes)) return;
-      const { sessions, pending } = discoverProcessSessions(child.pid, codexHomeForOwner, { resuming });
+      const grown = observedSize > accountRollout?.bytes || [...workThreads].some(([id, file]) =>
+        id !== workRoot?.sessionId && fs.statSync(file.path, { throwIfNoEntry: false })?.size > file.bytes);
+      // Each full check runs lsof, so files that only grew wait for the next one due.
+      if (!ended && seenCodexSessions.size > 0 && !awaitingFreshCopy && (!onNativeSession || nativeSessionRecorded) &&
+          currentSig === lastSessionsSig && (!grown || Date.now() - lastFullCheckMs < growthCheckIntervalMs)) return;
+      const { sessions, pending } = ended ? lastSeenSessions()
+        : discoverProcessSessions(child.pid, codexHomeForOwner, { resuming });
+      lastFullCheckMs = Date.now();
+      for (const session of sessions) lastSeen.set(session.sessionId, session);
       for (const { sessionId, parentThreadId, createdAtMs, rolloutStem, cwd: nativeCwd, nativeFile } of sessions) {
         const requestedResume = sessionId === requestedResumeId;
         const mintedHere = requestedResume && sessionId === resumeFreshThreadId;
@@ -277,6 +291,7 @@ export async function runCodexInteractive({
     });
     child.once("close", (code, signal) => {
       if (ownerTimer) { clearTimeout(ownerTimer); ownerTimer = null; }
+      flushOwnedCodexSessions({ ended: true });
       invocation.childClosed?.();
       resolve({ code: Number.isInteger(code) ? code : 1, signal: signal ?? null });
     });
