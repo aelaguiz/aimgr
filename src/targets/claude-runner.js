@@ -4,11 +4,13 @@ import { CLAUDE_LAUNCH_EVIDENCE, createLaunchObserver } from "../launch-evidence
 import fs from "node:fs";
 import { ClaudeRouteError } from "../network/claude-egress-policy.js";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { admitClaudeArtifact } from "../privacy/claude-artifacts.js";
 import { prepareClaudeNativeInvocation } from "../privacy/claude-native-invocation.js";
 import { assertClaudeLocalInvocation, inspectClaudeArguments } from "../privacy/claude-settings.js";
+import { podSkillHome, sessionSkills, withSkillNames } from "../cli/commands/pod-skills.js";
 import { readClaudeLaunchState } from "../privacy/claude-launch-inputs.js";
 import { claudeNativeProjectRoot } from "../privacy/claude-session-headers.js";
 import { readClaudeActiveAppState } from "../privacy/claude-state-source.js";
@@ -28,6 +30,7 @@ import {
 const SUPERVISOR_PATH = fileURLToPath(new URL("./claude-supervisor.js", import.meta.url));
 const STATUSLINE_TAP_PATH = fileURLToPath(new URL("./claude-statusline-tap.sh", import.meta.url));
 const USER_HOOKS_OVERLAY_FILE = ".aimgr-user-hooks.json";
+const SKILL_SETTINGS_PREFIX = ".aimgr-user-hooks-skills-";
 const USER_MCP_OVERLAY_FILE = ".aimgr-user-mcp.json";
 const FIGMA_MCP_OVERLAY_FILE = ".aimgr-figma-mcp.json";
 const FIGMA_HEADERS_PATH = fileURLToPath(new URL("../../scripts/claude-figma-headers.mjs", import.meta.url));
@@ -283,6 +286,40 @@ export function syncManagedClaudeUserSettings({
     payload,
     { fsImpl, description: "managed Claude user-settings overlay" },
   );
+}
+
+// Claude honours only the last --settings, so a session's skill list goes in a copy of the one AIM passes. Sessions on an
+// account share its folder and can have different lists, so the list names the file. One no start has used for a month goes.
+function skillSettingsFile(preparedLaunch, settings) {
+  const base = preparedLaunch.userHooksPath ? JSON.parse(fs.readFileSync(preparedLaunch.userHooksPath, "utf8")) : {};
+  const id = createHash("sha1").update(JSON.stringify([preparedLaunch.userHooksPath, settings])).digest("hex").slice(0, 16);
+  const file = syncPrivateJsonOverlay(path.join(preparedLaunch.configDir, `${SKILL_SETTINGS_PREFIX}${id}.json`),
+    { ...base, ...settings }, { description: "managed Claude skill settings" });
+  fs.utimesSync(file, new Date(), new Date());
+  for (const name of fs.readdirSync(preparedLaunch.configDir)) {
+    const old = path.join(preparedLaunch.configDir, name);
+    if (name.startsWith(SKILL_SETTINGS_PREFIX) && Date.now() - (fs.statSync(old, { throwIfNoEntry: false })?.mtimeMs ?? Infinity) > 30 * 86_400_000) {
+      fs.rmSync(old, { force: true });
+    }
+  }
+  return file;
+}
+
+// An agent's own launch, and a command that opens no conversation, keep their settings as they are.
+function withSessionSkills(preparedLaunch, args, env, cwd) {
+  const { selectedCommand, options, optionValues } = inspectClaudeArguments(args);
+  if (selectedCommand || options.some(flag => ["--help", "-h", "--version", "-v", "--init-only", "--maintenance"].includes(flag))) {
+    return { preparedLaunch, env };
+  }
+  const own = optionValues["--project-config-root"] && !podSkillHome(cwd);
+  const skills = own ? null : sessionSkills({ runtime: "claude", homeDir: preparedLaunch.userHomeDir, cwd, env });
+  return {
+    env: withSkillNames(env, skills?.names),
+    preparedLaunch: skills?.settings
+      ? { ...preparedLaunch, userHooksPath: optionalCustomization("skill list",
+        () => skillSettingsFile(preparedLaunch, skills.settings), preparedLaunch.userHooksPath, console.warn) }
+      : preparedLaunch,
+  };
 }
 
 export function syncManagedClaudeUserMcp({
@@ -1038,13 +1075,15 @@ export async function runClaudeCli({
   // checking Node alone misses a native daemon that predates enrollment.
   // Preserve IPC/TTY descriptors: routing must not remove pause/resume or tools.
   // Regressions: claude-native-background.test.js and native-pty-fixture.js.
-  const containedEnv = buildContainedLaunchEnvironment({ preparedLaunch: prepared, env });
+  const listed = modelOnly || prepared.loginStaging ? { preparedLaunch: prepared, env }
+    : withSessionSkills(prepared, args, env, resolvedCwd);
+  const containedEnv = buildContainedLaunchEnvironment({ preparedLaunch: prepared, env: listed.env });
   const figmaMcpConfigPath = modelOnly || noMcp
     ? null
     : prepareManagedClaudeFigmaMcp({ preparedLaunch: prepared, args, cwd: resolvedCwd, egressProfile, noMcp });
   const launchArgs = modelOnly
     ? (Array.isArray(args) ? args : [])
-    : buildClaudeArgs(prepared, args, figmaMcpConfigPath, { noMcp });
+    : buildClaudeArgs(listed.preparedLaunch, args, figmaMcpConfigPath, { noMcp });
   const native = await prepareClaudeNativeInvocationImpl({ preparedLaunch: prepared, args: launchArgs,
     env: egressProfile ? nativeProxyEnvironment(containedEnv) : containedEnv, cwd: resolvedCwd,
     protectedAccount: true, expectedIdentity, requiredHooks: modelOnly ? {} : requiredHooks, modelOnly, launchKind, continuationOf,

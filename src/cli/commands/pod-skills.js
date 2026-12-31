@@ -38,6 +38,43 @@ export function runPodSkillsRenderer({ homeDir, cwd, runtime, seat = podSkillHom
   }
 }
 
+// The names a session was shown, for the helpers it starts. The value also holds the Herdr pane it was set in: a
+// Herdr server started from a session gives every later pane that session's environment, and those aren't its helpers.
+const NAMES_ENV = "AIM_SKILL_NAMES";
+const pane = env => `${env.HERDR_SOCKET_PATH ?? ""} ${env.HERDR_PANE_ID ?? ""}`;
+
+function namesFromParent(env) {
+  try {
+    const given = JSON.parse(env[NAMES_ENV]);
+    return given.pane === pane(env) ? given.names : null;
+  } catch { return null; }
+}
+
+export function withSkillNames(env, names) {
+  const next = { ...env };
+  delete next[NAMES_ENV];
+  if (names?.length) next[NAMES_ENV] = JSON.stringify({ pane: pane(env), names });
+  return next;
+}
+
+// What Pod Base shows a session: in an agent's folder just its names, since the settings are rendered above, and
+// anywhere else the whole answer of fleet/session_skills.py. Null when the session starts as it would have.
+export function sessionSkills({ runtime, homeDir, cwd, env }) {
+  try {
+    const seat = podSkillHome(cwd);
+    if (seat) return { names: JSON.parse(fs.readFileSync(path.join(seat, ".pod-skills.json"), "utf8")).listed };
+    return JSON.parse(execFileSync("/usr/bin/python3", ["-I", "-B",
+      path.join(homeDir, ".devcluster", "pod-dashboard", "fleet", "session_skills.py"), runtime, cwd,
+      JSON.stringify(namesFromParent(env))], {
+      encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"],
+      env: { HOME: homeDir, ...(env.PD_OWNER_SEAT ? { PD_OWNER_SEAT: env.PD_OWNER_SEAT } : {}) },
+    }));
+  } catch {
+    process.stderr.write("[aim] Could not get this session's skill list from Pod Base. Showing every skill, as before.\n");
+    return null;
+  }
+}
+
 // Antigravity reads the working directory only in a Gitless project. Its
 // skill loader ignores linked directories, so use real copies for this run.
 export async function runWithAgyPodSkills(request, launch) {
