@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import lockfile from "proper-lockfile";
 import { setTimeout as delay } from "node:timers/promises";
 import { codexStateIO } from "../../src/io/codex-state-io.js";
 import { codexSettingsView, reconcileCodexSettings, superviseCodexSettings } from "../../src/io/codex-settings.js";
@@ -341,6 +343,24 @@ test("converged steady-state reconciliation skips acquiring the exclusive source
   } finally {
     await release();
   }
+});
+
+test("a session waiting its turn for the source lock queues one check, not one a second", async t => {
+  const { source, entry, read } = fixture(t);
+  let calls = 0;
+  const owner = await superviseCodexSettings([entry], { stateIO: request => { calls++; return codexStateIO(request); } });
+  t.after(() => owner.close());
+  const target = fs.realpathSync(source);
+  const release = await lockfile.lock(path.join(entry.base, "codex-settings", `source-${createHash("sha256").update(target).digest("hex")}`),
+    { realpath: false, stale: 30_000 });
+  calls = 0;
+  fs.writeFileSync(source, 'model="new"\n');
+  await delay(5_500);
+  assert.equal(calls, 0);
+  await release();
+  await delay(2_500);
+  assert.equal(read(entry.view).model, "new");
+  assert.ok(calls <= 3, `one check should settle the edit; the helper started ${calls} times`);
 });
 
 test("unrelated sibling file churn in source directory does not trigger supervisor reloads", async t => {
