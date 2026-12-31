@@ -264,7 +264,6 @@ test("managed launch pins OAuth, Work and exact fresh PID-bound native session",
   let appended = false;
   let closeAfterGrowth;
   let closeFallback;
-  const initialRolloutSize = fs.statSync(nativeRollout).size;
   try {
     await runCodexWork({ positional, opts, env, homeDir: root, setExitCode: assert.fail, connectRedisStoreImpl,
       runCodexInteractiveImpl: async options => {
@@ -295,9 +294,8 @@ test("managed launch pins OAuth, Work and exact fresh PID-bound native session",
             const stat = fs.statSync(nativeRollout);
             if (!appended) {
               appended = true;
-              queueMicrotask(() => fs.appendFileSync(nativeRollout, "usage\n"));
-            } else if (stat.size > initialRolloutSize) {
-              closeAfterGrowth?.();
+              // It grows and ends before the next full check is due.
+              setTimeout(() => { fs.appendFileSync(nativeRollout, "usage\n"); closeAfterGrowth(); }, 20);
             }
             return { sessions: [{ sessionId: nativeId, parentThreadId: null, createdAtMs,
               rolloutStem: "rollout-2026-12-13T00-00-00-" + nativeId, cwd: options.cwd,
@@ -752,7 +750,7 @@ test("native helpers retain their Work assignment and account only on the held C
           return { ok: true, json: async () => ({ allowed: true, company: binding.company, host: binding.host }) };
         },
         runCodexInteractiveImpl: options => runCodexInteractive({
-          ...options, ownerFlushIntervalMs: 5,
+          ...options, ownerFlushIntervalMs: 5, growthCheckIntervalMs: 0,
           prepareInvocation: async ({ cwd, env: nativeEnv }) => {
             assert.equal(nativeEnv.PD_PARENT_SESSION_ID, undefined);
             assert.equal(nativeEnv.POD_WORK_HOST_START_CHECK, undefined);
