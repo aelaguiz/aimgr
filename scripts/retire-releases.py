@@ -25,8 +25,9 @@ SETTINGS = [
     ("/Library/LaunchDaemons", 0), ("/etc/systemd/system", 1), ("/etc/cron.d", 0),
 ]
 SUFFIXES = {"", ".json", ".jsonl", ".toml", ".yaml", ".yml", ".plist", ".service", ".timer", ".conf", ".sh", ".js", ".mjs", ".py"}
-# What sessions wrote or downloaded under an account's folder. None of it starts a program.
-CONTENT = {"projects", "sessions", "conversations", "brain", "plugins", "skills", "pod-skill-projects", "cache",
+# What sessions wrote or downloaded under an account's folder, and the records of who started each one (a busy Mac has
+# over 150,000, one file each). None of it starts a program.
+CONTENT = {"projects", "sessions", "session-owners", "conversations", "brain", "plugins", "skills", "pod-skill-projects", "cache",
            "node_modules", ".git", "file-history", "shell-snapshots", "tasks", "todos", "telemetry", "Library"}
 # A copy of an account's settings for one start, with that session's skill list. A resume writes its own, and a session
 # still running has its release in its command line.
