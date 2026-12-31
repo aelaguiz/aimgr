@@ -28,6 +28,9 @@ SUFFIXES = {"", ".json", ".jsonl", ".toml", ".yaml", ".yml", ".plist", ".service
 # What sessions wrote or downloaded under an account's folder. None of it starts a program.
 CONTENT = {"projects", "sessions", "conversations", "brain", "plugins", "skills", "pod-skill-projects", "cache",
            "node_modules", ".git", "file-history", "shell-snapshots", "tasks", "todos", "telemetry", "Library"}
+# A copy of an account's settings for one start, with that session's skill list. A resume writes its own, and a session
+# still running has its release in its command line.
+SKILL_SETTINGS = ".aimgr-user-hooks-skills-"
 
 
 def named_in(folder, depth, accounts):
@@ -41,7 +44,8 @@ def named_in(folder, depth, accounts):
             if entry.is_dir(follow_symlinks=False):
                 if depth and not (accounts and entry.name in CONTENT):
                     found |= named_in(entry.path, depth - 1, accounts)
-            elif entry.is_file() and Path(entry.name).suffix in SUFFIXES and "_history" not in entry.name:
+            elif entry.is_file() and Path(entry.name).suffix in SUFFIXES and "_history" not in entry.name \
+                    and not entry.name.startswith(SKILL_SETTINGS):
                 found.update(NAMED.findall(Path(entry.path).read_bytes()))
         except FileNotFoundError:
             continue  # A session replaced or removed it.

@@ -9,6 +9,21 @@ import { superviseCodexAppServerStdio } from "../io/codex-app-server-stdio.js";
 import { captureHelperLaunch, codexSessionsDirSignature, discoverCodexProcessSessions, resolveSessionOwner, writeSessionOwner } from "../session-owner.js";
 import { captureLaunch, createLaunchObserver, PROBE_ATTEMPT_ID, REMOTE_LAUNCH_CONTEXT } from "../launch-evidence.js";
 import { isCodexSessionId } from "./codex-rollout.js";
+import { sessionSkills, withSkillNames } from "../cli/commands/pod-skills.js";
+
+// The skill list Pod Base gives a session outside an agent's folder. A new session is told once which other skills
+// there are, because Codex can't list one by name only.
+function withSessionSkills(args, parsed, { homeDir, env, modelOnly }) {
+  const action = parsed.execSubcommand ?? parsed.command;
+  const continuing = ["resume", "fork"].includes(action);
+  if (modelOnly || parsed.inspection || !(continuing || [null, "exec", "e", "review"].includes(action))) return { args, env };
+  const skills = sessionSkills({ runtime: "codex", homeDir, cwd: parsed.cwd, env });
+  const sets = key => parsed.config.some(value => value.split("=", 1)[0].trim() === key);
+  const chosen = skills?.args && !sets("skills.config") ? skills.args : [];
+  const note = chosen.length && skills.note && !continuing && !sets("developer_instructions")
+    ? ["-c", `developer_instructions=${JSON.stringify(skills.note)}`] : [];
+  return { args: [...chosen, ...note, ...args], env: withSkillNames(env, skills?.names) };
+}
 
 function configDefinesBrowserOsNeo(homeDir, prepared) {
   const candidates = [
@@ -71,12 +86,13 @@ export async function runCodexInteractive({
   const isExec = parsed.command === "exec" || parsed.command === "e";
   const ignoresUserConfig = parsed.ignoreUserConfig === true;
   const hasBrowserOsOverride = args.some((arg) => arg.includes("mcp_servers.browseros-neo"));
+  const listed = withSessionSkills(args, parsed, { homeDir: homeDir ?? os.homedir(), env, modelOnly });
   const effectiveArgs = !modelOnly && isExec && !ignoresUserConfig && !hasBrowserOsOverride && configDefinesBrowserOsNeo(homeDir, prepared)
-    ? ["-c", "mcp_servers.browseros-neo.enabled=false", ...args]
-    : args;
+    ? ["-c", "mcp_servers.browseros-neo.enabled=false", ...listed.args]
+    : listed.args;
   const effectiveEnv = isExec
-    ? { PLAYWRIGHT_HEADLESS: "1", CHROMIUM_MUTE_AUDIO: "1", ...env }
-    : { ...env };
+    ? { PLAYWRIGHT_HEADLESS: "1", CHROMIUM_MUTE_AUDIO: "1", ...listed.env }
+    : { ...listed.env };
   const vendorEnv = { ...effectiveEnv };
   delete vendorEnv[REMOTE_LAUNCH_CONTEXT];
   delete vendorEnv[PROBE_ATTEMPT_ID];

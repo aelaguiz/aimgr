@@ -540,6 +540,7 @@ printf fresh > node_modules/sample
                 os.utime(path, (time.time() - 8 * 86400,) * 2)
         settings = self.home / '.aimgr/claude-homes/account/.claude/.aimgr-user-hooks.json'
         write_json(settings, dict(command=str(resumed / 'program.py')))
+        write_json(settings.with_name('.aimgr-user-hooks-skills-0.json'), dict(command=str(unused / 'program.py')))
         write_json(self.home / '.prime/agent/sessions/project/one.jsonl', dict(aim=str(prime / 'bin/aimgr.js')))
         session = subprocess.Popen([sys.executable, str(running / 'program.py')], stdout=subprocess.PIPE)
         self.addCleanup(session.communicate)
