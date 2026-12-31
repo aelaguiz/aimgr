@@ -93,10 +93,12 @@ function listRolloutFilesInDay(dayDir, { fsImpl = fs } = {}) {
   }
   const files = [];
   for (const entry of entries) {
-    if (!entry.isFile()) continue;
     const parsed = parseRolloutFileName(entry.name);
     if (!parsed) continue;
-    files.push({ ...parsed, path: path.join(dayDir, entry.name) });
+    const filePath = path.join(dayDir, entry.name);
+    // devcluster moves closed chats to a Mac's outside drive and leaves links.
+    if (!entry.isFile() && !(entry.isSymbolicLink() && isRegularFile(filePath, fsImpl))) continue;
+    files.push({ ...parsed, path: filePath });
   }
   return files;
 }

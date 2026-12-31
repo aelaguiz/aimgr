@@ -52,3 +52,20 @@ test("Codex state and goals databases are found through the managed home's links
   assert.equal(resolveCodexGoalsDbPath({ codexHome: managedHome }), path.join(managedHome, "goals_1.sqlite"));
   assert.match(String(findRolloutPathById({ codexHome: managedHome, threadId })?.path ?? findRolloutPathById({ codexHome: managedHome, threadId })), new RegExp(threadId));
 });
+
+test("A chat moved to an outside drive is found through the link left behind", async () => {
+  const { findRolloutPathById } = await import("../../src/targets/codex-rollout.js");
+  const home = mkTempHome();
+  const codexHome = path.join(home, ".codex");
+  const day = path.join(codexHome, "sessions", "2026", "12", "30");
+  const drive = path.join(home, "drive");
+  fs.mkdirSync(day, { recursive: true });
+  fs.mkdirSync(drive);
+  const [moved, unplugged] = ["01a0ef43-8c94-7bc3-b35b-f8d13a9a5be9", "01a0ef43-8c94-7bc3-b35b-f8d13a9a5bea"];
+  const name = (id) => `rollout-2026-12-30T10-00-00-${id}.jsonl`;
+  fs.writeFileSync(path.join(drive, name(moved)), "{}\n");
+  for (const id of [moved, unplugged]) fs.symlinkSync(path.join(drive, name(id)), path.join(day, name(id)));
+
+  assert.equal(findRolloutPathById({ codexHome, threadId: moved })?.path, path.join(day, name(moved)));
+  assert.equal(findRolloutPathById({ codexHome, threadId: unplugged }), null);
+});
